@@ -48,6 +48,7 @@ public final class PgFailoverMonitor {
     private final PgPromotionControl promotion;
     private final PgMemberPositions positions;
     private final PgConfigurationControl configuration;
+    private final PgCallbacks callbacks;
     private volatile PgControlRecord lastHeld;
     // Derived at run time: whether this monitor armed the watchdog and has not disarmed it.
     private volatile boolean armed;
@@ -64,6 +65,7 @@ public final class PgFailoverMonitor {
         this.promotion = builder.promotion;
         this.positions = builder.positions;
         this.configuration = builder.configuration;
+        this.callbacks = builder.callbacks;
     }
 
     /** A builder that requires every dependency (plan §9.28, P7c). */
@@ -83,8 +85,15 @@ public final class PgFailoverMonitor {
         private PgPromotionControl promotion;
         private PgMemberPositions positions;
         private PgConfigurationControl configuration;
+        private PgCallbacks callbacks = PgCallbacks.none();
 
         private Builder() {
+        }
+
+        /** The deployment's callback commands (plan §9.37). Optional: without them no callback runs. */
+        public Builder callbacks(PgCallbacks value) {
+            callbacks = Objects.requireNonNull(value, "callbacks");
+            return this;
         }
 
         public Builder config(PgNodeConfig value) { config = value; return this; }
@@ -231,6 +240,8 @@ public final class PgFailoverMonitor {
                 .compose(ignored -> checkpointAfterPromotion(held, operation))
                 // The slots exist before any coverage wait on this writer begins (plan §9.24, OD-32).
                 .compose(ignored -> durability.ensureSlots(otherMembers()));
+        }).andThen(outcome -> {
+            if (outcome.succeeded()) callbacks.fire(PgCallbacks.Event.ON_ROLE_CHANGE, "primary");
         });
     }
 
@@ -519,7 +530,16 @@ public final class PgFailoverMonitor {
      * and no admission.
      */
     public Future<Void> reload() {
-        return serialized(configuration::reload);
+        return serialized(() -> configuration.reload().compose(ignored -> configuration.settings().transform(observed -> {
+            // The role is only an argument of the callback, so a failed observation does not fail the reload.
+            String role = observed.failed() ? "unknown" : observed.result().inRecovery() ? "standby" : "primary";
+            if (observed.failed()) {
+                logger.warn("The role after the reload on node {} could not be observed for the on_reload callback",
+                    config.nodeId(), observed.cause());
+            }
+            callbacks.fire(PgCallbacks.Event.ON_RELOAD, role);
+            return Future.<Void>succeededFuture();
+        })));
     }
 
     /**
@@ -575,7 +595,10 @@ public final class PgFailoverMonitor {
             logger.info("Restarting local PostgreSQL on node {} as {}", config.nodeId(), writer ? "writer" : "standby");
             return underReceipt(observed, request.operationId(), RESTART, request.conditions(),
                     () -> (writer ? restartWriter(observed) : restartStandby()).compose(ignored -> startedAgain(before)))
-                .map(ignored -> new PgRestartResult(true, "Restarted as " + (writer ? "writer" : "standby")));
+                .map(ignored -> {
+                    callbacks.fire(PgCallbacks.Event.ON_RESTART, writer ? "primary" : "standby");
+                    return new PgRestartResult(true, "Restarted as " + (writer ? "writer" : "standby"));
+                });
         });
     }
 
@@ -753,7 +776,10 @@ public final class PgFailoverMonitor {
     public Future<Void> startStandby() {
         return serialized(() -> store.closeGrant()
             .compose(ignored -> gate.close(config.stopTimeout()))
-            .compose(ignored -> process.startInRecovery()));
+            .compose(ignored -> process.startInRecovery()))
+            .andThen(outcome -> {
+                if (outcome.succeeded()) callbacks.fire(PgCallbacks.Event.ON_START, "standby");
+            });
     }
 
     /**
@@ -798,6 +824,8 @@ public final class PgFailoverMonitor {
                             });
                     });
                 });
+        }).andThen(outcome -> {
+            if (outcome.succeeded()) callbacks.fire(PgCallbacks.Event.ON_START, "primary");
         });
     }
 
@@ -957,7 +985,11 @@ public final class PgFailoverMonitor {
             logger.error("Demoting local PostgreSQL on node {}: {}", config.nodeId(), reason, cause);
             return demoteNow(held, reason);
         }).transform(demotion -> {
-            if (demotion.failed()) cause.addSuppressed(demotion.cause());
+            if (demotion.failed()) {
+                cause.addSuppressed(demotion.cause());
+            } else {
+                callbacks.fire(PgCallbacks.Event.ON_STOP, "stopped");
+            }
             return Future.<PgControlRecord>failedFuture(cause);
         });
     }
@@ -1022,6 +1054,8 @@ public final class PgFailoverMonitor {
                 elector.retire();
                 return Future.<PgControlRecord>failedFuture(stopped.cause());
             });
+        }).andThen(outcome -> {
+            if (outcome.succeeded()) callbacks.fire(PgCallbacks.Event.ON_STOP, "stopped");
         });
     }
 
@@ -1036,6 +1070,8 @@ public final class PgFailoverMonitor {
         return serialized(() -> {
             logger.info("Demoting local PostgreSQL on node {}: {}", config.nodeId(), reason);
             return demoteNow(held, reason);
+        }).andThen(outcome -> {
+            if (outcome.succeeded()) callbacks.fire(PgCallbacks.Event.ON_STOP, "stopped");
         });
     }
 
