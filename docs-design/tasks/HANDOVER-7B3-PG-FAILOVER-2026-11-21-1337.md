@@ -18,6 +18,7 @@
 - 2026-11-24 and 2026-11-25: local rerun of the 2026-11-14 and 2026-11-15 Jenkins-host evidence (§3); defects D27 to
   D29 found and closed (register).
 - 2026-11-28: commit hashes, PP1, git state, and log locations corrected (§1, §3, §4, §7).
+- 2026-11-29: PP2, PP3, PP5, the status endpoints, and the callbacks built (§2, §4).
 
 **Commit hashes.** On 2026-11-21 at 17:55 the history was rewritten to remove co-author trailers from commit messages
 (reflog: "Remove 'Co-authored-by: Copilot' trailers"). Each commit kept its tree and its dates and got a new hash.
@@ -137,7 +138,7 @@ artifact before relying on it. The authoritative records are:
 | `PgFailoverMonitor.restart(observed, request)` | Serialized. `PgRestartRequest` (own operation, `onlyIfPending`, role, `belowVersion`); `PgRestartResult(restarted, reason)`. Reload first; an unmet condition is a result (OD-57). Own stop and guarded start under the `restart` receipt, never `pg_ctl restart` (OD-54). A serving writer is admitted again with the same mode and revision (OD-58). Confirmed by a later postmaster start time |
 | `PgFailoverMonitor.scheduleRestart`, `cancelScheduledRestart`, `runScheduledRestart(observed, now)` | One `PgScheduledRestart` per node in `scheduled-restart.json` (OD-59), with the postmaster start time when scheduled; a later start cancels it; removed after its attempt. Nothing outside tests calls `runScheduledRestart` |
 | `PgClusterSettings`, `PgNodeConfig.clusterSettings()` / `withClusterSettings(settings)` | Added 2026-11-18 (plan §9.34, CC1). The four lease timing values with the lease and local-stop rule, the one copy of that rule; stored form `leaseTtlMillis`, `loopIntervalMillis`, `requestTimeoutMillis`, `stopTimeoutMillis`, exact fields, never adjusted |
-| `PgClusterConfiguration` / `ConsulClusterConfiguration` | Added 2026-11-18 (plan §9.34, CC2). `read()` (consistent; no known leader, ACL filtering, or a refused status fails), `create(settings)` (`?cas=0`), `update(expected, settings)` (`?cas=<revision>`); a reply other than `true` fails; the record is read back. Key `peegeeq/pg/<cluster>/<incarnation>/config`. `PgClusterSettingsRecord(revision, settings)`. Failures are `PgClusterConfigurationException`. `PgBootstrap` calls `read` and `create`; nothing calls `update`, and nothing outside tests constructs `PgBootstrap` |
+| `PgClusterConfiguration` / `ConsulClusterConfiguration` | Added 2026-11-18 (plan §9.34, CC2). `read()` (consistent; no known leader, ACL filtering, or a refused status fails), `create(settings)` (`?cas=0`), `update(expected, settings)` (`?cas=<revision>`); a reply other than `true` fails; the record is read back. Key `peegeeq/pg/<cluster>/<incarnation>/config`. `PgClusterSettingsRecord(revision, settings)`. Failures are `PgClusterConfigurationException`. `PgBootstrap` calls `read` and `create`; nothing calls `update`, and nothing outside tests constructs `PgBootstrap`. Since 2026-11-29 (plan §9.35, PP2) the port also has `readParameters`, `createParameters(parameters)`, and `updateParameters(expected, parameters)` for the cluster parameters, key `peegeeq/pg/<cluster>/<incarnation>/postgresql`, record `PgClusterParametersRecord(revision, parameters)`, with the same read, write, and read-back rules; nothing outside tests calls them |
 | `PgBootstrap(vertx, config, elector, settings, store, monitor, loop)` | Changed 2026-11-18 (plan §9.34, CC3). After the control-record check and before the initial intent, `start` writes the deployment timing as the first settings record, accepts an equal record, and refuses other values (`PgBootstrapException`); a failed read or write fails before the initial intent |
 | `PgClusterParameters` | Added 2026-11-21 (plan §9.35, PP1), commit `1c9697d9`. The cluster-wide PostgreSQL settings: a sorted, unmodifiable map of name to value. The constructor refuses a denied name (the supervisor's own settings, per-node endpoints, file locations and directives, and the replay and promotion settings of OD-76), a name that is not lower case, and a value with a carriage return, line feed, or NUL. `toJson`/`fromJson`: exactly the field `parameters` with string values. `render()`: a header line, then `name = 'value'` lines in name order with each quote and backslash doubled. Stores nothing, writes no file; no caller yet |
 | Everything listed in the 2026-11-12 handover | Unchanged except bootstrap (row above): promotion, follow, slots, lost-slot replacement, policy cutover, renewal loop, watchdog modes, admission gate, local store |
@@ -283,10 +284,13 @@ found no broken relative link.
 ## 4. Next steps
 
 The ordered list of pending Task 8 work is in the task register, `docs-design/tasks/tasks.md`, section "Task 8"; it
-is not repeated here, so that the two cannot disagree. As of 2026-11-28 the next step is still PP2: the parameters
-operations on the cluster configuration port, their contract cases, and the Consul binding (plan §9.35, contract 2).
-Checked on 2026-11-28: `PgClusterConfiguration` and `ConsulClusterConfiguration` have no parameters operation, and no
-`src/main` file other than its own names `PgClusterParameters`.
+is not repeated here, so that the two cannot disagree. PP2 (the parameters operations on the cluster configuration
+port, their contract cases, and the Consul binding, plan §9.35, contract 2) was built on 2026-11-29; its record is
+plan §9.35, "PP2 status". PP3 (the managed file) and PP5 (the start in recovery with the control file's values) were
+built the same day, and so were the status endpoints (plan §9.36, `PgStatusServer`) and the callbacks (plan §9.37,
+`PgCallbacks`). PP4 waits for the owner's decision on settings that run as code, and remote access to the status
+endpoints waits for the owner's decision on its authentication (register, Task 8). The next item without a ruling is
+the rest of 7b.3 (register, Task 8, item 4).
 
 Completed items and their commits, for orientation (the run records are in the plan and its archived sections):
 P7 regression and records, the build #37 defect fixes, takeover after real lease expiry (`51e0af37`, `1ccd8f91`,
