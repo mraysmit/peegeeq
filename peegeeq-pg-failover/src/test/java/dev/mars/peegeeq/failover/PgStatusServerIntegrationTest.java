@@ -1,0 +1,613 @@
+package dev.mars.peegeeq.failover;
+
+import dev.mars.peegeeq.failover.consul.ConsulClusterConfiguration;
+import dev.mars.peegeeq.failover.consul.ConsulLeaseCoordinator;
+import dev.mars.peegeeq.failover.consul.ConsulMemberPositions;
+import dev.mars.peegeeq.test.categories.TestCategories;
+import dev.mars.peegeeq.test.containers.TestContainerImages;
+import dev.mars.peegeeq.test.logging.ExpectedErrorLog;
+import dev.mars.peegeeq.test.vertx.TestCleanup;
+import io.vertx.core.Future;
+import io.vertx.core.Vertx;
+import io.vertx.core.buffer.Buffer;
+import io.vertx.core.http.HttpMethod;
+import io.vertx.core.json.JsonArray;
+import io.vertx.core.json.JsonObject;
+import io.vertx.ext.web.client.HttpResponse;
+import io.vertx.ext.web.client.WebClient;
+import io.vertx.junit5.VertxExtension;
+import io.vertx.junit5.VertxTestContext;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Isolated;
+import org.testcontainers.containers.GenericContainer;
+import org.testcontainers.containers.wait.strategy.Wait;
+import java.net.URI;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.OptionalInt;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import static org.junit.jupiter.api.Assertions.*;
+
+/**
+ * The supervisor's read-only status endpoints (plan §9.36) against a real PostgreSQL that only the test starts and
+ * stops, a real node-local store, and a real Consul server. ST1: the server and {@code /node}. ST2: {@code /cluster}.
+ */
+@Tag(TestCategories.INTEGRATION)
+@ExtendWith(VertxExtension.class)
+@Isolated
+@Timeout(value = 120, unit = TimeUnit.SECONDS)
+@io.vertx.junit5.Timeout(value = 120, timeUnit = TimeUnit.SECONDS)
+class PgStatusServerIntegrationTest {
+    private static final Duration COMMAND_TIMEOUT = Duration.ofSeconds(20);
+    private static final PgSupervisedContainer POSTGRES = new PgSupervisedContainer();
+    private static final String NODE = "pg-node-1";
+    private static final List<String> MEMBERS = List.of(NODE, "pg-node-2", "pg-node-3");
+    private static final String ADMIN_TOKEN = "00000000-0000-0000-0000-000000000001";
+    private static final String CONSUL_NODE = "consul-1";
+    private static final GenericContainer<?> CONSUL = new GenericContainer<>(TestContainerImages.CONSUL_IMAGE)
+        .withExposedPorts(8500)
+        .withEnv("CONSUL_LOCAL_CONFIG", new JsonObject().put("log_level", "warn")
+            .put("acl", new JsonObject().put("enabled", true).put("default_policy", "deny")
+                .put("tokens", new JsonObject().put("initial_management", ADMIN_TOKEN))).encode())
+        .withCommand("agent", "-server", "-bootstrap-expect=1", "-node=" + CONSUL_NODE, "-client=0.0.0.0")
+        .waitingFor(Wait.forHttp("/v1/status/leader").forPort(8500).withStartupTimeout(Duration.ofSeconds(60)));
+    @TempDir Path stateDirectory;
+    private Vertx vertx;
+    private PgCommandRunner runner;
+    private String dataDirectory;
+    private String incarnation;
+    /** This node's configuration; its request timeout, 2 s, is each status request's deadline. */
+    private PgNodeConfig config;
+    private PgProcessControl process;
+    private PgLocalStateStore store;
+    private PgLeaseCoordinator lease;
+    private PgMemberPositions positions;
+    private PgClusterConfiguration clusterConfiguration;
+    private PgStatusServer server;
+    private WebClient client;
+
+    @BeforeAll static void startContainers() {
+        POSTGRES.start();
+        CONSUL.start();
+    }
+
+    @AfterAll static void stopContainers() {
+        CONSUL.stop();
+        POSTGRES.close();
+    }
+
+    @BeforeEach void setUp(Vertx vertx, VertxTestContext context) {
+        this.vertx = vertx;
+        runner = new LocalCommandRunner(vertx);
+        client = WebClient.create(vertx);
+        incarnation = "inc-" + UUID.randomUUID();
+        config = nodeConfig(NODE);
+        lease = new ConsulLeaseCoordinator(vertx, config, consul(), CONSUL_NODE, ADMIN_TOKEN);
+        positions = new ConsulMemberPositions(vertx, config, consul(), CONSUL_NODE, ADMIN_TOKEN);
+        clusterConfiguration = new ConsulClusterConfiguration(vertx, config, consul(), ADMIN_TOKEN);
+        POSTGRES.newDataDirectory(runner).compose(created -> {
+            dataDirectory = created;
+            process = new PgCtlProcessControl(runner, POSTGRES.prefix(), PgSupervisedContainer.PG_CTL, created,
+                POSTGRES.logFile(created), COMMAND_TIMEOUT);
+            return PgLocalStateStore.open(vertx, stateDirectory, NODE);
+        }).onSuccess(opened -> {
+            store = opened;
+            context.completeNow();
+        }).onFailure(context::failNow);
+    }
+
+    @AfterEach void tearDown(VertxTestContext context) {
+        TestCleanup.run(
+                () -> server == null ? Future.succeededFuture() : server.stop(),
+                () -> {
+                    client.close();
+                    return Future.succeededFuture();
+                },
+                () -> lease.close(),
+                () -> positions.close(),
+                () -> clusterConfiguration.close(),
+                () -> POSTGRES.forceStop(runner, dataDirectory))
+            .onSuccess(ignored -> {
+                server = null;
+                context.completeNow();
+            })
+            .onFailure(context::failNow);
+    }
+
+    // ---------------------------------------------------------------- /node
+
+    @Test void aStoppedNodeIsReportedStoppedWithItsIdentityTagsAndQuarantine(VertxTestContext context) {
+        store.quarantine("a test quarantine").compose(ignored -> started(defaultServer()))
+            .compose(ignored -> get("/node"))
+            .onSuccess(response -> context.verify(() -> {
+                assertEquals(200, response.statusCode(), response.bodyAsString());
+                assertEquals("no-store", response.getHeader("Cache-Control"));
+                JsonObject node = response.bodyAsJsonObject();
+                assertEquals("status-tests", node.getString("clusterId"));
+                assertEquals(incarnation, node.getString("incarnation"));
+                assertEquals(NODE, node.getString("nodeId"));
+                assertEquals("stopped", node.getString("state"));
+                assertFalse(node.containsKey("postgresRole"), "A stopped server has no role: " + node);
+                assertEquals("OFF", node.getString("watchdogMode"));
+                assertEquals(Boolean.TRUE, node.getJsonObject("tags").getBoolean("noFailover"));
+                assertEquals("a test quarantine", node.getJsonObject("quarantine").getString("reason"));
+                assertNull(node.getValue("grant"), "No grant was stored: " + node);
+                assertNull(node.getValue("scheduledRestart"), "No restart was scheduled: " + node);
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    @Test void aRunningWriterIsReportedWithItsServerSettings(VertxTestContext context) {
+        process.startPrimary().compose(ignored -> sql("select (extract(epoch from pg_postmaster_start_time()) "
+                + "* 1000000)::bigint || '|' || current_setting('server_version_num')"))
+            .compose(expected -> started(defaultServer()).compose(ignored -> get("/node")).map(response -> {
+                assertEquals(200, response.statusCode(), response.bodyAsString());
+                JsonObject node = response.bodyAsJsonObject();
+                String[] parts = expected.split("\\|");
+                assertEquals("running", node.getString("state"));
+                assertEquals("primary", node.getString("postgresRole"));
+                assertEquals(Long.parseLong(parts[0]), node.getLong("postmasterStartMicros"));
+                assertEquals(Integer.parseInt(parts[1]), node.getInteger("serverVersion"));
+                assertEquals(new JsonArray(), node.getJsonArray("pendingRestart"));
+                return null;
+            })).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    @Test void aStandbyIsReportedInItsStandbyRole(VertxTestContext context) {
+        process.startInRecovery().compose(ignored -> started(defaultServer())).compose(ignored -> get("/node"))
+            .onSuccess(response -> context.verify(() -> {
+                assertEquals(200, response.statusCode(), response.bodyAsString());
+                assertEquals("standby", response.bodyAsJsonObject().getString("postgresRole"));
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    @Test void aStoredGrantAndAScheduledRestartAreReported(VertxTestContext context) {
+        String operation = UUID.randomUUID().toString();
+        var restart = new PgScheduledRestart(NODE, new PgRestartRequest(UUID.randomUUID().toString(), true,
+            Optional.empty(), OptionalInt.empty()), Instant.parse("2026-12-01T03:00:00Z"), 1_000_000L);
+        store.prepare(PgFailoverMode.MANUAL, 7, operation, 3)
+            .compose(ignored -> store.scheduleRestart(restart))
+            .compose(ignored -> started(defaultServer())).compose(ignored -> get("/node"))
+            .onSuccess(response -> context.verify(() -> {
+                assertEquals(200, response.statusCode(), response.bodyAsString());
+                JsonObject node = response.bodyAsJsonObject();
+                JsonObject grant = node.getJsonObject("grant");
+                assertEquals("PREPARED", grant.getString("state"));
+                assertEquals(7L, grant.getLong("generation"));
+                assertEquals(operation, grant.getString("operationId"));
+                assertEquals(3L, grant.getLong("policyRevision"));
+                assertEquals("2026-12-01T03:00:00Z", node.getJsonObject("scheduledRestart").getString("due"));
+                assertNull(node.getValue("quarantine"), "No quarantine was stored: " + node);
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    // ---------------------------------------------------------------- /node: a source that fails
+
+    @Test
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgStatusServer",
+        message = "Status request failed: ",
+        messageMatch = ExpectedErrorLog.MessageMatch.PREFIX,
+        throwable = ExpectedErrorLog.ThrowablePolicy.NONE,
+        minOccurrences = 1,
+        maxOccurrences = 1)
+    void aProcessControlThatFailsAnswers503AndNamesTheSource(VertxTestContext context) {
+        var broken = new PgCtlProcessControl(runner, POSTGRES.prefix(), "/nonexistent/pg_ctl", dataDirectory,
+            POSTGRES.logFile(dataDirectory), COMMAND_TIMEOUT);
+        started(server(broken, configuration(runner, "psql"), store)).compose(ignored -> get("/node"))
+            .onSuccess(response -> context.verify(() -> {
+                assertUnavailable(response, "process");
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    @Test
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgStatusServer",
+        message = "Status request failed: ",
+        messageMatch = ExpectedErrorLog.MessageMatch.PREFIX,
+        throwable = ExpectedErrorLog.ThrowablePolicy.NONE,
+        minOccurrences = 1,
+        maxOccurrences = 1)
+    void aSettingsObservationThatFailsOnARunningServerAnswers503(VertxTestContext context) {
+        // psql runs as echo: it exits 0 and its output is not a settings observation.
+        process.startPrimary().compose(ignored -> started(server(process, configuration(runner, "echo"), store)))
+            .compose(ignored -> get("/node"))
+            .onSuccess(response -> context.verify(() -> {
+                assertUnavailable(response, "settings");
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    @Test
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgLocalStateStore",
+        message = "Node-local storage failed",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgLocalStateException.class,
+        minOccurrences = 3,
+        maxOccurrences = 3)
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgStatusServer",
+        message = "Status request failed: ",
+        messageMatch = ExpectedErrorLog.MessageMatch.PREFIX,
+        throwable = ExpectedErrorLog.ThrowablePolicy.NONE,
+        minOccurrences = 1,
+        maxOccurrences = 1)
+    void aStoreThatCannotBeReadAnswers503AndNamesTheSource(VertxTestContext context) {
+        // A directory where a record file belongs cannot be read as a file. Each of the three store reads must be named.
+        vertx.fileSystem().mkdirs(stateDirectory.resolve("grant.json").toString())
+            .compose(ignored -> vertx.fileSystem().mkdirs(stateDirectory.resolve("quarantine.json").toString()))
+            .compose(ignored -> vertx.fileSystem().mkdirs(stateDirectory.resolve("scheduled-restart.json").toString()))
+            .compose(ignored -> started(defaultServer())).compose(ignored -> get("/node"))
+            .onSuccess(response -> context.verify(() -> {
+                assertUnavailable(response, "grant");
+                assertUnavailable(response, "quarantine");
+                assertUnavailable(response, "scheduledRestart");
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    @Test
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgStatusServer",
+        message = "Status request failed: ",
+        messageMatch = ExpectedErrorLog.MessageMatch.PREFIX,
+        throwable = ExpectedErrorLog.ThrowablePolicy.NONE,
+        minOccurrences = 1,
+        maxOccurrences = 1)
+    void aSourceThatNeverAnswersEndsTheRequestWithinItsDeadline(VertxTestContext context) {
+        var hanging = new PgCtlProcessControl(new NeverAnsweringCommandRunner(runner, "status"), POSTGRES.prefix(),
+            PgSupervisedContainer.PG_CTL, dataDirectory, POSTGRES.logFile(dataDirectory), COMMAND_TIMEOUT);
+        long started = System.nanoTime();
+        started(server(hanging, configuration(runner, "psql"), store)).compose(ignored -> get("/node"))
+            .onSuccess(response -> context.verify(() -> {
+                assertUnavailable(response, "deadline");
+                assertTrue(System.nanoTime() - started < TimeUnit.SECONDS.toNanos(10),
+                    "The request outlived its 2-second deadline by far");
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    // ---------------------------------------------------------------- server
+
+    @Test void anUnknownPathIs404AndAnotherMethodIs405(VertxTestContext context) {
+        started(defaultServer()).compose(ignored -> get("/nope")).compose(unknown -> {
+            assertEquals(404, unknown.statusCode());
+            return client.request(HttpMethod.POST, server.actualPort(), "127.0.0.1", "/node").timeout(5000).send();
+        }).onSuccess(post -> context.verify(() -> {
+            assertEquals(405, post.statusCode());
+            assertEquals("GET", post.getHeader("Allow"));
+            context.completeNow();
+        })).onFailure(context::failNow);
+    }
+
+    @Test void aListenAddressThatIsNotLoopbackIsRefused() {
+        for (String host : List.of("0.0.0.0", "192.168.1.10", "example.test", "")) {
+            assertThrows(IllegalArgumentException.class, () -> complete().listen(host, 0).build(), host);
+        }
+    }
+
+    @Test void aMissingSourceIsRefusedByName() {
+        assertEquals("process", assertThrows(NullPointerException.class,
+            () -> complete().process(null).build()).getMessage());
+        assertEquals("lease", assertThrows(NullPointerException.class,
+            () -> complete().lease(null).build()).getMessage());
+        assertEquals("positions", assertThrows(NullPointerException.class,
+            () -> complete().positions(null).build()).getMessage());
+        assertEquals("clusterConfiguration", assertThrows(NullPointerException.class,
+            () -> complete().clusterConfiguration(null).build()).getMessage());
+    }
+
+    // ---------------------------------------------------------------- /cluster
+
+    @Test void aClusterWithNoRecordsReportsItsMembersAndAbsentRecords(VertxTestContext context) {
+        started(defaultServer()).compose(ignored -> get("/cluster"))
+            .onSuccess(response -> context.verify(() -> {
+                assertEquals(200, response.statusCode(), response.bodyAsString());
+                assertEquals("no-store", response.getHeader("Cache-Control"));
+                JsonObject cluster = response.bodyAsJsonObject();
+                assertEquals("status-tests", cluster.getString("clusterId"));
+                assertEquals(incarnation, cluster.getString("incarnation"));
+                JsonArray members = cluster.getJsonArray("members");
+                assertEquals(MEMBERS, members.stream().map(member -> ((JsonObject) member).getString("nodeId")).toList());
+                assertEquals(Boolean.TRUE, members.getJsonObject(0).getJsonObject("tags").getBoolean("noFailover"));
+                members.forEach(member -> assertNull(((JsonObject) member).getValue("position"),
+                    "No member published a position: " + member));
+                assertNull(cluster.getValue("control"), "No control record exists: " + cluster);
+                assertNull(cluster.getValue("clusterSettings"), "No settings record exists: " + cluster);
+                assertNull(cluster.getValue("clusterParameters"), "No parameters record exists: " + cluster);
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    @Test void aClusterReportsItsControlRecordPositionsAndBothClusterRecords(VertxTestContext context) {
+        String operation = UUID.randomUUID().toString();
+        JsonObject intent = new JsonObject().put("writerNodeId", NODE).put("phase", "SERVING")
+            .put("operationId", operation).put("durabilityPolicy", new JsonObject().put("revision", 1)
+                .put("requiredStandbyNodeIds", new JsonArray().add("pg-node-2").add("pg-node-3")));
+        var other = new ConsulMemberPositions(vertx, nodeConfig("pg-node-2"), consul(), CONSUL_NODE, ADMIN_TOKEN);
+        var parameters = new PgClusterParameters(Map.of("work_mem", "8MB"));
+        lease.acquireInitial(intent)
+            .compose(held -> other.publish(new PgMemberPosition("pg-node-2", 3, PgLsn.parse("0/3000060")))
+                .transform(published -> other.close().compose(closed -> published.succeeded()
+                    ? Future.<Void>succeededFuture() : Future.<Void>failedFuture(published.cause())))
+                .compose(ignored -> clusterConfiguration.create(config.clusterSettings()))
+                .compose(ignored -> clusterConfiguration.createParameters(parameters))
+                .compose(ignored -> started(defaultServer()))
+                .compose(ignored -> get("/cluster"))
+                .map(response -> {
+                    assertEquals(200, response.statusCode(), response.bodyAsString());
+                    JsonObject cluster = response.bodyAsJsonObject();
+                    JsonObject control = cluster.getJsonObject("control");
+                    assertEquals(config.controlName(), control.getString("name"));
+                    assertEquals(held.generation(), control.getLong("generation"));
+                    assertEquals(held.revision(), control.getLong("revision"));
+                    assertEquals(Boolean.TRUE, control.getBoolean("owned"));
+                    assertFalse(control.containsKey("leaseHolder"), "The lease holder's session is not shown");
+                    assertEquals(intent, control.getJsonObject("intent"));
+                    JsonObject position = cluster.getJsonArray("members").getJsonObject(1).getJsonObject("position");
+                    assertEquals(3L, position.getLong("timeline"));
+                    assertEquals("0/3000060", position.getString("lsn"));
+                    assertEquals(config.clusterSettings().toJson(),
+                        cluster.getJsonObject("clusterSettings").getJsonObject("values"));
+                    assertTrue(cluster.getJsonObject("clusterSettings").getLong("revision") > 0);
+                    assertEquals(new JsonObject().put("work_mem", "8MB"),
+                        cluster.getJsonObject("clusterParameters").getJsonObject("values"));
+                    return null;
+                }))
+            .onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    @Test
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgStatusServer",
+        message = "Status request failed: ",
+        messageMatch = ExpectedErrorLog.MessageMatch.PREFIX,
+        throwable = ExpectedErrorLog.ThrowablePolicy.NONE,
+        minOccurrences = 1,
+        maxOccurrences = 1)
+    void aCoordinatorThatCannotBeReachedAnswers503NamingEachClusterSource(VertxTestContext context) {
+        URI nowhere = URI.create("http://127.0.0.1:1");
+        var unreachableLease = new ConsulLeaseCoordinator(vertx, config, nowhere, CONSUL_NODE, ADMIN_TOKEN);
+        var unreachablePositions = new ConsulMemberPositions(vertx, config, nowhere, CONSUL_NODE, ADMIN_TOKEN);
+        var unreachableRecords = new ConsulClusterConfiguration(vertx, config, nowhere, ADMIN_TOKEN);
+        started(complete().lease(unreachableLease).positions(unreachablePositions)
+                .clusterConfiguration(unreachableRecords).build())
+            .compose(ignored -> get("/cluster"))
+            .transform(TestCleanup.cleanup(unreachableLease::close, unreachablePositions::close,
+                unreachableRecords::close))
+            .onSuccess(response -> context.verify(() -> {
+                assertUnavailable(response, "control");
+                assertUnavailable(response, "positions");
+                assertUnavailable(response, "clusterSettings");
+                assertUnavailable(response, "clusterParameters");
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    // ---------------------------------------------------------------- /history
+
+    @Test void aPromotedNodeReportsItsTimelineHistory(VertxTestContext context) {
+        process.startInRecovery()
+            .compose(ignored -> POSTGRES.exec(runner, PgSupervisedContainer.PG_CTL, "promote", "-D", dataDirectory, "-w"))
+            .compose(promoted -> {
+                assertEquals(0, promoted.exitCode(), promoted.output());
+                return started(defaultServer());
+            })
+            .compose(ignored -> get("/history"))
+            .onSuccess(response -> context.verify(() -> {
+                assertEquals(200, response.statusCode(), response.bodyAsString());
+                assertEquals("no-store", response.getHeader("Cache-Control"));
+                JsonArray history = response.bodyAsJsonObject().getJsonArray("history");
+                assertEquals(1, history.size(), "One promotion ended one timeline: " + history);
+                JsonObject first = history.getJsonObject(0);
+                assertEquals(1L, first.getLong("timeline"));
+                assertTrue(first.getString("switchPosition").matches("[0-9A-F]+/[0-9A-F]+"), first.encode());
+                assertFalse(first.getString("reason").isBlank(), first.encode());
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    @Test
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgStatusServer",
+        message = "Status request failed: ",
+        messageMatch = ExpectedErrorLog.MessageMatch.PREFIX,
+        throwable = ExpectedErrorLog.ThrowablePolicy.NONE,
+        minOccurrences = 1,
+        maxOccurrences = 1)
+    void aStoppedNodeAnswers503ForItsHistory(VertxTestContext context) {
+        started(defaultServer()).compose(ignored -> get("/history"))
+            .onSuccess(response -> context.verify(() -> {
+                assertUnavailable(response, "history");
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    // ---------------------------------------------------------------- /metrics
+
+    @Test void aStoppedQuarantinedNodeOfAnUnclaimedClusterHasItsMetrics(VertxTestContext context) {
+        store.quarantine("a test quarantine").compose(ignored -> started(defaultServer()))
+            .compose(ignored -> get("/metrics"))
+            .onSuccess(response -> context.verify(() -> {
+                assertEquals(200, response.statusCode(), response.bodyAsString());
+                assertEquals("text/plain; version=0.0.4; charset=utf-8", response.getHeader("Content-Type"));
+                assertEquals("no-store", response.getHeader("Cache-Control"));
+                String body = response.bodyAsString();
+                assertTrue(body.contains("# TYPE peegeeq_pg_postgres_running gauge\n"), body);
+                assertTrue(body.contains("# HELP peegeeq_pg_postgres_running "), body);
+                assertEquals("0", metric(body, "peegeeq_pg_postgres_running"));
+                assertEquals("0", metric(body, "peegeeq_pg_primary"));
+                assertEquals("0", metric(body, "peegeeq_pg_standby"));
+                assertEquals("0", metric(body, "peegeeq_pg_postmaster_start_time_seconds"));
+                assertEquals("0", metric(body, "peegeeq_pg_pending_restart"));
+                assertEquals("1", metric(body, "peegeeq_pg_quarantined"));
+                assertEquals("0", metric(body, "peegeeq_pg_writer_grant_open"));
+                assertEquals("1", metric(body, "peegeeq_pg_cluster_unlocked"));
+                assertEquals("0", metric(body, "peegeeq_pg_lease_generation"));
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    @Test void aRunningWriterOfAnOwnedRecordHasItsMetrics(VertxTestContext context) {
+        // An open grant, and a parameter that waits for a restart, so that each of their gauges reads 1.
+        String operation = UUID.randomUUID().toString();
+        JsonObject intent = new JsonObject().put("writerNodeId", NODE).put("phase", "SERVING")
+            .put("operationId", operation);
+        process.startPrimary()
+            .compose(ignored -> sql("alter system set max_connections = 150"))
+            .compose(ignored -> configuration(runner, "psql").reload())
+            .compose(ignored -> store.prepare(PgFailoverMode.MANUAL, 1, operation, 1)).compose(store::activate)
+            .compose(ignored -> lease.acquireInitial(intent))
+            .compose(held -> started(defaultServer()).compose(ignored -> get("/metrics")).map(response -> {
+                assertEquals(200, response.statusCode(), response.bodyAsString());
+                String body = response.bodyAsString();
+                assertEquals("1", metric(body, "peegeeq_pg_postgres_running"));
+                assertEquals("1", metric(body, "peegeeq_pg_primary"));
+                assertEquals("0", metric(body, "peegeeq_pg_standby"));
+                assertTrue(Double.parseDouble(metric(body, "peegeeq_pg_postmaster_start_time_seconds")) > 1.7e9, body);
+                assertTrue(Integer.parseInt(metric(body, "peegeeq_pg_server_version")) >= 150000, body);
+                assertEquals("0", metric(body, "peegeeq_pg_quarantined"));
+                assertEquals("1", metric(body, "peegeeq_pg_writer_grant_open"));
+                assertEquals("1", metric(body, "peegeeq_pg_pending_restart"));
+                assertEquals("0", metric(body, "peegeeq_pg_cluster_unlocked"));
+                assertEquals(String.valueOf(held.generation()), metric(body, "peegeeq_pg_lease_generation"));
+                return null;
+            })).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    @Test void aStandbyHasStandbyMetrics(VertxTestContext context) {
+        process.startInRecovery().compose(ignored -> started(defaultServer())).compose(ignored -> get("/metrics"))
+            .onSuccess(response -> context.verify(() -> {
+                assertEquals(200, response.statusCode(), response.bodyAsString());
+                String body = response.bodyAsString();
+                assertEquals("1", metric(body, "peegeeq_pg_postgres_running"));
+                assertEquals("0", metric(body, "peegeeq_pg_primary"));
+                assertEquals("1", metric(body, "peegeeq_pg_standby"));
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    @Test
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgStatusServer",
+        message = "Status request failed: ",
+        messageMatch = ExpectedErrorLog.MessageMatch.PREFIX,
+        throwable = ExpectedErrorLog.ThrowablePolicy.NONE,
+        minOccurrences = 1,
+        maxOccurrences = 1)
+    void metricsWithAFailedSourceAnswer503AndNameTheSource(VertxTestContext context) {
+        // A scraper must see a failed scrape, not zeros it would read as a stopped node.
+        var broken = new PgCtlProcessControl(runner, POSTGRES.prefix(), "/nonexistent/pg_ctl", dataDirectory,
+            POSTGRES.logFile(dataDirectory), COMMAND_TIMEOUT);
+        started(server(broken, configuration(runner, "psql"), store)).compose(ignored -> get("/metrics"))
+            .onSuccess(response -> context.verify(() -> {
+                assertUnavailable(response, "process");
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    @Test void aPortInUseFailsTheStartAndAStoppedServerAnswersNothing(VertxTestContext context) {
+        started(defaultServer()).compose(ignored -> {
+            int port = server.actualPort();
+            var second = complete().listen("127.0.0.1", port).build();
+            return second.start().transform(start -> {
+                assertTrue(start.failed(), "A second server started on a port in use");
+                return server.stop().map(port);
+            });
+        }).compose(port -> {
+            server = null;
+            return client.get(port, "127.0.0.1", "/node").timeout(5000).send().transform(request -> {
+                assertTrue(request.failed(), "A stopped server answered a request");
+                return Future.<Void>succeededFuture();
+            });
+        }).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    private PgStatusServer defaultServer() {
+        return server(process, configuration(runner, "psql"), store);
+    }
+
+    private PgStatusServer server(PgProcessControl processControl, PgConfigurationControl configurationControl,
+                                  PgLocalStateStore localStore) {
+        return complete().process(processControl).configuration(configurationControl).store(localStore).build();
+    }
+
+    /** A builder with every source of this test set; a case replaces the one it tests. */
+    private PgStatusServer.Builder complete() {
+        return PgStatusServer.builder().vertx(vertx).config(config).listen("127.0.0.1", 0).process(process)
+            .configuration(configuration(runner, "psql")).store(store).lease(lease).positions(positions)
+            .clusterConfiguration(clusterConfiguration);
+    }
+
+    /** The configuration of a member of this test's incarnation. */
+    private PgNodeConfig nodeConfig(String nodeId) {
+        return new PgNodeConfig("status-tests", incarnation, nodeId, MEMBERS, Duration.ofSeconds(20),
+            Duration.ofSeconds(2), Duration.ofSeconds(2), Duration.ofSeconds(5), PgWatchdogMode.OFF,
+            Map.of(NODE, new PgMemberTags(true, false, false, null)));
+    }
+
+    private static URI consul() {
+        return URI.create("http://" + CONSUL.getHost() + ":" + CONSUL.getMappedPort(8500));
+    }
+
+    private Future<Void> started(PgStatusServer created) {
+        server = created;
+        return created.start();
+    }
+
+    private PgConfigurationControl configuration(PgCommandRunner commands, String psql) {
+        return new PgSqlConfigurationControl(vertx, commands, POSTGRES.prefix(), PgSupervisedContainer.PG_CTL, psql,
+            dataDirectory, COMMAND_TIMEOUT);
+    }
+
+    private Future<HttpResponse<Buffer>> get(String path) {
+        return client.get(server.actualPort(), "127.0.0.1", path).timeout(10_000).send();
+    }
+
+    private Future<String> sql(String statement) {
+        return POSTGRES.sql(runner, statement).map(result -> {
+            assertEquals(0, result.exitCode(), result.output());
+            return result.output().strip();
+        });
+    }
+
+    /**
+     * The value of the one sample of a metric, which must carry this test's cluster, incarnation, and node labels. Fails
+     * when the metric is absent or has another label set.
+     */
+    private String metric(String body, String name) {
+        String prefix = name + "{cluster=\"status-tests\",incarnation=\"" + incarnation + "\",node=\"" + NODE + "\"} ";
+        List<String> samples = body.lines().filter(line -> line.startsWith(name + "{")).toList();
+        assertEquals(1, samples.size(), "Expected one sample of " + name + ": " + body);
+        assertTrue(samples.get(0).startsWith(prefix), "Unexpected labels: " + samples.get(0));
+        return samples.get(0).substring(prefix.length()).strip();
+    }
+
+    /** 503, not cached, and a failure entry that names the source. */
+    private static void assertUnavailable(HttpResponse<Buffer> response, String source) {
+        assertEquals(503, response.statusCode(), response.bodyAsString());
+        assertEquals("no-store", response.getHeader("Cache-Control"));
+        JsonArray failed = response.bodyAsJsonObject().getJsonArray("failed");
+        assertTrue(failed.stream().anyMatch(entry -> source.equals(((JsonObject) entry).getString("source"))),
+            "The failure does not name the source " + source + ": " + response.bodyAsString());
+    }
+}
