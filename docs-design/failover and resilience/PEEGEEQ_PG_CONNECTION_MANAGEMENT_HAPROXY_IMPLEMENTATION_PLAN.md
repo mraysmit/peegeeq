@@ -1,6 +1,8 @@
 # PeeGeeQ Connection Management and HAProxy Failover — Implementation Plan
 
-**Document revision**: 2026-11-21. PP1 of §9.35 built (`PgClusterParameters`, OD-76). On the same day the closed
+**Document revision**: 2026-11-29. PP2, PP3, and PP5 of §9.35 built (the parameters record in
+`PgClusterConfiguration` and its Consul binding; the managed file; the start in recovery with the control file's
+values). §9.36 (status endpoints) and §9.37 (callbacks) designed and built. 2026-11-21: PP1 of §9.35 built (`PgClusterParameters`, OD-76). On the same day the closed
 sections (§2 to §4, §8.2, §9.1 to §9.27, §9.29 to §9.34) moved unchanged, with their numbers, to
 [the archived closed sections](../_archived/completed-records/PEEGEEQ_PG_FAILOVER_PLAN_CLOSED_SECTIONS_TO_2026-11-21.md).
 This plan now holds the contracts and gates (§5), the method (§6, §7), the phases and the evidence table (§8), the
@@ -541,7 +543,7 @@ on zero executed tests or swallowed teardown failure.
 | 7a | Architecture selection complete. One local supervisor, node-owned Consul lease, optional watchdog modes, local admission, persistent node storage, and configurable redundant endpoints. Same protocol on Linux hosts/VMs, Docker hosts, and Kubernetes. G-1 to G-7 remain qualification gates. |
 | 7b.1 | Complete: production-manager owned commit-policy enforcement and bounded failure observation. Recorded evidence in §8.1. Broad caller migration remains phase 11. |
 | 7b.2 | Partial: the coordinator port, the Consul adapter, acquisition after release, guarded release, the watchdog timing correction, local persistent contracts, supervisor-owned start and lease-loss shutdown, local admission, and the renewal loop with queued ownership operations are implemented and tested (§8.1, §9.11, §9.12). Optional watchdog modes are implemented with no-device tests (§9.13). Bootstrap scope A is implemented and tested (§9.14). Scope B increment B1, the durability boundary, is implemented and tested (§9.15). Scope B increment B2 is implemented and tested (§9.16 to §9.19, complete 2026-10-25). Remaining in 7b.2: the real-device watchdog run on a Linux host. Complete G-7 incrementally. Machine-reset qualification is not an implementation prerequisite. |
-| 7b.3 | Partial, 2026-11-21: increments P1 to P7, takeover after real lease expiry, planned stop with release, member tags, automatic rewind and rebuild, restart, reload, and `pending_restart`, coordinator configuration CC1 to CC3, and PP1 of the PostgreSQL parameters are implemented and tested (§8.1). Remaining: PP2 to PP5 (§9.35), status and metrics endpoints and callbacks (§9.28 answers 13 and 14), and the items of §8.1 row "7b.3 remaining". Prove old-writer exclusion, stale-effect rejection, repeated failover, and two-node unavailability with production-manager data assertions. |
+| 7b.3 | Partial, 2026-11-21: increments P1 to P7, takeover after real lease expiry, planned stop with release, member tags, automatic rewind and rebuild, restart, reload, and `pending_restart`, coordinator configuration CC1 to CC3, and PP1, PP2, PP3, and PP5 (the last three 2026-11-29) of the PostgreSQL parameters are implemented and tested (§8.1). Status endpoints ST1 to ST4 (§9.36) and callbacks CB1 and CB2 (§9.37) are built, 2026-11-29. Remaining: PP4 (§9.35), which waits for the owner's decision on settings that run as code; remote access to the status endpoints and the operator's edit endpoints, which wait for the owner's decision on their authentication (§9.36); the `on_role_change` callback after a re-join (§9.37); and the items of §8.1 row "7b.3 remaining". Prove old-writer exclusion, stale-effect rejection, repeated failover, and two-node unavailability with production-manager data assertions. |
 | 8a | Enable autonomous initiation on the verified common A/B boundary. No second provider, authority, or generation barrier. Test concurrent standby contenders, invalid requests, lease loss during effects, and local activation/revocation races. |
 | 8b | Complete per-node automatic ownership and bootstrap reconciliation. Prove quorum loss, namespace/restore handling, invalid records, and distinction between sidecar/observer failure and writer-supervisor death. |
 | 8c | Verify automatic infrastructure failover: host loss, asymmetric partition, supervisor death, pauses/resume, delayed ownership/keepalive, in-flight effects, and unreachable-host takeover. No remote stop receipt requirement. |
@@ -611,7 +613,10 @@ release gate.
 | 7b.3 automatic rewind and rebuild (answer 9) | Implemented and tested, 2026-11-16 (Jenkins host runs); module green in Jenkins build #41 on `18c27376`, 2026-11-20 (§9.33, "Jenkins builds #41 and #42") | `PgFailoverMonitor.rejoin(observed, writer, budget)` under the re-join quarantine: a rewind (`pg_rewind`, after a crash recovery that keeps the inhibitor), and a rebuild (`pg_basebackup` through the node's slot) when the rewind does not produce a caught-up standby. The source must hold the lease, be writable, share the system identifier, and hold the node's usable slot, checked before the stop and before any removal. Own configuration files kept; inhibitor recreated after every rewind and base backup. Reverses P-6. See §9.32. |
 | 7b.3 restart, reload, and `pending_restart` (answer 10) | Implemented and tested, 2026-11-17 and 2026-11-18 (owner's workstation, local Docker; the integration tier did not pass in one run there); module green in Jenkins build #41 on `18c27376`, 2026-11-20 (§9.33, "Jenkins builds #41 and #42") | `PgConfigurationControl` and `PgSqlConfigurationControl`: `settings()` and a `reload()` that refuses a file PostgreSQL rejects and reports an invalid value after the reload. The three existing reload sites (policy installation, follow, the admission gate) refuse a rejected file; the gate's close still installs the closed rules and ends the sessions before it fails (OD-62). `PgFailoverMonitor.reload`, `restart(observed, request)` (own stop and guarded start, re-admission of a serving writer, confirmation by postmaster start time), `scheduleRestart`, `cancelScheduledRestart`, `runScheduledRestart(observed, now)`; the schedule is node-local (`scheduled-restart.json`). Nothing outside tests calls them. See §9.33. |
 | 7b.3 coordinator configuration CC1 to CC3 (answer 12) | Implemented and tested, 2026-11-18 (owner's workstation; the classes touched, core, and guards ran); module green in Jenkins build #41 on `18c27376`, 2026-11-20 (§9.33, "Jenkins builds #41 and #42") | `PgClusterSettings` holds the lease and local-stop rule, the one copy of it; `PgNodeConfig.clusterSettings()` and `withClusterSettings(settings)`. `PgClusterConfiguration` (`read`, `create`, `update` under a revision check) with `PgClusterConfigurationContract` and the Consul adapter on `peegeeq/pg/<cluster>/<incarnation>/config`. `PgBootstrap.start` writes the deployment timing as the first record, accepts an equal record, and refuses other values before the initial intent. Nothing calls `update`; only tests construct `PgBootstrap`. See §9.34. |
-| 7b.3 remaining | Not implemented | The re-join policy cutover that restores two-peer coverage; for coordinator configuration (answer 12, §9.34), the supervisor loop that reads the settings before an acquisition, and PostgreSQL parameters in the coordinator (§9.35: PP1 built 2026-11-21, commit `1c9697d9`; PP2 to PP5 not built); status and metrics endpoints (answer 13), callbacks (answer 14), manual takeover through an operator entry point, repeated failover, controlled re-join, the production entry point and supervisor loop (no production entry point exists: `PgBootstrap`, `PgPolicyCutover`, `PgRenewalLoop`, and `PgTakeover` call monitor operations, and only tests construct them or the monitor), and routed production-manager assertions. |
+| 7b.3 cluster parameters record, PP2 (answer 12) | Implemented and tested, 2026-11-29 (Jenkins host runs; no Jenkins job build) | `PgClusterConfiguration.readParameters`, `createParameters`, `updateParameters`; `PgClusterParametersRecord(revision, parameters)`; `ConsulClusterConfiguration` binds them to `peegeeq/pg/<cluster>/<incarnation>/postgresql` with the read, write, and read-back rules of the settings record. 12 contract cases and 12 Consul wire cases. Nothing outside tests calls them. See §9.35, "PP2 status" |
+| 7b.3 managed file and start in recovery, PP3 and PP5 (answer 12) | Implemented and tested, 2026-11-29 (Jenkins host runs; no Jenkins job build) | `PgConfigurationControl` writes, reads back, and removes `peegeeq-cluster.conf` and reports its entries (`PgManagedEntry`); `PgCtlProcessControl` passes the control file's values for the five hot-standby parameters at every start in recovery, the crash recovery before a rewind included. Nothing applies the cluster parameters yet (PP4). See §9.35, "PP3 status" and "PP5 status" |
+| 7b.3 status endpoints and callbacks (answers 13 and 14) | Implemented and tested, 2026-11-29 (Jenkins host runs; no Jenkins job build) | `PgStatusServer` with `GET /node`, `/cluster`, `/history`, `/metrics`, loopback only (§9.36); `PgCallbacks` and the monitor's events (§9.37). Nothing outside tests constructs either. See §9.36 and §9.37 status records |
+| 7b.3 remaining | Not implemented | The re-join policy cutover that restores two-peer coverage; for coordinator configuration (answer 12, §9.34), the supervisor loop that reads the settings before an acquisition, and PostgreSQL parameters in the coordinator (§9.35: PP1 built 2026-11-21, commit `1c9697d9`; PP2, PP3, and PP5 built 2026-11-29; PP4 not built, waiting for the owner's decision on settings that run as code); status and metrics endpoints (answer 13), callbacks (answer 14), manual takeover through an operator entry point, repeated failover, controlled re-join, the production entry point and supervisor loop (no production entry point exists: `PgBootstrap`, `PgPolicyCutover`, `PgRenewalLoop`, and `PgTakeover` call monitor operations, and only tests construct them or the monitor), and routed production-manager assertions. |
 | G-7 full coordinator qualification | Open | Snapshot/restore, TLS, stopped-before-release, and expiry versus independent old-writer exclusion remain unverified. Component success does not close G-7. |
 
 Recorded clean installs used `mvn clean install -DskipTests -pl :<changed-module> -am`:
@@ -1113,7 +1118,8 @@ cannot change the lease timing.
 
 **Conflict found, 2026-11-18.** Coordinator design §7 says "Use the single configuration contract in system design §5.4.
 No second setting family." The record holds PostgreSQL's own parameters, not supervisor settings. PP2 adds the record
-to system design §1.1 and §5.4, so that the single contract names it.
+to system design §1.1 and §5.4, so that the single contract names it. Done on 2026-11-29; coordinator design §1.1,
+§2, §3.3, and §7 name it too.
 
 **Decisions of the implementer, 2026-11-18, under the owner's direction of 2026-11-13 to proceed without questions.
 Reversible.**
@@ -1152,6 +1158,16 @@ Reversible.**
   `pg_settings` on PostgreSQL 15.13 (`logs/parameters-probe-recovery-names-20261121.log`). The denial is by exact name:
   `recovery_prefetch` and `recovery_init_sync_method` stay allowed. Static reading: none of the three effects was
   reproduced.
+- OD-77, 2026-11-29 (PP3): each entry of `managedEntries()` also reports `pg_settings.sourcefile` of its parameter.
+  Reason: review finding 1 shows that `pg_file_settings.applied` describes the files as they are, not what PostgreSQL
+  applied, and recommends that PP4 confirms each entry by the file the setting in effect came from. Reporting it now
+  keeps the port from changing again in PP4. The supervisor's local SQL already reads `pg_file_settings` at every
+  reload (§9.33), so it needs no new right.
+- OD-78, 2026-11-29 (PP3): the managed file is read as `base64` output; the adapter removes the line breaks and decodes
+  the rest with the strict decoder, which refuses any character outside the alphabet. So its bytes are compared
+  exactly, a final line break included, and no `-w` option is needed (BusyBox and GNU `base64` differ there). A missing file is the exit code 3 of `[ -e <path> ] || exit 3`; any other non-zero exit
+  fails. Reason: the text output of `cat` passes through the command runner, which merges standard error into the
+  output, so an error message could be read as file content.
 
 **Dependency failure modes, each with a failing test before its code.**
 
@@ -1233,3 +1249,349 @@ After the probes, the comments of both files were corrected, and no code changed
 stores the record and that each supervisor renders it into its managed file. No code does either: storage is PP2, the
 file is PP3. The production file's SHA-256 therefore differs from the probe record. `rebuild-...-pp1-javadoc-`
 BUILD SUCCESS; `-pp1-javadoc-`: 16 of 16.
+
+**PP2 status, 2026-11-29.** Built: contract 2. `PgClusterConfiguration` gains `readParameters()`,
+`createParameters(parameters)`, and `updateParameters(expected, parameters)`; `PgClusterParametersRecord(revision,
+parameters)` is new; `ConsulClusterConfiguration` binds them to `peegeeq/pg/<clusterId>/<incarnation>/postgresql`.
+The adapter's read, write, read-back, and revision checks are now one copy shared by the two records; the settings
+messages are unchanged except the read-back message, which now names the record twice ("... read back differ from the
+cluster settings written"). Nothing outside tests calls the parameters operations. Design documents changed: system
+design §1.1 (a row for the cluster parameters) and §5.4; coordinator design §1.1, §2, §3.3, §7, and its build status
+line. All runs on the Jenkins host clone `/var/lib/jenkins/verify-cg/repo` at `7e61f3b2` with the PP2 files copied in
+and their SHA-256 compared with the workstation's; Temurin 27, Consul 1.22.1. Logs under `logs/`, named
+`pp2-*-host-20261129.log`:
+
+| Step | Evidence |
+|---|---|
+| Red, against the stubs | `pp2-red-build-` BUILD SUCCESS; `pp2-red-`: `ConsulClusterConfigurationIntegrationTest` 50 run, 15 failures, 7 errors. The 22 are the new parameters cases, each failing on the stub's `UnsupportedOperationException` "not implemented" where the port's exception or a result was expected. The 27 earlier cases passed. `aTokenThatWritesOnlyTheParametersCannotWriteTheTiming` passed on the stub: it writes the settings record, which was already built, and Consul's ACLs refuse it; it is existing coverage of the key separation |
+| Green | `pp2-green-build-` BUILD SUCCESS; `pp2-green-`: 50 of 50 |
+| Test added before the probes | `aParametersUpdateThatReadsBackOtherParametersFails`: the probe plan showed that no case guarded the read-back check of an update. `pp2-green2-`: 51 of 51. Its red is probe 155 |
+| Probes 150 to 156 | `pp2-mutation150-` to `-156-`, summary `pp2-mutations-`; SHA-256 of `ConsulClusterConfiguration.java` `18711c6e...1f0dda1e` before and after (`pp2-mutation-sha-before-`, `-after-`), equal to the workstation file. 150 `readParameters` reads the settings key: 16 cases failed, among them the malformed, denied-name, and non-string reads and the key check. 151 the parameters key renamed: 14 failed, three read-back cases on the key check and eleven cases on the real Consul with HTTP 403, because the tokens grant only the designed key. 152 create with `cas=1`: 7 failed, "a record already exists". 153 update with `cas=0`: 4 failed, among them "An update created parameters that did not exist". 154 create without the read-back check: `aWrittenParametersRecordThatReadsBackOtherParametersFails`. 155 update without the read-back check: `aParametersUpdateThatReadsBackOtherParametersFails`. 156 update without the revision-advance check: `aParametersUpdateWhoseReadBackDoesNotAdvanceTheRevisionFails`. Each guarding case failed on its own rule |
+| Touched classes | `pp2-final-build-` BUILD SUCCESS; `pp2-touched-`: `ConsulClusterConfigurationIntegrationTest` 51, `PgBootstrapIntegrationTest` 11, `PgBootstrapServingIntegrationTest` 15, 0 failures. The two bootstrap classes read and create the settings record through the refactored adapter |
+| Core | `pp2-core-`: 13 classes, 452, 0 failures |
+| Guards | `pp2-guards-`: 14 classes, 77, 0 failures, after the last test edit; `pp2-guards2-`, again after this record |
+
+**As built, where the code and tests differ from the design text above.**
+
+- The contract has three cases the failure-mode table does not list: the two records are separate (writing the
+  parameters neither creates nor changes the settings record), a stored value that is not a string fails the read, and
+  an update from an older read is refused. The binding has four: a token that only reads the parameters key cannot
+  write it; a token that writes only the settings key can neither read nor write the parameters key; a token that
+  writes only the parameters key cannot write the settings key (OD-69's reason, checked against Consul's ACLs); and
+  missing arguments are refused before sending, with the port's exception and one ERROR line each.
+- A `null` parameters argument is refused by `Objects.requireNonNull` before any request. Without that call the
+  adapter still throws before sending, from `parameters.toJson()`, so no probe can separate the two; no probe was run
+  for it.
+- `?consistent`, the known-leader and ACL-filter checks, the cardinality, revision, and value checks of a read, and
+  the refused-status check are one copy shared with the settings record. CC2's probes 115 to 127 guard that copy
+  through the settings cases; the parameters cases for the leader and filter checks also pass through it.
+
+**PP3 status, 2026-11-29.** Built: contract 3, with OD-77 and OD-78. `PgConfigurationControl` gains
+`MANAGED_FILE`, `managedFile()`, `writeManagedFile(content)`, `removeManagedFile()`, and `managedEntries()`;
+`PgManagedEntry(name, applied, error, pendingRestart, source, sourceFile)` is new; `PgSqlConfigurationControl`
+implements them through `sh` and SQL, and its constructor refuses a data directory path outside `[A-Za-z0-9_./-]+`.
+Nothing outside tests calls the managed-file operations. Same host clone and method as PP2; logs `pp3-*-host-20261129.log`:
+
+| Step | Evidence |
+|---|---|
+| Red, against the stubs | `pp3-red-build-` BUILD SUCCESS; `pp3-red-`: `PgSqlConfigurationControlIntegrationTest` 28 run, 9 failures, 5 errors, each one of the 14 new cases on "not implemented" or the missing path check; the 14 earlier cases passed |
+| Green | `pp3-green-build-`, `pp3-green-`: 28 of 28 |
+| Test added before the probes | `aRemovalThatLeavesTheFileInPlaceFails`: the removal's "still exists" check had no case that could fail it, because the real `rm` always removes the file. The removal command runs as `echo` through `EchoInsteadCommandRunner`. `pp3-green2-`: 29 of 29. Its red is probe 159 |
+| Probes 157 to 164 | Each run on the 15 managed-file cases, `pp3-mutation157-` to `-164-`, summary `pp3-mutations-`; SHA-256 of `PgSqlConfigurationControl.java` `324c469a...aece7b80` before and after, equal to the workstation file. 157 absence by exit 3: the absent-file and removal cases fail with "exit 3". 158 read-back check of a write: `aWriteWhoseReadBackDiffersFails`. 159 removal confirmation: `aRemovalThatLeavesTheFileInPlaceFails`. 160 line breaks not removed before the strict decoder: 5 cases, "Malformed configuration observation" on BusyBox's 76-column output. 161 path check: the construction case. 162 entries of other files: the absent-file and entries cases. 163 `sourcefile` not reported: the entries case. 164 `pending_restart` not reported: the entries case. Each guarding case failed on its own rule |
+
+**As built (PP3).**
+
+- `managedFile()` and the removal need no running server; `managedEntries()` does, and fails on a stopped one.
+- The content travels as one command argument. Linux limits one argument to 128 KiB (`MAX_ARG_STRLEN`), so a rendering
+  larger than about 96 KiB before `base64` would fail the write with the runner's error. A rendering of every
+  PostgreSQL 15 parameter is far below that; no check was added, and no test covers it.
+- The temporary file `peegeeq-cluster.conf.tmp` of a write that failed after the redirect stays in the data directory.
+  PostgreSQL does not read it, and the re-join's `*.conf` copy does not match it.
+
+**PP5 status, 2026-11-29.** Built: contract 5 for both starts in recovery. `PgCtlProcessControl.startInRecovery` and
+the crash-recovery start before a rewind read the five values from `pg_controldata` and, through `postgres -D <dir>
+-C <name>`, from the files, and pass `-c <name>=<control-file value>` for each parameter whose control-file value is
+higher. A failed or malformed read refuses the start before `pg_ctl start`. Not built: the narrowed `invalid` list of
+contract 5. A probe showed that it changes nothing, so it was removed again (see "As built (PP5)"). Same host clone and
+method; logs `pp5-*-host-20261129.log`:
+
+| Step | Evidence |
+|---|---|
+| Red, on the unchanged production files | `pp5-red-main-unchanged-` (empty diff of the two production files); `pp5-red-build-` BUILD SUCCESS; `pp5-red-`: `PgCtlProcessControlIntegrationTest` 16 run, 3 failures, 1 error: the higher control-file value (`pg_ctl start failed with exit 1`), the invalid file value (failed at `pg_ctl start`, not before it), the crash recovery before a rewind ("Starting PostgreSQL in recovery to complete crash recovery failed with exit 1"), and the unreadable control file (the start succeeded). `aRecoveryStartWithEqualValuesPassesNoOption` passed on the old code; probe 165 is its red. The reload case of `PgSqlConfigurationControlIntegrationTest` failed at its start. The server's own log of the failed starts was not read |
+| Green | `pp5-green-build-`, `pp5-green-`: `PgCtlProcessControlIntegrationTest` 16 of 16, `PgSqlConfigurationControlIntegrationTest` 30 of 30 |
+| Probes 165 to 170 | On the six contract-5 cases, `pp5-mutation165-` to `-170-`, summary `pp5-mutations-`; SHA-256 before and after equal: `PgCtlProcessControl.java` `a9ea4366...fc13472`, `PgConfigurationFiles.java` `7e007114...bbdf354b5` (the narrowed version). 165 an option also for an equal value: the equal-values case (5 options passed). 166 no option ever: the higher-value, crash-recovery, and reload cases. 167 the exit code of `postgres -C` not checked: the invalid-value case ("Malformed value of max_connections"). 168 the crash-recovery start without the options: the crash-recovery case. 170 the control-file value read as 0: the higher-value, crash-recovery, unreadable, and reload cases. **169, the command-line exclusion removed from the `invalid` list: no case failed** |
+| Module, after PP2, PP3, and PP5 | `pp5-final-build-` BUILD SUCCESS; the renamed reload case `pp5-green2-` 1 of 1; `pp5-files-restored-` empty (`PgConfigurationFiles` equal to `7e61f3b2`). Integration tier of `peegeeq-pg-failover`, `pp-module-integration-`: 27 classes, 478 tests, 0 failures, errors, or skips. Core, `pp-module-core-`: 13 classes, 452, 0 failures |
+| Probe after 169 | `pp5-cmdline-probe-` (throwaway `postgres:15.13-alpine3.20` container on the host): control file 150, files 100, start with `-o "-c max_connections=150"`. Before a reload: `pg_settings` 150, source `command line`, `pending_restart` false; the files' row `applied = f`, error "setting could not be applied". After `pg_ctl reload`: the same row, and `pending_restart` **true**. The check 11 shape (files 150, command line 200) gave the same row error before a reload |
+
+**As built (PP5).**
+
+- The narrowed `invalid` list is not built. `PgSqlConfigurationControl.reload()` reads the list only after the reload,
+  when PostgreSQL already reports the parameter pending a restart, and the list leaves out a parameter pending a
+  restart. Before a reload the list is read only by `reload()`'s first check, which uses `rejected` and `hba`, not
+  `invalid`. The change had no effect, so it was removed (`PgConfigurationFiles` is unchanged from `7e61f3b2`). The
+  reload case now asserts what PostgreSQL 15.13 does: the reload succeeds and reports `max_connections` pending a
+  restart (`aReloadAfterARecoveryStartWithTheControlFileValueSucceedsAndReportsItPending`).
+- **Danger found, for the supervisor loop.** After a start in recovery with the control file's value, a reload reports
+  the parameter pending a restart, and a restart does not clear it: the next start in recovery passes the same option
+  while the control file holds the higher value. A loop that restarts a node whenever `pending_restart` is set
+  (`PgFailoverMonitor.restart` with `onlyIfPending`) would restart that standby on every pass. What is lost: the
+  standby's availability and replay, repeatedly. Trigger: the writer raised a hot-standby parameter that the standby's
+  files give lower. Blast radius: every standby in that state. Detectability: `pending_restart` stays true, and the
+  postmaster start time changes on every pass. Safety net: none; nothing calls `restart` outside tests today.
+  Severity: ERROR (availability). The supervisor loop must not treat this parameter as a restart reason, or the
+  cluster parameters (PP4) must raise the files' value to the writer's. Recorded for the supervisor loop.
+- The value of each parameter is read with one `postgres -C` call, five calls per start in recovery, inside the start's
+  command budget. Output with anything but the number (a log line on standard error) refuses the start.
+
+### 9.36 Phase 7b.3: Status and Metrics Endpoints (Owner Answer 13), 2026-11-29 (design)
+
+Owner answer 13 (§9.28, row 13; §9.20 row 17): `/cluster`, `/history`, a node status endpoint, and `/metrics`, as
+Patroni has them. §9.28 row 13 leaves the placement to this design and names the conflict: the sidecar answers only
+`/primary` (sidecar guide §1.1, "Other paths: 404"), and the supervisor has no HTTP server.
+
+**Purpose.** An operator, and a monitoring system, can see what each supervisor sees without a shell on the node: this
+node's process, role, grant, quarantine, and scheduled restart; the cluster's writer, lease generation, policies, member
+positions, and cluster-wide records; the timeline history; and the same facts as Prometheus metrics. Success: every
+answer is read live from the source that owns the fact; a source that cannot be read makes the answer fail and names
+the source, never an older or partial success; reading changes nothing; and an endpoint that has no authentication is
+reachable only from the node itself.
+
+**Sources read, 2026-11-29.** Patroni REST API page (`rest_api.html`, read through a fetch agent; the agent's report is
+the evidence, the page was not quoted in full): the fields of `/patroni`, `/cluster`, `/history`, and `/metrics`; the
+page says nothing about authentication or access control. The sidecar guide in full. The code of `PgLeaseCoordinator`,
+`PgControlRecord`, `PgMemberPositions`, `PgClusterConfiguration`, `PgLocalStateStore`, `PgWriterGrant`,
+`PgQuarantine`, `PgScheduledRestart`, `PgNodeConfig`, `PgProcessControl`, `PgConfigurationControl`, and
+`PgDurabilityControl`.
+
+Facts the design rests on:
+
+1. Patroni serves these endpoints from its own agent, beside the health checks. Its `/history` rows are the timeline,
+   the switch LSN, the reason, and a timestamp, "very similar to the content of history files in the pg_wal
+   directory". Its `/metrics` is Prometheus text with `scope` and `name` labels on every sample.
+2. Every fact these endpoints report is held by a port or a store of `peegeeq-pg-failover`: the control record (lease
+   port), member positions (positions port), cluster settings and parameters (configuration port), grant, quarantine,
+   and scheduled restart (local store), process state (process control), and server settings (configuration
+   control). The sidecar holds none of them.
+3. The local store runs one operation at a time in submission order, so a status read waits behind a store write
+   and never interleaves with it.
+
+**Data model.** Nothing is stored. Every field is derived per request.
+
+| Datum | Source of truth or derivable | Contract |
+|---|---|---|
+| Node status (`/node`) | Derived: `PgNodeConfig`, process status, server settings when running, grant, quarantine, scheduled restart | One request reads each source once. A stopped server has no settings; that is reported as stopped, not as a failure |
+| Cluster status (`/cluster`) | Derived: the control record, the member positions, the cluster settings record, the cluster parameters record, `PgNodeConfig` membership and tags | A missing record is reported as absent; a failed read fails the answer |
+| Timeline history (`/history`) | Derived: PostgreSQL's timeline history files of the local server, read through SQL | Requires a running server. Patroni's timestamp is not available from the files; it is left out |
+| Metrics (`/metrics`) | Derived from the node and cluster status | Prometheus text format 0.0.4, labels `cluster`, `incarnation`, `node` |
+| Listen address and port | Deployment configuration of the status server | A loopback address only (OD-80) |
+
+**Contracts.**
+
+1. `PgStatusServer`: one Vert.x HTTP server per supervisor, given the node configuration and the ports and store
+   above. `start()` binds the configured loopback address and port and fails when the address is not loopback or the
+   bind fails; `stop()` closes the server and fails when the close fails. It owns no port or store and closes none.
+2. Routes: `GET /node`, `GET /cluster`, `GET /history`, `GET /metrics`. Any other path is 404; any other method on a
+   route is 405. No route changes state.
+3. One end-to-end deadline per request, the node's request timeout. Every source of an answer is read; a failed or
+   late source makes the answer 503 with a JSON body that names each failed source and its cause. No answer is
+   cached. Every response carries `Cache-Control: no-store`.
+4. Each failed request is logged once at ERROR with the failed sources: an operator who cannot read the node's state
+   is a visible fault, and the log is the only trace when no monitor reads the 503.
+
+**Decisions of the implementer, 2026-11-29, under the owner's direction of 2026-11-13 to proceed without questions.
+Reversible.**
+
+- OD-79: the endpoints are served by the supervisor (`peegeeq-pg-failover`), not by the sidecar. Reason: fact 2; the
+  sidecar would need the supervisor's ports, store, and credentials, and its contract is a read-only eligibility
+  check. Patroni also serves them from the agent (fact 1).
+- OD-80: the status server binds a loopback address only, and refuses any other address. Reason: these endpoints have
+  no authentication, and they expose the cluster's membership, writer, positions, and PostgreSQL parameters. Remote
+  access needs an authentication and transport design, which is an owner decision (below). A node-local scraper or an
+  operator on the node can use them now.
+- OD-81: the operator's edit endpoints (Patroni's `PATCH /config`, `POST /switchover`, `POST /restart`, and the
+  others) are not built here. Reason: each one changes the cluster, and needs authentication before it can be
+  exposed; §9.34 and §9.35 name this answer as the operator's way to `update` and `updateParameters`, which stays open.
+- OD-82: `/history` reads PostgreSQL's history files (`pg_ls_dir('pg_wal')` and `pg_read_file`), not a coordinator
+  record. Reason: the files are the source of truth for the timelines; a coordinator copy would be stored derivable
+  data. The timestamp Patroni adds is not in the files and is left out.
+- OD-85 (ST3): the read is `PgConfigurationControl.timelineHistory()`, beside `managedEntries()`. Reason: it is an
+  observation of the local server's files through the same local SQL, and this port has one implementation and no
+  test wrapper, so no other class changes. The newest history file holds the whole chain of earlier timelines, so
+  only that file is read; on the first timeline there is none, and the history is empty.
+
+**Owner decision recorded, not needed for this increment.** Remote access to the status endpoints and any edit
+endpoint needs authentication and TLS. Options: (a) a bearer token from the deployment secret store on a TLS listener;
+(b) mutual TLS with a client certificate per operator or scraper; (c) no remote listener, with access through the
+node's own tools. Recommendation: (a) for the read endpoints and (b) for edit endpoints, because a token is simple for
+a scraper, and an edit endpoint can stop or move the writer. Recorded in the task register, Task 8.
+
+**Dependency failure modes, each with a failing test before its code.**
+
+| Dependency | Mode | Test class |
+|---|---|---|
+| HTTP server | non-loopback address refused; bind failure; stop; unknown path 404; wrong method 405 | `PgStatusServerIntegrationTest` |
+| Node sources | running writer; stopped server; quarantine; grant; scheduled restart; process control failure; store failure; settings failure | `PgStatusServerIntegrationTest` |
+| Cluster sources | no control record; owned record; positions; settings and parameters records; coordinator unreachable; malformed record | `PgStatusServerIntegrationTest` (Consul) |
+| History | first timeline (no history file); after a promotion; stopped server; malformed file | `PgStatusServerIntegrationTest` |
+| Metrics | text format, labels, and values for a writer and a stopped node; a source failure answers 503 | `PgStatusServerIntegrationTest` |
+| Deadline | a source that never answers ends the request with 503 within the deadline | `PgStatusServerIntegrationTest` |
+
+**Order of work.** ST1: the server and `/node`. ST2: `/cluster`. ST3: `/history`. ST4: `/metrics`. Each: tests and
+stubs that fail with "not implemented", red, implementation, green, mutation probes with SHA-256 records, core, and
+guards last. The design documents change in ST1: system design §1.1 component table and coordinator design §2.
+
+**ST1 status, 2026-11-29.** Built: `PgStatusServer` (builder; `start`, `stop`, `actualPort`) and `GET /node`. The JSON
+holds `clusterId`, `incarnation`, `nodeId`, `state` (`running` or `stopped`), `watchdogMode`, `tags`, `grant`,
+`quarantine` (its reason), and `scheduledRestart`, and, while PostgreSQL runs, `postgresRole` (`primary` or `standby`),
+`postmasterStartMicros`, `serverVersion`, and `pendingRestart`. A failed source answers 503 with
+`{"failed": [{"source", "error"}]}` and one ERROR line "Status request failed: ...". Test helper
+`NeverAnsweringCommandRunner` (a runner whose command never completes, for the deadline case). Nothing outside tests
+constructs the server. Host clone as before; logs `st1-*-host-20261129.log`:
+
+| Step | Evidence |
+|---|---|
+| Red, against the stub | `st1-red-build-` BUILD SUCCESS; `st1-red-`: `PgStatusServerIntegrationTest` 12 run, 2 failures, 10 errors, each on "not implemented" or the missing loopback and missing-source checks |
+| Green | `st1-green-`: 11 of 12; the one error was a test fault (the case read the port after it stopped the server). Fixed, and the store case widened before the probes so that all three store reads must be named (`grant`, `quarantine`, `scheduledRestart`); `st1-green2-`: 12 of 12 |
+| Probes 171 to 182 | `st1-mutation171-` to `-182-`, summary `st1-mutations-`; SHA-256 of `PgStatusServer.java` `127fa3c9...0a914c53f` before and after, equal to the workstation file at that step. 171 loopback check; 172, 173, 174, 181, 182 each source's failure entry (process, settings, grant, quarantine, scheduled restart); 175 the request deadline (the client timed out after 10 s); 176 `Cache-Control: no-store` (5 cases); 177 the GET-only check (405); 178 settings read only on a running server; 179 the standby role; 180 a missing source refused by name. Each guarding case failed on its own rule |
+
+**ST2 status, 2026-11-29.** Built: `GET /cluster`, and the builder's required `lease`, `positions`, and
+`clusterConfiguration`. The JSON holds `clusterId`, `incarnation`, `members` (in membership order, each with `nodeId`,
+`tags`, and its published `position` with `timeline` and `lsn`, or null), `control` (`name`, `generation`,
+`revision`, `owned`, and the `intent`; the lease holder's session identifier is not shown), `clusterSettings`, and
+`clusterParameters` (each `revision` and `values`, or null). Failed sources are named `control`, `positions`,
+`clusterSettings`, and `clusterParameters`. The test class now runs a Consul 1.22.1 server and gives each test its own
+incarnation. Logs `st2-*-host-20261129.log`:
+
+| Step | Evidence |
+|---|---|
+| Red | `st2-red-`: 15 run, 3 failures, the three `/cluster` cases ("No such status endpoint: /cluster"); the 12 ST1 cases passed with the new fixture. `aMissingSourceIsRefusedByName` passed on the stub, whose builder already held the three new checks; probe 189 is the red of those checks |
+| Green | `st2-green-build-`, `st2-green2-`: 15 of 15 |
+| Probes 183 to 191 | `st2-mutation183-` to `-191-`, summary `st2-mutations-`; SHA-256 of `PgStatusServer.java` `46cb69f3...cade7c73` before and after. 183 to 186 each cluster source's failure entry; 187 `owned`; 188 the member position; 189 a missing `lease`; 190 the `/cluster` dispatch (3 cases); 191 the parameter values. Each guarding case failed on its own rule |
+
+**ST3 status, 2026-11-29.** Built: `PgConfigurationControl.timelineHistory()` (OD-85), `PgTimelineSwitch(timeline,
+switchPosition, reason)`, and `GET /history`, which answers `{"history": [{"timeline", "switchPosition", "reason"}]}`,
+oldest switch first, or 503 naming `history`. The adapter reads the newest `pg_wal/<8 hex>.history` file through
+`pg_read_file` and skips blank lines and `#` lines. Logs `st3-*-host-20261129.log`:
+
+| Step | Evidence |
+|---|---|
+| Red | `st3-red-`: the four adapter cases and the two server cases, 6 run, 6 failed on "not implemented", the stub's exception type, or "No such status endpoint: /history" |
+| Green | `st3-green-build-`, `st3-green2-`: `PgSqlConfigurationControlIntegrationTest` 34 of 34, `PgStatusServerIntegrationTest` 17 of 17 |
+| Probes 192 to 197 | On the six cases, `st3-mutation192-` to `-197-`, summary `st3-mutations-`; SHA-256 before and after equal: `PgSqlConfigurationControl.java` `f1e03a4d...9f73633e`, `PgStatusServer.java` `c49b0aa4...91b95262`. 192 the oldest file read instead of the newest: the two-promotion case. 193 every timeline read as 1: the same. 194 the `/history` dispatch: both server cases. 195 the source failure not named: the stopped case. 196 the route: both server cases. 197 the reason dropped: the two-promotion and server cases |
+
+**ST4 status, 2026-11-29.** Built: `GET /metrics`, Prometheus text 0.0.4 (`text/plain; version=0.0.4;
+charset=utf-8`), ten gauges, each with `# HELP` and `# TYPE` lines and the labels `cluster`, `incarnation`, and `node`:
+`peegeeq_pg_postgres_running`, `_primary`, `_standby`, `_postmaster_start_time_seconds`, `_server_version`,
+`_pending_restart`, `_quarantined`, `_writer_grant_open`, `_cluster_unlocked`, `_lease_generation`. Both the node and
+the cluster answers are read; a failed source fails the scrape with 503, so that a scraper never reads zeros as a
+stopped node. `_primary` is the writable role only; its help text says it is no proof of the writer lease. Logs
+`st4-*-host-20261129.log`:
+
+| Step | Evidence |
+|---|---|
+| Red | `st4-red-`: 3 run, 3 failures, "No such status endpoint: /metrics" |
+| Cases added before green | The writer case now also opens a grant and sets a parameter pending a restart, and `aStandbyHasStandbyMetrics` is new, because no case could fail a probe that forced `_writer_grant_open`, `_pending_restart`, or `_standby` to 0. Their red is probes 202, 204, and 206 |
+| Green | `st4-green-build-`, `st4-green2-`: `PgStatusServerIntegrationTest` 21 of 21 |
+| Probes 198 to 209 | On the four metrics cases, `st4-mutation198-` to `-209-`, summary `st4-mutations-`; SHA-256 of `PgStatusServer.java` `7c1df9ad...19466c8dda` before and after. 198 the route; 199 the content type; 200 `_postgres_running` inverted; 201 `_primary`; 202 `_standby`; 203 the start time; 204 `_pending_restart`; 205 `_quarantined`; 206 `_writer_grant_open`; 207 `_cluster_unlocked`; 208 `_lease_generation`; 209 a failed source no longer failing the scrape. Each failed at least one metrics case |
+
+**Not checked for ST1 to ST4.** A Prometheus server scraping the endpoint (the format follows the text exposition
+rules, and only the tests' parser read it); a request while the supervisor's other operations run (no supervisor loop
+exists); and the timestamp column of Patroni's `/history`, which the files do not hold (OD-82).
+
+### 9.37 Phase 7b.3: Callbacks (Owner Answer 14), 2026-11-29 (design)
+
+Owner answer 14 (§9.28, row 14; §9.20 row 23): the callbacks `on_start`, `on_stop`, `on_restart`, `on_reload`, and
+`on_role_change`, as Patroni has them; each failure is logged at ERROR, and none blocks the operation.
+
+**Purpose.** A deployment can run its own command when the supervisor starts, stops, restarts, or reloads PostgreSQL,
+or changes the node's role, for example to move a virtual address, tell a load balancer, or page an operator. Success:
+the command runs after the effect it reports, with the event, the role, and the cluster; a command that fails, hangs,
+or cannot start is logged at ERROR and never changes or delays the result of the operation; callbacks run one at a
+time in the order of their events.
+
+**Sources read, 2026-11-29.** §9.20 row 23. `PgFailoverMonitor` in full. Patroni's YAML configuration page
+(`yaml_configuration.html`, section `postgresql.callbacks`, read through a fetch agent): "Patroni will pass the action,
+role and cluster name"; `on_restart` runs "when the postgres restarts (without changing role)"; `on_role_change` runs
+"when the postgres is being promoted or demoted"; the separate `before_stop` "runs synchronously, as opposed to a
+callback". The page does not state the order of the arguments, whether Patroni waits for a callback, what happens when
+one is still running, or a timeout. The argument order `<action> <role> <cluster>` below follows the page's wording;
+the queue and the timeout are this design's (OD-84).
+
+**Data model.**
+
+| Datum | Source of truth or derivable | Contract |
+|---|---|---|
+| Callback command per event | Deployment configuration of each node (as the watchdog mode, OD-64) | A command as a list of arguments; no shell is added. Absent means no callback for the event |
+| Callback timeout | Deployment configuration | Positive; the runner kills a command that outlives it |
+| Arguments of one call | Derived from the event: the event name, the role after the event (`primary`, `standby`, or `stopped`), and the cluster identity | Never stored |
+
+**Contracts.**
+
+1. `PgCallbacks`: the commands by event, the timeout, and the command runner. `PgCallbacks.none()` runs nothing.
+2. `PgFailoverMonitor.builder().callbacks(callbacks)`, optional; without it the monitor runs none. Reason: callbacks
+   are optional in Patroni, and every caller that builds a monitor today has none.
+3. Events, each fired only after its effect succeeded, with the role after the effect: `on_start` after
+   `startStandby` (standby) and `startPrimary` (primary); `on_stop` after a confirmed stop of `demote`, a demotion
+   forced by a failed renewal or keepalive, and `stopAndRelease` (stopped); `on_restart` after a restart that ran
+   (the node's role); `on_reload` after `reload` (the role observed by the reload's settings, or `unknown`);
+   `on_role_change` after `promoteStandby` (primary) and after a `rejoin` of a node that was a writer (standby).
+4. The operation's Future completes with its own result before the callback finishes; the callback is queued behind
+   earlier callbacks, and its failure, non-zero exit, or timeout is logged at ERROR with the event and the command's
+   output. Nothing else observes it.
+
+**Decisions of the implementer, reversible.** OD-83: callbacks run on the supervisor's own host, through the local
+command runner without the PostgreSQL command prefix, because they act on the deployment, not on PostgreSQL. OD-84:
+callbacks are queued one at a time instead of killing a running one as Patroni does, because a killed command can leave
+a half-done effect (for example a half-moved address), and the timeout already bounds each one.
+
+**Dependency failure modes, each with a failing test before its code.** The command writes its arguments to a file
+(normal path, every event); exits non-zero; cannot start; outlives its timeout; an operation that fails fires no
+callback; a slow callback does not delay the operation; two events run in order. Test class:
+`PgCallbacksIntegrationTest` (a real PostgreSQL, the monitor's operations).
+
+**Order of work.** CB1: `PgCallbacks` and the queue (core test with a real local command). CB2: the monitor's events
+(integration). Built after ST1 to ST4.
+
+**CB1 status, 2026-11-29.** Built: `PgCallbacks` (`Event` with the five actions, `fire(event, role)`, `drained()`,
+`none()`). The test `PgCallbacksTest` (core) runs child processes of the JVM's own launcher with small Java sources,
+as `LocalCommandRunnerTest` does, so it needs no shell. Logs `cb1-*-host-20261129.log`:
+
+| Step | Evidence |
+|---|---|
+| Red | `cb1-red-`: 8 run, 1 failure, 7 errors, on "not implemented" or the missing refusal |
+| Green | `cb1-green2-`: 8 of 8 |
+| Probes 210 to 215 | `cb1-mutation210-` to `-215-`, summary `cb1-mutations-`; SHA-256 of `PgCallbacks.java` `95fca379...7242fe` before and after. 210 no queue: the order case; 211 a non-zero exit not logged: its ERROR contract; 212 the action argument dropped: three cases; 213 the empty-command refusal; 214 the timeout refusal; 215 the failure log of a command that cannot run or outlives its timeout: two ERROR contracts |
+
+**CB2 status, 2026-11-29.** Built: `PgFailoverMonitor.builder().callbacks(callbacks)` (optional, default none) and
+the events, each fired after its operation succeeded and before the caller sees the result (`andThen`):
+`startStandby` `on_start standby`; `startPrimary` `on_start primary`; `demote`, `stopAndRelease`, and a demotion forced
+by a failed renewal or keepalive `on_stop stopped`; a restart that ran `on_restart` with the node's role, also when a
+scheduled restart runs; `reload` `on_reload` with the role the settings show after the reload, or `unknown` with a WARN
+line when they cannot be read; `promoteStandby` `on_role_change primary`. Test class `PgCallbacksIntegrationTest`
+(10 cases; Consul in dev mode, one PostgreSQL; the promotion case builds its takeover record as the promotion tests do).
+Logs `cb2-*-host-20261129.log`:
+
+| Step | Evidence |
+|---|---|
+| Red | `cb2-red-`: 10 run, 8 failures, 1 error. The nine event cases failed on "no callback"; the promotion case first failed on its own fixture (the elector refuses an initial record whose policy names the writer), which was then built through a release and `acquireAfterRelease`. `aRefusedOperationFiresNothing` passed on the stub; probe 222 is its red |
+| Green | `cb2-green-build-`, `cb2-green2-`: 10 of 10 |
+| Probes 216 to 223 | `cb2-mutation216-` to `-223-`, summary `cb2-mutations-`; SHA-256 of `PgFailoverMonitor.java` `4fd2adcc...dfc4e46a8` before and after. 216 the standby start event (6 cases); 217 the primary start event (3); 218 the stop events (2); 219 the restart event; 220 the reload event; 221 the promotion event; 222 an event fired for a refused start; 223 the restart's role |
+
+**As built (CB2).**
+
+- `on_role_change` after a re-join, in the design above, is not built: a re-join test needs a writer and a standby
+  (`PgRejoinIntegrationTest`'s two-node fixture), and no code calls `rejoin` outside tests. A re-joined node fires no
+  callback today.
+- The demotion forced by a failed renewal or keepalive fires `on_stop`, and no case covers it: a renewal failure
+  needs the coordinator to refuse the renewal, which this class does not set up. Static, not reproduced.
+- `reload` now also reads the settings after the reload, for the callback's role. The reload's own result is
+  unchanged; a failed read gives the role `unknown` and a WARN line, because only the callback's argument depends on it.
+
+**Module run after ST1 to ST4, CB1, and CB2, 2026-11-29.** On the Jenkins host, on `7e61f3b2` with the working tree
+uploaded on top. Logs `final-*-host-20261129.log`:
+
+| Step | Evidence |
+|---|---|
+| Build | `final-build-`: BUILD SUCCESS |
+| Integration tier | `final-module-integration-`: 29 classes, 513 tests, 0 failures, errors, or skips; every class tagged `INTEGRATION` in the module ran, `PgStatusServerIntegrationTest` 21 and `PgCallbacksIntegrationTest` 10 among them |
+| Core tier | `final-module-core-`: 14 classes, 460 tests, 0 failures, errors, or skips; every class tagged `CORE` ran, `PgCallbacksTest` 8 among them |
