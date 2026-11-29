@@ -5,7 +5,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -23,12 +26,18 @@ public final class PgCtlProcessControl implements PgProcessControl {
     private static final int EXIT_STOPPED = 3;
     // pg_ctl status exits 4 for a path that does not exist and for a directory that is not a database cluster.
     private static final int EXIT_NOT_A_CLUSTER = 4;
+    /**
+     * The parameters whose value on a standby must be at least the writer's, with their labels in {@code pg_controldata}
+     * (PostgreSQL 15). Patroni treats the same five this way ({@code effective_configuration}, plan §9.35, fact 5).
+     */
+    private static final Map<String, String> HOT_STANDBY = orderedLabels();
     private final PgCommandRunner runner;
     private final List<String> commandPrefix;
     private final String pgCtl;
     private final String pgRewind;
     private final String pgBasebackup;
     private final String pgControldata;
+    private final String postgres;
     private final String dataDirectory;
     private final String logFile;
     private final Duration commandTimeout;
@@ -47,6 +56,7 @@ public final class PgCtlProcessControl implements PgProcessControl {
         this.pgRewind = sibling(pgCtl, "pg_rewind");
         this.pgBasebackup = sibling(pgCtl, "pg_basebackup");
         this.pgControldata = sibling(pgCtl, "pg_controldata");
+        this.postgres = sibling(pgCtl, "postgres");
         this.dataDirectory = requireText(dataDirectory, "dataDirectory");
         this.logFile = requireText(logFile, "logFile");
         if (commandTimeout == null || commandTimeout.toSeconds() < 1) {
@@ -60,16 +70,24 @@ public final class PgCtlProcessControl implements PgProcessControl {
         return status(commandTimeout);
     }
 
+    /**
+     * A standby whose files give a lower value than the writer's for one of {@link #HOT_STANDBY} aborts recovery at
+     * start (plan §9.35, check 8). Each start in recovery therefore passes the control file's value on the command line
+     * for every such parameter, as Patroni does (OD-75).
+     */
     @Override
     public Future<Void> startInRecovery() {
-        return inhibit(commandTimeout).compose(ignored -> start());
+        long deadline = System.nanoTime() + commandTimeout.toNanos();
+        return inhibit(commandTimeout)
+            .compose(ignored -> recoveryOptions(deadline))
+            .compose(options -> start(options));
     }
 
     @Override
     public Future<Void> startPrimary() {
         return run(commandTimeout, "rm", "-f", inhibitor())
             .map(result -> requireSuccess(result, "Removing the start inhibitor"))
-            .compose(ignored -> start());
+            .compose(ignored -> start(List.of()));
     }
 
     @Override
@@ -215,8 +233,10 @@ public final class PgCtlProcessControl implements PgProcessControl {
      */
     private Future<Void> recoverAfterCrash(long deadline) {
         return bounded(deadline, this::inhibit)
-            .compose(ignored -> bounded(deadline, remaining -> run(remaining, pgCtl, "start", "-D", dataDirectory, "-w",
-                "-t", String.valueOf(Math.max(1, remaining.toSeconds())), "-l", logFile, "-o", "-c primary_conninfo=''")))
+            .compose(ignored -> recoveryOptions(deadline))
+            .compose(options -> bounded(deadline, remaining -> run(remaining, pgCtl, "start", "-D", dataDirectory, "-w",
+                "-t", String.valueOf(Math.max(1, remaining.toSeconds())), "-l", logFile, "-o",
+                startOptions(prepend("-c primary_conninfo=''", options)))))
             .map(result -> requireSuccess(result, "Starting PostgreSQL in recovery to complete crash recovery"))
             .compose(ignored -> bounded(deadline, remaining -> stopWith("fast", remaining, remaining)))
             .compose(ignored -> bounded(deadline, this::inspect))
@@ -316,13 +336,80 @@ public final class PgCtlProcessControl implements PgProcessControl {
         return slash < 0 ? program : pgCtl.substring(0, slash + 1) + program;
     }
 
-    private Future<Void> start() {
+    /**
+     * The start options of a start in recovery (plan §9.35, contract 5): {@code -c <name>=<value>} for each parameter of
+     * {@link #HOT_STANDBY} whose control-file value is higher than the value the configuration files give. The
+     * control file holds the values of the writer whose WAL the node last replayed (check 10); {@code postgres -C}
+     * reads the files as a start would (check 11). A read that fails, or output that is not a number, refuses the start
+     * before {@code pg_ctl start}; so does a file with an invalid value, which {@code postgres -C} rejects (check 12).
+     */
+    private Future<List<String>> recoveryOptions(long deadline) {
+        // The labels are read in the C locale, whatever the host's locale.
+        Future<String> controlData = bounded(deadline, remaining -> run(remaining, "env", "LC_ALL=C", pgControldata,
+            "-D", dataDirectory)).map(result -> {
+                requireSuccess(result, "pg_controldata");
+                return result.output();
+            });
+        return controlData.compose(output -> {
+            Future<List<String>> chain = Future.succeededFuture(new ArrayList<>());
+            for (var parameter : HOT_STANDBY.entrySet()) {
+                long fromControlFile = number(field(output, parameter.getValue()), "Malformed control data: " + output);
+                chain = chain.compose(collected -> bounded(deadline, remaining -> run(remaining, postgres, "-D",
+                        dataDirectory, "-C", parameter.getKey()))
+                    .map(result -> {
+                        requireSuccess(result, "postgres -C " + parameter.getKey());
+                        long fromFiles = number(result.output().strip(), "Malformed value of " + parameter.getKey()
+                            + " from postgres -C: " + result.output());
+                        if (fromControlFile > fromFiles) collected.add("-c " + parameter.getKey() + "=" + fromControlFile);
+                        return collected;
+                    }));
+            }
+            return chain;
+        });
+    }
+
+    private static Map<String, String> orderedLabels() {
+        Map<String, String> labels = new LinkedHashMap<>();
+        labels.put("max_connections", "max_connections setting");
+        labels.put("max_worker_processes", "max_worker_processes setting");
+        labels.put("max_wal_senders", "max_wal_senders setting");
+        labels.put("max_prepared_transactions", "max_prepared_xacts setting");
+        labels.put("max_locks_per_transaction", "max_locks_per_xact setting");
+        return Collections.unmodifiableMap(labels);
+    }
+
+    private static long number(String text, String failure) {
+        try {
+            return Long.parseLong(Objects.requireNonNull(text, "value"));
+        } catch (RuntimeException malformed) {
+            throw new PgProcessControlException(failure, malformed);
+        }
+    }
+
+    private static List<String> prepend(String first, List<String> options) {
+        List<String> all = new ArrayList<>();
+        all.add(first);
+        all.addAll(options);
+        return all;
+    }
+
+    /** {@code pg_ctl start -o} takes the server options as one argument. */
+    private static String startOptions(List<String> options) {
+        return String.join(" ", options);
+    }
+
+    private Future<Void> start(List<String> options) {
         return status().compose(state -> {
             if (state != PgProcessState.STOPPED) {
                 throw new PgProcessControlException("PostgreSQL is already running; start refused");
             }
-            return run(commandTimeout.plusSeconds(5), pgCtl, "start", "-D", dataDirectory, "-w",
-                "-t", String.valueOf(commandTimeout.toSeconds()), "-l", logFile);
+            List<String> command = new ArrayList<>(List.of(pgCtl, "start", "-D", dataDirectory, "-w",
+                "-t", String.valueOf(commandTimeout.toSeconds()), "-l", logFile));
+            if (!options.isEmpty()) {
+                command.add("-o");
+                command.add(startOptions(options));
+            }
+            return run(commandTimeout.plusSeconds(5), command.toArray(String[]::new));
         }).map(result -> requireSuccess(result, "pg_ctl start")).compose(ignored -> status()).map(state -> {
             if (state != PgProcessState.RUNNING) {
                 throw new PgProcessControlException("PostgreSQL is not running after start");
