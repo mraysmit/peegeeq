@@ -3,6 +3,8 @@ package dev.mars.peegeeq.failover.consul;
 import dev.mars.peegeeq.failover.PgClusterConfiguration;
 import dev.mars.peegeeq.failover.PgClusterConfigurationContract;
 import dev.mars.peegeeq.failover.PgClusterConfigurationException;
+import dev.mars.peegeeq.failover.PgClusterParameters;
+import dev.mars.peegeeq.failover.PgClusterParametersRecord;
 import dev.mars.peegeeq.failover.PgClusterSettings;
 import dev.mars.peegeeq.failover.PgNodeConfig;
 import dev.mars.peegeeq.failover.PgWatchdogMode;
@@ -33,9 +35,9 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * Consul binding of the cluster-settings contract (plan §9.34, contract 4): one real Consul server with ACLs and
- * key-scoped tokens. Cases declared here assert Consul wire details: the key and its value, the consistent read, and the
- * adapter's own argument checks.
+ * Consul binding of the cluster-configuration contract (plan §9.34, contract 4; plan §9.35, contract 2): one real Consul
+ * server with ACLs and key-scoped tokens. Cases declared here assert Consul wire details: the two keys and their values,
+ * the consistent read, the separation of the two keys by token, and the adapter's own argument checks.
  */
 @Tag(TestCategories.INTEGRATION)
 @io.vertx.junit5.Timeout(value = 120, timeUnit = TimeUnit.SECONDS)
@@ -84,7 +86,8 @@ class ConsulClusterConfigurationIntegrationTest extends PgClusterConfigurationCo
     }
 
     @Override protected Future<PgClusterConfiguration> configuration(PgNodeConfig node) {
-        return token("key \"" + key() + "\" { policy = \"write\" }").map(token -> adapter(node, endpoint(), token));
+        return token("key \"" + key() + "\" { policy = \"write\" }\nkey \"" + parametersKey()
+            + "\" { policy = \"write\" }").map(token -> adapter(node, endpoint(), token));
     }
 
     @Override protected Future<PgClusterConfiguration> writeRejectedConfiguration(PgNodeConfig node) {
@@ -105,7 +108,15 @@ class ConsulClusterConfigurationIntegrationTest extends PgClusterConfigurationCo
     }
 
     @Override protected Future<Void> storeExternally(String value) {
-        return admin.putAbs(endpoint() + "/v1/kv/" + key()).putHeader("X-Consul-Token", ADMIN_TOKEN).timeout(1000)
+        return storeAt(key(), value);
+    }
+
+    @Override protected Future<Void> storeParametersExternally(String value) {
+        return storeAt(parametersKey(), value);
+    }
+
+    private Future<Void> storeAt(String storedKey, String value) {
+        return admin.putAbs(endpoint() + "/v1/kv/" + storedKey).putHeader("X-Consul-Token", ADMIN_TOKEN).timeout(1000)
             .sendBuffer(Buffer.buffer(value)).map(response -> {
                 assertEquals(200, response.statusCode(), response.bodyAsString());
                 assertEquals("true", response.bodyAsString().strip(), "Consul did not store the external record");
@@ -243,6 +254,164 @@ class ConsulClusterConfigurationIntegrationTest extends PgClusterConfigurationCo
             .onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
     }
 
+    // ---------------------------------------------------------------- Consul wire details of the parameters record
+
+    @Test void theParametersRecordIsThePostgresqlKeyOfTheIncarnationHoldingTheParametersAsJson(VertxTestContext context) {
+        authorised().compose(writer -> writer.createParameters(SECOND_PARAMETERS))
+            .compose(created -> admin.getAbs(endpoint() + "/v1/kv/" + parametersKey())
+                .putHeader("X-Consul-Token", ADMIN_TOKEN).timeout(1000).send().map(stored -> {
+                    assertEquals(200, stored.statusCode(), stored.bodyAsString());
+                    JsonObject kv = stored.bodyAsJsonArray().getJsonObject(0);
+                    assertEquals("peegeeq/pg/settings-tests/" + incarnation + "/postgresql", kv.getString("Key"));
+                    assertEquals(created.revision(), kv.getLong("ModifyIndex"), "The revision is the ModifyIndex");
+                    assertNull(kv.getString("Session"), "The record is held by no session");
+                    String value = new String(Base64.getDecoder().decode(kv.getString("Value")), StandardCharsets.UTF_8);
+                    assertEquals(SECOND_PARAMETERS.toJson(), new JsonObject(value));
+                    return null;
+                })).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    @Test void aParametersReadWithoutAKnownLeaderFails(VertxTestContext context) {
+        answering(false, false, context).compose(PgClusterConfiguration::readParameters)
+            .onComplete(context.failing(failure -> context.verify(() -> {
+                assertInstanceOf(PgClusterConfigurationException.class, failure);
+                assertTrue(failure.getMessage().contains("no known leader"), failure.getMessage());
+                context.completeNow();
+            })));
+    }
+
+    @Test void aParametersReadThatTheServiceFilteredFails(VertxTestContext context) {
+        answering(true, true, context).compose(PgClusterConfiguration::readParameters)
+            .onComplete(context.failing(failure -> context.verify(() -> {
+                assertInstanceOf(PgClusterConfigurationException.class, failure);
+                assertTrue(failure.getMessage().contains("filtered"), failure.getMessage());
+                context.completeNow();
+            })));
+    }
+
+    @Test void aParametersWriteThatConsulAnswersFalseFails(VertxTestContext context) {
+        // Consul answers false when the compare-and-set index does not match: the write was not stored.
+        serving("false", new JsonArray().add(parametersEntry(parametersKey(), 7, FIRST_PARAMETERS)), context)
+            .compose(writer -> writer.createParameters(FIRST_PARAMETERS))
+            .onComplete(context.failing(failure -> context.verify(() -> {
+                assertInstanceOf(PgClusterConfigurationException.class, failure);
+                assertTrue(failure.getMessage().contains("did not store"), failure.getMessage());
+                context.completeNow();
+            })));
+    }
+
+    @Test void aWrittenParametersRecordThatReadsBackOtherParametersFails(VertxTestContext context) {
+        // Consul stores the write, and the read back shows other parameters: another editor wrote in between.
+        serving("true", new JsonArray().add(parametersEntry(parametersKey(), 7, SECOND_PARAMETERS)), context)
+            .compose(writer -> writer.createParameters(FIRST_PARAMETERS))
+            .onComplete(context.failing(failure -> context.verify(() -> {
+                assertInstanceOf(PgClusterConfigurationException.class, failure);
+                assertTrue(failure.getMessage().contains("differ"), failure.getMessage());
+                context.completeNow();
+            })));
+    }
+
+    @Test void aParametersUpdateThatReadsBackOtherParametersFails(VertxTestContext context) {
+        // The update is stored, and the read back shows other parameters at a later revision: another editor wrote in
+        // between, so the update is not reported as stored.
+        serving("true", new JsonArray().add(parametersEntry(parametersKey(), 9, FIRST_PARAMETERS)), context)
+            .compose(writer -> writer.updateParameters(new PgClusterParametersRecord(7, FIRST_PARAMETERS),
+                SECOND_PARAMETERS))
+            .onComplete(context.failing(failure -> context.verify(() -> {
+                assertInstanceOf(PgClusterConfigurationException.class, failure);
+                assertTrue(failure.getMessage().contains("differ"), failure.getMessage());
+                context.completeNow();
+            })));
+    }
+
+    @Test void aParametersUpdateWhoseReadBackDoesNotAdvanceTheRevisionFails(VertxTestContext context) {
+        serving("true", new JsonArray().add(parametersEntry(parametersKey(), 7, SECOND_PARAMETERS)), context)
+            .compose(writer -> writer.updateParameters(new PgClusterParametersRecord(7, FIRST_PARAMETERS),
+                SECOND_PARAMETERS))
+            .onComplete(context.failing(failure -> context.verify(() -> {
+                assertInstanceOf(PgClusterConfigurationException.class, failure);
+                assertTrue(failure.getMessage().contains("did not advance the revision"), failure.getMessage());
+                context.completeNow();
+            })));
+    }
+
+    @Test void aParametersReadThatReturnsTheSettingsKeyFails(VertxTestContext context) {
+        // A reply for the other record of the incarnation is not the parameters record.
+        serving("true", new JsonArray().add(parametersEntry(key(), 7, FIRST_PARAMETERS)), context)
+            .compose(PgClusterConfiguration::readParameters)
+            .onComplete(context.failing(failure -> context.verify(() -> {
+                assertInstanceOf(PgClusterConfigurationException.class, failure);
+                assertTrue(failure.getMessage().contains("key"), failure.getMessage());
+                context.completeNow();
+            })));
+    }
+
+    @Test void aTokenThatOnlyReadsTheParametersCannotWriteThem(VertxTestContext context) {
+        token("key \"" + parametersKey() + "\" { policy = \"read\" }")
+            .map(token -> track(adapter(nodeConfig("pg-node-1"), endpoint(), token)))
+            .compose(reader -> reader.createParameters(FIRST_PARAMETERS).transform(create -> {
+                refused(create, "A token without write on the parameters key stored parameters");
+                assertTrue(create.cause().getMessage().contains("HTTP 403"), create.cause().getMessage());
+                return reader.readParameters();
+            })).onSuccess(read -> context.verify(() -> {
+                assertEquals(Optional.empty(), read, "A refused write stored parameters");
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    @Test void aTokenThatWritesOnlyTheTimingCannotReadOrWriteTheParameters(VertxTestContext context) {
+        // The lease timing and the PostgreSQL parameters have separate keys so that their writers can be separated.
+        token("key \"" + key() + "\" { policy = \"write\" }")
+            .map(token -> track(adapter(nodeConfig("pg-node-1"), endpoint(), token)))
+            .compose(timing -> timing.createParameters(FIRST_PARAMETERS).transform(create -> {
+                refused(create, "The timing token stored parameters");
+                assertTrue(create.cause().getMessage().contains("HTTP 403"), create.cause().getMessage());
+                return timing.readParameters();
+            }).transform(read -> {
+                refused(read, "The timing token read the parameters");
+                assertTrue(read.cause().getMessage().contains("HTTP 403"), read.cause().getMessage());
+                return authorised().compose(PgClusterConfiguration::readParameters);
+            })).onSuccess(read -> context.verify(() -> {
+                assertEquals(Optional.empty(), read, "A refused write stored parameters");
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    @Test void aTokenThatWritesOnlyTheParametersCannotWriteTheTiming(VertxTestContext context) {
+        token("key \"" + parametersKey() + "\" { policy = \"write\" }")
+            .map(token -> track(adapter(nodeConfig("pg-node-1"), endpoint(), token)))
+            .compose(tuning -> tuning.create(FIRST).transform(create -> {
+                refused(create, "The parameters token stored lease timing");
+                assertTrue(create.cause().getMessage().contains("HTTP 403"), create.cause().getMessage());
+                return authorised().compose(PgClusterConfiguration::read);
+            })).onSuccess(read -> context.verify(() -> {
+                assertEquals(Optional.empty(), read, "A refused write stored lease timing");
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    @Test
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.consul.ConsulClusterConfiguration",
+        message = "Consul request rejected before sending",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgClusterConfigurationException.class,
+        minOccurrences = 3, maxOccurrences = 3)
+    void missingParametersArgumentsAreRefusedBeforeSending(VertxTestContext context) {
+        authorised().compose(writer -> writer.createParameters(null)
+            .transform(create -> refused(create, "A create without parameters was sent"))
+            .compose(ignored -> writer.updateParameters(null, FIRST_PARAMETERS))
+            .transform(update -> refused(update, "An update without the expected record was sent"))
+            .compose(ignored -> writer.createParameters(FIRST_PARAMETERS))
+            .compose(created -> writer.updateParameters(created, null))
+            .transform(update -> refused(update, "An update without parameters was sent"))
+            .compose(ignored -> writer.readParameters()))
+            .onSuccess(read -> context.verify(() -> {
+                assertEquals(FIRST_PARAMETERS, read.orElseThrow().parameters(), "A refused write changed the record");
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
     @Test void theAdapterRejectsPlainHttpToANonLoopbackEndpointAndAMissingToken() {
         var node = nodeConfig("pg-node-1");
         URI remote = URI.create("http://consul.example.test:8500");
@@ -304,6 +473,11 @@ class ConsulClusterConfigurationIntegrationTest extends PgClusterConfigurationCo
             .put("Value", Base64.getEncoder().encodeToString(settings.toJson().encode().getBytes(StandardCharsets.UTF_8)));
     }
 
+    private static JsonObject parametersEntry(String key, long revision, PgClusterParameters parameters) {
+        return new JsonObject().put("Key", key).put("ModifyIndex", revision).put("LockIndex", 0)
+            .put("Value", Base64.getEncoder().encodeToString(parameters.toJson().encode().getBytes(StandardCharsets.UTF_8)));
+    }
+
     private Future<String> token(String rules) {
         String name = "settings-" + UUID.randomUUID();
         return admin.putAbs(endpoint() + "/v1/acl/policy").putHeader("X-Consul-Token", ADMIN_TOKEN)
@@ -321,6 +495,10 @@ class ConsulClusterConfigurationIntegrationTest extends PgClusterConfigurationCo
 
     private String key() {
         return "peegeeq/pg/settings-tests/" + incarnation + "/config";
+    }
+
+    private String parametersKey() {
+        return "peegeeq/pg/settings-tests/" + incarnation + "/postgresql";
     }
 
     private static URI endpoint() {
