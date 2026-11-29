@@ -172,6 +172,98 @@ class PgCtlProcessControlIntegrationTest {
             .onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
     }
 
+    // ---------------------------------------------------------------- start in recovery (plan §9.35, contract 5)
+
+    @Test void aRecoveryStartUsesTheControlFileValueWhenItIsHigherThanTheFiles(VertxTestContext context) {
+        // Checks 8 and 11: the control file holds 150 from the last writable run, the files now say 100. A standby
+        // started with 100 aborts recovery; started with the option it runs, and the value comes from the command line.
+        POSTGRES.raiseControlFileMaxConnections(runner, control, dataDirectory, STOP_BUDGET)
+            .compose(ignored -> control.startInRecovery())
+            .compose(ignored -> POSTGRES.sql(runner, "select setting || '|' || source || '|' || pg_is_in_recovery() "
+                + "from pg_settings where name = 'max_connections'"))
+            .onSuccess(observed -> context.verify(() -> {
+                assertEquals(0, observed.exitCode(), observed.output());
+                assertEquals("150|command line|true", observed.output().strip());
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    @Test void aRecoveryStartWithEqualValuesPassesNoOption(VertxTestContext context) {
+        control.startInRecovery()
+            .compose(ignored -> POSTGRES.sql(runner, "select count(*) from pg_settings where source = 'command line' "
+                + "and name in ('max_connections', 'max_worker_processes', 'max_wal_senders', "
+                + "'max_prepared_transactions', 'max_locks_per_transaction')"))
+            .onSuccess(observed -> context.verify(() -> {
+                assertEquals(0, observed.exitCode(), observed.output());
+                assertEquals("0", observed.output().strip(), "A start option was passed although no value is higher");
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    @Test void anInvalidFileValueRefusesTheRecoveryStartBeforePgCtlStart(VertxTestContext context) {
+        // Check 12: postgres -C fails on a file with an invalid value, so the start is refused before pg_ctl start, and
+        // no server log is written.
+        POSTGRES.exec(runner, "sh", "-c", "printf 'max_connections = nonsense\\n' >> " + dataDirectory + "/postgresql.conf")
+            .compose(appended -> {
+                assertEquals(0, appended.exitCode(), appended.output());
+                return control.startInRecovery().transform(start -> refused(start, "postgres -C max_connections"));
+            })
+            .compose(ignored -> control.status())
+            .compose(status -> {
+                assertEquals(PgProcessState.STOPPED, status, "A refused start left PostgreSQL running");
+                return POSTGRES.exec(runner, "test", "-e", POSTGRES.logFile(dataDirectory));
+            })
+            .onSuccess(log -> context.verify(() -> {
+                assertEquals(1, log.exitCode(), "pg_ctl start ran although the start was refused");
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    @Test void theCrashRecoveryBeforeARewindUsesTheControlFileValueWhenItIsHigherThanTheFiles(VertxTestContext context) {
+        // A rewind first completes the crash recovery of its target with a start in recovery (plan §9.32, check 3),
+        // which aborts like any standby start when the files give a lower value than the control file (check 8). The
+        // node crashes while running with 150, and its files then give 100. Against an unreachable source the rewind
+        // then fails at pg_rewind, after the crash recovery completed.
+        var nowhere = new PgWriterEndpoint("pg-nonexistent", 5432, dataDirectory + ".pgpass");
+        control.startPrimary()
+            .compose(ignored -> POSTGRES.sql(runner, "alter system set max_connections = 150"))
+            .compose(altered -> {
+                assertEquals(0, altered.exitCode(), altered.output());
+                return control.stop(STOP_BUDGET);
+            })
+            .compose(ignored -> control.startPrimary())
+            .compose(ignored -> POSTGRES.exec(runner, PgSupervisedContainer.PG_CTL, "stop", "-D", dataDirectory,
+                "-m", "immediate", "-w"))
+            .compose(crashed -> {
+                assertEquals(0, crashed.exitCode(), crashed.output());
+                return POSTGRES.exec(runner, "sed", "-i", "/max_connections/d", dataDirectory + "/postgresql.auto.conf");
+            })
+            .compose(removed -> {
+                assertEquals(0, removed.exitCode(), removed.output());
+                return control.rewind(nowhere, "pg-node-2", Duration.ofSeconds(60))
+                    .transform(rewind -> refused(rewind, "pg_rewind failed with exit"));
+            })
+            .compose(ignored -> control.inspect())
+            .onSuccess(observed -> context.verify(() -> {
+                assertTrue(observed.orElseThrow().shutDownCleanly(),
+                    "The crash recovery did not complete: " + observed.orElseThrow().clusterState());
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    @Test void aControlFileThatCannotBeReadRefusesTheRecoveryStart(VertxTestContext context) {
+        // pg_controldata runs as echo: it exits 0, and its output is not control data.
+        var unreadable = new PgCtlProcessControl(new EchoInsteadCommandRunner(runner, "pg_controldata"),
+            POSTGRES.prefix(), PgSupervisedContainer.PG_CTL, dataDirectory, POSTGRES.logFile(dataDirectory),
+            COMMAND_TIMEOUT);
+        unreadable.startInRecovery().transform(start -> refused(start, "Malformed control data"))
+            .compose(ignored -> control.status())
+            .onSuccess(status -> context.verify(() -> {
+                assertEquals(PgProcessState.STOPPED, status, "A refused start left PostgreSQL running");
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
     /**
      * Asserts that the operation failed with a {@link PgProcessControlException} whose message starts with the prefix,
      * and succeeds. The next step follows through {@code compose}, so a failed assertion ends the chain with its own
