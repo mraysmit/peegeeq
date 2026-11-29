@@ -131,6 +131,39 @@ public final class PgSupervisedContainer implements AutoCloseable {
     }
 
     /**
+     * Leaves the data directory stopped, with 150 for {@code max_connections} in its control file and 100 in its
+     * configuration files: a writable run with 150, then the setting removed again (plan §9.35, check 10). A standby
+     * whose files give a lower value than its control file aborts recovery at start (check 8). Each step is checked;
+     * the last one reads both values back.
+     */
+    public Future<Void> raiseControlFileMaxConnections(PgCommandRunner runner, PgProcessControl process,
+                                                       String dataDirectory, Duration stopBudget) {
+        return process.startPrimary()
+            .compose(ignored -> sql(runner, "alter system set max_connections = 150"))
+            .compose(altered -> {
+                if (altered.exitCode() != 0) throw new AssertionError("ALTER SYSTEM failed: " + altered.output());
+                return process.stop(stopBudget);
+            })
+            .compose(ignored -> process.startPrimary())
+            .compose(ignored -> process.stop(stopBudget))
+            .compose(ignored -> exec(runner, "sed", "-i", "/max_connections/d", dataDirectory + "/postgresql.auto.conf"))
+            .compose(removed -> {
+                if (removed.exitCode() != 0) throw new AssertionError("The setting was not removed: " + removed.output());
+                return exec(runner, "sh", "-c", "env LC_ALL=C pg_controldata -D " + dataDirectory
+                    + " | grep 'max_connections setting'; postgres -D " + dataDirectory + " -C max_connections");
+            })
+            .map(observed -> {
+                String[] lines = observed.output().strip().split("\n");
+                if (observed.exitCode() != 0 || lines.length != 2 || !lines[0].strip().endsWith(" 150")
+                        || !"100".equals(lines[1].strip())) {
+                    throw new AssertionError("Expected 150 in the control file and 100 in the files: "
+                        + observed.output());
+                }
+                return null;
+            });
+    }
+
+    /**
      * Stops whatever server uses this data directory. Exit 0 is stopped now; exit 1 is not running. A status of 3 is
      * stopped; 4 is a data directory that does not exist, which a test of a rebuild can leave, and runs no server.
      */
