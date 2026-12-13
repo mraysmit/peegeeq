@@ -1,12 +1,15 @@
 # PeeGeeQ Connection Management and HAProxy Failover — Implementation Plan
 
-**Document revision**: 2026-11-29. PP2, PP3, and PP5 of §9.35 built (the parameters record in
+**Document revision**: 2026-12-13. Defect D46 fixed in `PgCtlProcessControl` (§9.38). Status text that still
+described the state of 2026-11-21 corrected (this header, the section table, §8 phase 7b.3, §8.1, the §9 map), and the
+guard run of 2026-11-29 added to §9.37. 2026-11-29: PP2, PP3, and PP5 of §9.35 built (the parameters record in
 `PgClusterConfiguration` and its Consul binding; the managed file; the start in recovery with the control file's
 values). §9.36 (status endpoints) and §9.37 (callbacks) designed and built. 2026-11-21: PP1 of §9.35 built (`PgClusterParameters`, OD-76). On the same day the closed
 sections (§2 to §4, §8.2, §9.1 to §9.27, §9.29 to §9.34) moved unchanged, with their numbers, to
 [the archived closed sections](../_archived/completed-records/PEEGEEQ_PG_FAILOVER_PLAN_CLOSED_SECTIONS_TO_2026-11-21.md).
 This plan now holds the contracts and gates (§5), the method (§6, §7), the phases and the evidence table (§8), the
-owner decisions of 2026-11-13 (§9.28), and the open design (§9.35). The decisions are OD-1 to OD-76.
+owner decisions of 2026-11-13 (§9.28), the PostgreSQL parameters (§9.35, PP4 open), the status endpoints (§9.36), the
+callbacks (§9.37), and defect D46 (§9.38). The decisions are OD-1 to OD-85.
 **Corrected**: 2026-11-25, the P7 probes rerun (§9.28 status). 2026-11-28: PP1 is committed in `1c9697d9`. On
 2026-11-21 at 17:55 the history was rewritten to remove co-author trailers; each commit kept its tree and dates and got
 a new hash, and the old hashes resolve in no branch. Every hash in this plan is now the `master` commit with the same
@@ -31,7 +34,7 @@ prerequisites for the next implementation phase.
 | §6 | TDD method |
 | §7 | Scenario coverage |
 | §8 | Phases, and §8.1 what is built with its evidence |
-| §9 | Map of the increment records; §9.28 owner decisions of 2026-11-13; §9.35 PostgreSQL parameters (open) |
+| §9 | Map of the increment records; §9.28 owner decisions of 2026-11-13; §9.35 PostgreSQL parameters (PP4 open); §9.36 status endpoints; §9.37 callbacks; §9.38 defect D46 |
 
 ---
 
@@ -543,7 +546,7 @@ on zero executed tests or swallowed teardown failure.
 | 7a | Architecture selection complete. One local supervisor, node-owned Consul lease, optional watchdog modes, local admission, persistent node storage, and configurable redundant endpoints. Same protocol on Linux hosts/VMs, Docker hosts, and Kubernetes. G-1 to G-7 remain qualification gates. |
 | 7b.1 | Complete: production-manager owned commit-policy enforcement and bounded failure observation. Recorded evidence in §8.1. Broad caller migration remains phase 11. |
 | 7b.2 | Partial: the coordinator port, the Consul adapter, acquisition after release, guarded release, the watchdog timing correction, local persistent contracts, supervisor-owned start and lease-loss shutdown, local admission, and the renewal loop with queued ownership operations are implemented and tested (§8.1, §9.11, §9.12). Optional watchdog modes are implemented with no-device tests (§9.13). Bootstrap scope A is implemented and tested (§9.14). Scope B increment B1, the durability boundary, is implemented and tested (§9.15). Scope B increment B2 is implemented and tested (§9.16 to §9.19, complete 2026-10-25). Remaining in 7b.2: the real-device watchdog run on a Linux host. Complete G-7 incrementally. Machine-reset qualification is not an implementation prerequisite. |
-| 7b.3 | Partial, 2026-11-21: increments P1 to P7, takeover after real lease expiry, planned stop with release, member tags, automatic rewind and rebuild, restart, reload, and `pending_restart`, coordinator configuration CC1 to CC3, and PP1, PP2, PP3, and PP5 (the last three 2026-11-29) of the PostgreSQL parameters are implemented and tested (§8.1). Status endpoints ST1 to ST4 (§9.36) and callbacks CB1 and CB2 (§9.37) are built, 2026-11-29. Remaining: PP4 (§9.35), which waits for the owner's decision on settings that run as code; remote access to the status endpoints and the operator's edit endpoints, which wait for the owner's decision on their authentication (§9.36); the `on_role_change` callback after a re-join (§9.37); and the items of §8.1 row "7b.3 remaining". Prove old-writer exclusion, stale-effect rejection, repeated failover, and two-node unavailability with production-manager data assertions. |
+| 7b.3 | Partial, 2026-11-29: increments P1 to P7, takeover after real lease expiry, planned stop with release, member tags, automatic rewind and rebuild, restart, reload, and `pending_restart`, coordinator configuration CC1 to CC3, and PP1, PP2, PP3, and PP5 (the last three 2026-11-29) of the PostgreSQL parameters are implemented and tested (§8.1). Status endpoints ST1 to ST4 (§9.36) and callbacks CB1 and CB2 (§9.37) are built, 2026-11-29. Remaining: PP4 (§9.35), which waits for the owner's decision on settings that run as code; remote access to the status endpoints and the operator's edit endpoints, which wait for the owner's decision on their authentication (§9.36); the `on_role_change` callback after a re-join (§9.37); and the items of §8.1 row "7b.3 remaining". Prove old-writer exclusion, stale-effect rejection, repeated failover, and two-node unavailability with production-manager data assertions. |
 | 8a | Enable autonomous initiation on the verified common A/B boundary. No second provider, authority, or generation barrier. Test concurrent standby contenders, invalid requests, lease loss during effects, and local activation/revocation races. |
 | 8b | Complete per-node automatic ownership and bootstrap reconciliation. Prove quorum loss, namespace/restore handling, invalid records, and distinction between sidecar/observer failure and writer-supervisor death. |
 | 8c | Verify automatic infrastructure failover: host loss, asymmetric partition, supervisor death, pauses/resume, delayed ownership/keepalive, in-flight effects, and unreachable-host takeover. No remote stop receipt requirement. |
@@ -571,13 +574,13 @@ old-writer exclusion. Optional watchdog mode alone is not exclusion evidence.
 This reconciliation records completed implementation slices. It does not close any new
 runtime or production qualification obligation. Task 8 carries the same status and next scope.
 
-### 8.1 Current Implementation and Recorded Evidence, 2026-10-08 to 2026-11-21
+### 8.1 Current Implementation and Recorded Evidence, 2026-10-08 to 2026-12-13
 
 Source inventory and saved logs were checked for the 2026-10-08 reconciliation. The runs dated
 2026-10-08 are recorded runs, not new test executions. The runs dated 2026-10-09 were executed
 for that day's revision. The rows dated 2026-10-21 and 2026-10-22 have their runs in §9.12 to
-§9.15. The rows dated 2026-10-24 to 2026-11-18 have their runs in §9.16 to §9.34. None is a
-release gate.
+§9.15. The rows dated 2026-10-24 to 2026-11-18 have their runs in §9.16 to §9.34. The rows dated 2026-11-21 to
+2026-12-13 have their runs in §9.35 to §9.38. None is a release gate.
 
 | Slice | State | Artifact and limit |
 |---|---|---|
@@ -616,7 +619,8 @@ release gate.
 | 7b.3 cluster parameters record, PP2 (answer 12) | Implemented and tested, 2026-11-29 (Jenkins host runs; no Jenkins job build) | `PgClusterConfiguration.readParameters`, `createParameters`, `updateParameters`; `PgClusterParametersRecord(revision, parameters)`; `ConsulClusterConfiguration` binds them to `peegeeq/pg/<cluster>/<incarnation>/postgresql` with the read, write, and read-back rules of the settings record. 12 contract cases and 12 Consul wire cases. Nothing outside tests calls them. See §9.35, "PP2 status" |
 | 7b.3 managed file and start in recovery, PP3 and PP5 (answer 12) | Implemented and tested, 2026-11-29 (Jenkins host runs; no Jenkins job build) | `PgConfigurationControl` writes, reads back, and removes `peegeeq-cluster.conf` and reports its entries (`PgManagedEntry`); `PgCtlProcessControl` passes the control file's values for the five hot-standby parameters at every start in recovery, the crash recovery before a rewind included. Nothing applies the cluster parameters yet (PP4). See §9.35, "PP3 status" and "PP5 status" |
 | 7b.3 status endpoints and callbacks (answers 13 and 14) | Implemented and tested, 2026-11-29 (Jenkins host runs; no Jenkins job build) | `PgStatusServer` with `GET /node`, `/cluster`, `/history`, `/metrics`, loopback only (§9.36); `PgCallbacks` and the monitor's events (§9.37). Nothing outside tests constructs either. See §9.36 and §9.37 status records |
-| 7b.3 remaining | Not implemented | The re-join policy cutover that restores two-peer coverage; for coordinator configuration (answer 12, §9.34), the supervisor loop that reads the settings before an acquisition, and PostgreSQL parameters in the coordinator (§9.35: PP1 built 2026-11-21, commit `1c9697d9`; PP2, PP3, and PP5 built 2026-11-29; PP4 not built, waiting for the owner's decision on settings that run as code); status and metrics endpoints (answer 13), callbacks (answer 14), manual takeover through an operator entry point, repeated failover, controlled re-join, the production entry point and supervisor loop (no production entry point exists: `PgBootstrap`, `PgPolicyCutover`, `PgRenewalLoop`, and `PgTakeover` call monitor operations, and only tests construct them or the monitor), and routed production-manager assertions. |
+| 7b.3 budget messages of `PgCtlProcessControl` (defect D46) | Fixed and tested, 2026-12-13 (Jenkins host runs; working tree, no Jenkins job build) | Each operation that runs out of time names itself: stop, start in recovery, inspection, rewind, rebuild. Before, every one said "Stop budget exhausted". See §9.38 |
+| 7b.3 remaining | Not implemented | The re-join policy cutover that restores two-peer coverage; for coordinator configuration (answer 12, §9.34), the supervisor loop that reads the settings before an acquisition, and PostgreSQL parameters in the coordinator (§9.35: PP1 built 2026-11-21, commit `1c9697d9`; PP2, PP3, and PP5 built 2026-11-29; PP4 not built, waiting for the owner's decision on settings that run as code); remote access to the status endpoints and the operator's edit endpoints (answer 13; they wait for the owner's decision on authentication, §9.36); `on_role_change` after a re-join (answer 14, §9.37); manual takeover through an operator entry point, repeated failover, controlled re-join, the production entry point and supervisor loop (no production entry point exists: `PgBootstrap`, `PgPolicyCutover`, `PgRenewalLoop`, and `PgTakeover` call monitor operations, and only tests construct them or the monitor), and routed production-manager assertions. |
 | G-7 full coordinator qualification | Open | Snapshot/restore, TLS, stopped-before-release, and expiry versus independent old-writer exclusion remain unverified. Component success does not close G-7. |
 
 Recorded clean installs used `mvn clean install -DskipTests -pl :<changed-module> -am`:
@@ -774,7 +778,10 @@ Where the records of each increment are:
 | §9.1 to §9.27 (reading record, document history, 7b.2 increments, P1 to P6) | [Archived closed sections](../_archived/completed-records/PEEGEEQ_PG_FAILOVER_PLAN_CLOSED_SECTIONS_TO_2026-11-21.md) |
 | §9.28 (owner decisions of 2026-11-13, and P7) | Below |
 | §9.29 to §9.34 (takeover after expiry, planned stop, member tags, rewind and rebuild, restart and reload, coordinator configuration) | [Archived closed sections](../_archived/completed-records/PEEGEEQ_PG_FAILOVER_PLAN_CLOSED_SECTIONS_TO_2026-11-21.md) |
-| §9.35 (PostgreSQL parameters in the coordinator, open) | Below |
+| §9.35 (PostgreSQL parameters in the coordinator; PP4 open) | Below |
+| §9.36 (status and metrics endpoints) | Below |
+| §9.37 (callbacks) | Below |
+| §9.38 (defect D46, the budget message of `PgCtlProcessControl`) | Below |
 
 ### 9.28 Owner Decisions of 2026-11-13, and Increment P7: Session-Bound Member Positions, Their Contract, the Monitor Builder, and Candidate Ranking (design)
 
@@ -1595,3 +1602,49 @@ uploaded on top. Logs `final-*-host-20261129.log`:
 | Build | `final-build-`: BUILD SUCCESS |
 | Integration tier | `final-module-integration-`: 29 classes, 513 tests, 0 failures, errors, or skips; every class tagged `INTEGRATION` in the module ran, `PgStatusServerIntegrationTest` 21 and `PgCallbacksIntegrationTest` 10 among them |
 | Core tier | `final-module-core-`: 14 classes, 460 tests, 0 failures, errors, or skips; every class tagged `CORE` ran, `PgCallbacksTest` 8 among them |
+| Guards | `final-guards-`: `peegeeq-test-support`, 14 classes, 77 tests, 0 failures, errors, or skips, after the last test edit (added to this record on 2026-12-13, from the saved log) |
+
+### 9.38 Defect D46: The Budget Message of `PgCtlProcessControl`, 2026-12-13
+
+**Purpose.** When an operation of the local process control runs out of time, its error must name that operation, so
+that an operator who reads it looks at the right one: a stop, a start in recovery, an inspection, a rewind, or a
+rebuild.
+
+**Defect.** Found by reading on 2026-12-13, during a check of the 7b.3 handover against the code. `bounded`, the one
+helper that runs every time-limited step of `PgCtlProcessControl`, failed with "Stop budget exhausted before PostgreSQL
+was confirmed stopped" for every operation. Since §9.32 (inspection, rewind, rebuild) and PP5 (the option reads of a
+start in recovery) it also ran their steps, so a re-join or a standby start that ran out of time reported a stop. The
+failure itself was returned and logged; only its text named the wrong operation. The red run below reproduced it.
+
+**Data model.** One derived value, `Budget(deadline, exhausted)`: the operation's deadline and the message that names
+it. Created per call, never stored.
+
+**Contract.** Each operation creates its own budget, and every step and helper of that operation takes it:
+
+| Operation | Time limit | Message when a step would start after the deadline |
+|---|---|---|
+| `stop(budget)` | the stop budget | "Stop budget exhausted before PostgreSQL was confirmed stopped" (unchanged) |
+| `startInRecovery()` | the command timeout | "Start timeout exhausted before PostgreSQL could start in recovery" |
+| `inspect()` | the command timeout | "Command timeout exhausted before the data directory was inspected" |
+| `rewind(source, nodeId, budget)` | the rewind budget | "Rewind budget exhausted before the rewind finished" |
+| `rebuild(source, nodeId, budget)` | the rebuild budget | "Rebuild budget exhausted before the rebuild finished" |
+
+The helpers that a rewind or a rebuild runs (existence and status checks, the inspection, the crash recovery, saving
+and restoring the configuration files, the inhibitor) take the operation's budget instead of making a deadline of
+their own. Each of them used to make one equal to the time that remained, so the time limits are unchanged.
+
+**Dependency failure mode, with a failing test before the code.** The command runner answers successfully, but only
+when the command's timeout has ended, as a slow command does. The test runner `LateAnsweringCommandRunner` returns a
+real command's result at that moment, so the next step finds no time left. A 1 ms budget does not reach the message:
+`run` refuses first, with "No time remains to run <program>". Five cases in `PgCtlProcessControlIntegrationTest`, one
+per operation; the rebuild case also checks that the data directory is still there.
+
+Runs on the Jenkins host clone `/var/lib/jenkins/verify-cg/repo` (its 132 module files had the blob ids of `e96803e8`
+before the change), the changed files copied in and their SHA-256 compared with the workstation's. Logs under `logs/`,
+named `bm-*-host-20261213.log`:
+
+| Step | Evidence |
+|---|---|
+| Red, on the unchanged production file | `bm-red-main-sha-` (`a9ea4366...fc13472`, the committed file); `bm-red-build-` BUILD SUCCESS; `bm-red-`: 5 run, 4 failures, each "Stop budget exhausted before PostgreSQL was confirmed stopped" where the operation's own message was expected. The stop case passed: it pins the unchanged stop message, and probe 228 is its red |
+| Green | `bm-green-build-` BUILD SUCCESS; `bm-green-`: `PgCtlProcessControlIntegrationTest` 21 of 21, `PgRejoinControlIntegrationTest` 27 of 27 (the rewind and the rebuild through the changed helpers) |
+| Probes 224 to 229 | On the five cases, `bm-mutation224-` to `-229-`, summary `bm-mutations-`; SHA-256 of `PgCtlProcessControl.java` `90dce27d...5289ab6` before and after, equal to the workstation file. 224 to 227: the start, inspection, rewind, and rebuild message each replaced by the stop message; 228: the stop message replaced. Each failed its own case only. 229: the deadline check disabled; all five cases failed with "No time remains to run ..." |

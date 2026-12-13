@@ -5,7 +5,7 @@
 **Design revision**: 2026-10-08, Patroni-style local supervision, coordinator port, optional watchdog
 **Module**: `peegeeq-pg-failover`
 **Corrected:** 2026-11-21 against `18c27376`: supervisor count, `PgNodeConfig` contents, `PgFailoverMonitor` role, commit enforcement status, build status line.
-**Build status (2026-11-21)**: The supervisor exists as tested components in `peegeeq-pg-failover`. No production entry point runs it: no other module depends on `peegeeq-pg-failover`, and the module has no `main`. The cluster-wide PostgreSQL parameters design is in [implementation plan §9.35](PEEGEEQ_PG_CONNECTION_MANAGEMENT_HAPROXY_IMPLEMENTATION_PLAN.md); its parameter list class `PgClusterParameters` was built on 2026-11-21 and committed in `1c9697d9`, and the coordinator record that stores the list (`PgClusterConfiguration.readParameters`, `createParameters`, `updateParameters`) was built on 2026-11-29 (plan §9.35, PP2); nothing applies the list to a server yet. Checked again on 2026-11-28: no other pom names `peegeeq-pg-failover`, and its `src/main` has no `main` method.
+**Build status (checked 2026-12-13)**: The supervisor exists as tested components in `peegeeq-pg-failover`. No production entry point runs it: no other pom names `peegeeq-pg-failover`, its `src/main` has no `main` method, and nothing outside the module's own files constructs `PgFailoverMonitor`, `PgBootstrap`, or `PgStatusServer`. The cluster-wide PostgreSQL parameters design is in [implementation plan §9.35](PEEGEEQ_PG_CONNECTION_MANAGEMENT_HAPROXY_IMPLEMENTATION_PLAN.md); its parameter list class `PgClusterParameters` was built on 2026-11-21 and committed in `1c9697d9`. On 2026-11-29 the coordinator record that stores the list (`PgClusterConfiguration.readParameters`, `createParameters`, `updateParameters`, plan §9.35, PP2), the managed file `peegeeq-cluster.conf` (`PgConfigurationControl`, PP3), and the start in recovery with the control file's values (PP5) were built; nothing applies the list to a server yet (PP4 waits for an owner decision). The status endpoints (`PgStatusServer`, plan §9.36) and the callbacks (`PgCallbacks`, plan §9.37) were built the same day.
 
 ## 1. Purpose and Scope
 
@@ -84,7 +84,7 @@ lease. No remote controller can keep another node's writer lease alive.
 | `peegeeq-pg-sidecar` | Read-only eligibility combining lease, local grant, watchdog state under the selected mode, database role/identity, and synchronous coverage |
 | HAProxy | Stable routing and backend-down session shutdown; health observations do not fence writers |
 
-The first eight responsibilities belong to the `peegeeq-pg-failover` supervisor.
+The first ten responsibilities belong to the `peegeeq-pg-failover` supervisor.
 It runs once per database node. It is separate from `peegeeq-service-manager` federation and
 from the read-only sidecar. All supervisors use the same coordination namespace and protocol.
 

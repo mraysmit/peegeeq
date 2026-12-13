@@ -30,6 +30,8 @@ class PgCtlProcessControlIntegrationTest {
     private static final Logger logger = LoggerFactory.getLogger(PgCtlProcessControlIntegrationTest.class);
     private static final Duration COMMAND_TIMEOUT = Duration.ofSeconds(20);
     private static final Duration STOP_BUDGET = Duration.ofSeconds(10);
+    /** A budget or command timeout that a late answer uses up in a test of an exhausted budget. */
+    private static final Duration SHORT_TIMEOUT = Duration.ofSeconds(2);
     private static final PgSupervisedContainer POSTGRES = new PgSupervisedContainer();
     private Vertx vertx;
     private PgCommandRunner runner;
@@ -285,6 +287,62 @@ class PgCtlProcessControlIntegrationTest {
                 assertTrue(System.nanoTime() - started < TimeUnit.SECONDS.toNanos(30));
                 context.completeNow();
             })));
+    }
+
+    // ---------------------------------------------------------------- a budget that runs out names its operation
+
+    // Each operation fails when its time runs out between two steps. The failure must name that operation, so that an
+    // operator who reads it knows which operation did not finish: a stop, a start, an inspection, a rewind, or a rebuild.
+
+    @Test void aStopWhoseBudgetRunsOutSaysThatTheStopIsUnconfirmed(VertxTestContext context) {
+        // The inhibitor is created at the end of the budget, so the status check after it cannot start.
+        late("touch", COMMAND_TIMEOUT).stop(SHORT_TIMEOUT)
+            .transform(stop -> refused(stop, "Stop budget exhausted before PostgreSQL was confirmed stopped"))
+            .onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    @Test void aRecoveryStartWhoseTimeRunsOutSaysSoAndStartsNothing(VertxTestContext context) {
+        // The inhibitor is created at the end of the command timeout, so the start options cannot be read.
+        late("touch", SHORT_TIMEOUT).startInRecovery()
+            .transform(start -> refused(start, "Start timeout exhausted before PostgreSQL could start in recovery"))
+            .compose(ignored -> control.status())
+            .onSuccess(status -> context.verify(() -> {
+                assertEquals(PgProcessState.STOPPED, status, "A refused start left PostgreSQL running");
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    @Test void anInspectionWhoseTimeRunsOutSaysSo(VertxTestContext context) {
+        // The existence check answers at the end of the command timeout, so the status check cannot start.
+        late("test", SHORT_TIMEOUT).inspect()
+            .transform(inspect -> refused(inspect, "Command timeout exhausted before the data directory was inspected"))
+            .onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    @Test void aRewindWhoseBudgetRunsOutSaysSo(VertxTestContext context) {
+        // The existence check answers at the end of the budget, so the rewind stops before it changes anything.
+        var nowhere = new PgWriterEndpoint("pg-nonexistent", 5432, dataDirectory + ".pgpass");
+        late("test", COMMAND_TIMEOUT).rewind(nowhere, "pg-node-2", SHORT_TIMEOUT)
+            .transform(rewind -> refused(rewind, "Rewind budget exhausted before the rewind finished"))
+            .onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    @Test void aRebuildWhoseBudgetRunsOutSaysSoAndKeepsTheDataDirectory(VertxTestContext context) {
+        // The existence check answers at the end of the budget, so the rebuild stops before it removes anything.
+        var nowhere = new PgWriterEndpoint("pg-nonexistent", 5432, dataDirectory + ".pgpass");
+        late("test", COMMAND_TIMEOUT).rebuild(nowhere, "pg-node-2", SHORT_TIMEOUT)
+            .transform(rebuild -> refused(rebuild, "Rebuild budget exhausted before the rebuild finished"))
+            .compose(ignored -> control.inspect())
+            .onSuccess(observed -> context.verify(() -> {
+                assertTrue(observed.isPresent(), "A rebuild that ran out of time removed the data directory");
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    /** Process control whose commands that run the program answer only when their timeout has ended. */
+    private PgProcessControl late(String program, Duration commandTimeout) {
+        return new PgCtlProcessControl(new LateAnsweringCommandRunner(vertx, runner, program), POSTGRES.prefix(),
+            PgSupervisedContainer.PG_CTL, dataDirectory, POSTGRES.logFile(dataDirectory), commandTimeout);
     }
 
     private PgProcessControl control(String pgCtl, String directory) {

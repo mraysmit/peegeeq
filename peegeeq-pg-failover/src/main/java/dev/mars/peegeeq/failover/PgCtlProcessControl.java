@@ -77,9 +77,9 @@ public final class PgCtlProcessControl implements PgProcessControl {
      */
     @Override
     public Future<Void> startInRecovery() {
-        long deadline = System.nanoTime() + commandTimeout.toNanos();
+        Budget budget = Budget.of(commandTimeout, "Start timeout exhausted before PostgreSQL could start in recovery");
         return inhibit(commandTimeout)
-            .compose(ignored -> recoveryOptions(deadline))
+            .compose(ignored -> recoveryOptions(budget))
             .compose(options -> start(options));
     }
 
@@ -95,18 +95,18 @@ public final class PgCtlProcessControl implements PgProcessControl {
         if (budget == null || budget.toMillis() <= 0) {
             return Future.failedFuture(new PgProcessControlException("Stop requires a positive budget"));
         }
-        long deadline = System.nanoTime() + budget.toNanos();
+        Budget limit = Budget.of(budget, "Stop budget exhausted before PostgreSQL was confirmed stopped");
         // Inhibit first, so that an interrupted stop still cannot be followed by a writable start.
         // A failed inhibitor does not cancel the stop; it fails the result.
-        return bounded(deadline, remaining -> inhibit(remaining)).transform(inhibited ->
-            bounded(deadline, this::status).compose(state -> state == PgProcessState.STOPPED
+        return bounded(limit, remaining -> inhibit(remaining)).transform(inhibited ->
+            bounded(limit, this::status).compose(state -> state == PgProcessState.STOPPED
                     ? Future.succeededFuture(state)
-                    : bounded(deadline, remaining -> stopWith("fast", remaining.dividedBy(2), remaining))
-                        .compose(ignored -> bounded(deadline, this::status)))
+                    : bounded(limit, remaining -> stopWith("fast", remaining.dividedBy(2), remaining))
+                        .compose(ignored -> bounded(limit, this::status)))
                 .compose(state -> state == PgProcessState.STOPPED
                     ? Future.succeededFuture(state)
-                    : bounded(deadline, remaining -> stopWith("immediate", remaining, remaining))
-                        .compose(ignored -> bounded(deadline, this::status)))
+                    : bounded(limit, remaining -> stopWith("immediate", remaining, remaining))
+                        .compose(ignored -> bounded(limit, this::status)))
                 .compose(state -> {
                     if (state != PgProcessState.STOPPED) {
                         throw new PgProcessControlException("PostgreSQL is still running after fast and immediate stop");
@@ -118,7 +118,7 @@ public final class PgCtlProcessControl implements PgProcessControl {
 
     @Override
     public Future<Optional<PgDataDirectory>> inspect() {
-        return inspect(commandTimeout);
+        return inspect(Budget.of(commandTimeout, "Command timeout exhausted before the data directory was inspected"));
     }
 
     /**
@@ -135,17 +135,17 @@ public final class PgCtlProcessControl implements PgProcessControl {
         if (budget == null || budget.toMillis() <= 0) {
             return Future.failedFuture(new PgProcessControlException("A rewind requires a positive budget"));
         }
-        long deadline = System.nanoTime() + budget.toNanos();
-        return bounded(deadline, this::requireStopped).compose(exists -> {
+        Budget limit = Budget.of(budget, "Rewind budget exhausted before the rewind finished");
+        return requireStopped(limit).compose(exists -> {
             if (!exists) throw new PgProcessControlException("There is no data directory to rewind");
-            return bounded(deadline, this::inspect);
+            return inspect(limit);
         }).compose(observed -> observed.orElseThrow().shutDownCleanly() ? Future.<Void>succeededFuture()
-                : recoverAfterCrash(deadline))
-            .compose(ignored -> bounded(deadline, this::saveConfiguration))
-            .compose(ignored -> bounded(deadline, remaining -> run(remaining, pgRewind, "-D", dataDirectory,
+                : recoverAfterCrash(limit))
+            .compose(ignored -> saveConfiguration(limit))
+            .compose(ignored -> bounded(limit, remaining -> run(remaining, pgRewind, "-D", dataDirectory,
                     "--source-server", sourceServer))
                 .map(result -> requireSuccess(result, "pg_rewind"))
-                .transform(rewound -> afterDataChange(deadline, rewound.succeeded())
+                .transform(rewound -> afterDataChange(limit, rewound.succeeded())
                     .transform(after -> firstFailure(rewound, after))));
     }
 
@@ -163,28 +163,27 @@ public final class PgCtlProcessControl implements PgProcessControl {
         if (budget == null || budget.toMillis() <= 0) {
             return Future.failedFuture(new PgProcessControlException("A rebuild requires a positive budget"));
         }
-        long deadline = System.nanoTime() + budget.toNanos();
-        return bounded(deadline, this::requireStopped)
-            .compose(exists -> exists ? bounded(deadline, this::saveConfiguration) : Future.<Void>succeededFuture())
-            .compose(ignored -> bounded(deadline, remaining -> run(remaining, "rm", "-rf", dataDirectory)))
+        Budget limit = Budget.of(budget, "Rebuild budget exhausted before the rebuild finished");
+        return requireStopped(limit)
+            .compose(exists -> exists ? saveConfiguration(limit) : Future.<Void>succeededFuture())
+            .compose(ignored -> bounded(limit, remaining -> run(remaining, "rm", "-rf", dataDirectory)))
             .map(result -> requireSuccess(result, "Removing the data directory"))
-            .compose(ignored -> bounded(deadline, remaining -> run(remaining, pgBasebackup, "-d", connection,
+            .compose(ignored -> bounded(limit, remaining -> run(remaining, pgBasebackup, "-d", connection,
                 "-D", dataDirectory, "-Fp", "-Xs", "-S", slot)))
             .map(result -> requireSuccess(result, "pg_basebackup"))
-            .compose(ignored -> afterDataChange(deadline, true));
+            .compose(ignored -> afterDataChange(limit, true));
     }
 
     /**
      * Absence first, by the path itself: {@code pg_ctl status} exits 4 both for a path that does not exist and for a
      * directory that is not a database cluster, and only the first is absent. Then the status, then the control file.
      */
-    private Future<Optional<PgDataDirectory>> inspect(Duration timeout) {
-        long deadline = System.nanoTime() + timeout.toNanos();
-        return bounded(deadline, this::exists).compose(exists -> {
+    private Future<Optional<PgDataDirectory>> inspect(Budget budget) {
+        return bounded(budget, this::exists).compose(exists -> {
             if (!exists) return Future.succeededFuture(Optional.<PgDataDirectory>empty());
-            return bounded(deadline, this::clusterStatus)
+            return bounded(budget, this::clusterStatus)
                 // The labels are read in the C locale, whatever the host's locale.
-                .compose(running -> bounded(deadline, remaining -> run(remaining, "env", "LC_ALL=C", pgControldata, "-D",
+                .compose(running -> bounded(budget, remaining -> run(remaining, "env", "LC_ALL=C", pgControldata, "-D",
                     dataDirectory)))
                 .map(result -> {
                     requireSuccess(result, "pg_controldata");
@@ -197,10 +196,9 @@ public final class PgCtlProcessControl implements PgProcessControl {
      * True when the data directory exists and PostgreSQL is stopped, false when the path does not exist. Refused while
      * PostgreSQL runs, and for an existing path that is not a database cluster: a rebuild must never remove it.
      */
-    private Future<Boolean> requireStopped(Duration timeout) {
-        long deadline = System.nanoTime() + timeout.toNanos();
-        return bounded(deadline, this::exists).compose(exists -> !exists ? Future.succeededFuture(false)
-            : bounded(deadline, this::clusterStatus).map(running -> {
+    private Future<Boolean> requireStopped(Budget budget) {
+        return bounded(budget, this::exists).compose(exists -> !exists ? Future.succeededFuture(false)
+            : bounded(budget, this::clusterStatus).map(running -> {
                 if (running) {
                     throw new PgProcessControlException(
                         "PostgreSQL is running; a rewind or a rebuild needs a stopped server");
@@ -231,15 +229,15 @@ public final class PgCtlProcessControl implements PgProcessControl {
      * Completes crash recovery without removing the inhibitor: a start in recovery with no primary connection, so that
      * only local WAL is replayed, then a fast stop. A clean state is then required.
      */
-    private Future<Void> recoverAfterCrash(long deadline) {
-        return bounded(deadline, this::inhibit)
-            .compose(ignored -> recoveryOptions(deadline))
-            .compose(options -> bounded(deadline, remaining -> run(remaining, pgCtl, "start", "-D", dataDirectory, "-w",
+    private Future<Void> recoverAfterCrash(Budget budget) {
+        return bounded(budget, this::inhibit)
+            .compose(ignored -> recoveryOptions(budget))
+            .compose(options -> bounded(budget, remaining -> run(remaining, pgCtl, "start", "-D", dataDirectory, "-w",
                 "-t", String.valueOf(Math.max(1, remaining.toSeconds())), "-l", logFile, "-o",
                 startOptions(prepend("-c primary_conninfo=''", options)))))
             .map(result -> requireSuccess(result, "Starting PostgreSQL in recovery to complete crash recovery"))
-            .compose(ignored -> bounded(deadline, remaining -> stopWith("fast", remaining, remaining)))
-            .compose(ignored -> bounded(deadline, this::inspect))
+            .compose(ignored -> bounded(budget, remaining -> stopWith("fast", remaining, remaining)))
+            .compose(ignored -> inspect(budget))
             .map(observed -> {
                 PgDataDirectory state = observed.orElseThrow();
                 if (!state.shutDownCleanly()) {
@@ -255,19 +253,18 @@ public final class PgCtlProcessControl implements PgProcessControl {
      * exists: then it holds the files from before the first change of an earlier rewind or rebuild, which are the ones
      * to keep. The copy is written under a temporary name and renamed, so a saved copy is never partial.
      */
-    private Future<Void> saveConfiguration(Duration timeout) {
-        long deadline = System.nanoTime() + timeout.toNanos();
+    private Future<Void> saveConfiguration(Budget budget) {
         String staging = saved() + ".tmp";
-        return bounded(deadline, remaining -> run(remaining, "test", "-d", saved())).compose(present -> {
+        return bounded(budget, remaining -> run(remaining, "test", "-d", saved())).compose(present -> {
             if (present.exitCode() == 0) return Future.<Void>succeededFuture();
-            return bounded(deadline, remaining -> run(remaining, "rm", "-rf", staging))
+            return bounded(budget, remaining -> run(remaining, "rm", "-rf", staging))
                 .map(result -> requireSuccess(result, "Removing a partial configuration copy"))
-                .compose(ignored -> bounded(deadline, remaining -> run(remaining, "mkdir", "-p", staging)))
+                .compose(ignored -> bounded(budget, remaining -> run(remaining, "mkdir", "-p", staging)))
                 .map(result -> requireSuccess(result, "Creating the configuration copy"))
-                .compose(ignored -> bounded(deadline, remaining -> run(remaining, "find", dataDirectory, "-maxdepth", "1",
+                .compose(ignored -> bounded(budget, remaining -> run(remaining, "find", dataDirectory, "-maxdepth", "1",
                     "-type", "f", "-name", "*.conf", "-exec", "cp", "-p", "{}", staging + "/", ";")))
                 .map(result -> requireSuccess(result, "Copying the configuration files"))
-                .compose(ignored -> bounded(deadline, remaining -> run(remaining, "mv", staging, saved())))
+                .compose(ignored -> bounded(budget, remaining -> run(remaining, "mv", staging, saved())))
                 .map(result -> requireSuccess(result, "Keeping the configuration copy"));
         });
     }
@@ -276,22 +273,21 @@ public final class PgCtlProcessControl implements PgProcessControl {
      * After a rewind or a base backup: recreates the inhibitor and restores the saved configuration files, each step run
      * even when the other fails; removes the saved copy only when the change succeeded and both steps did.
      */
-    private Future<Void> afterDataChange(long deadline, boolean changeSucceeded) {
-        Future<Void> inhibited = bounded(deadline, this::inhibit);
-        return inhibited.transform(inhibit -> bounded(deadline, this::restoreConfiguration)
+    private Future<Void> afterDataChange(Budget budget, boolean changeSucceeded) {
+        Future<Void> inhibited = bounded(budget, this::inhibit);
+        return inhibited.transform(inhibit -> restoreConfiguration(budget)
             .transform(restore -> {
                 Future<Void> both = firstFailure(inhibit, restore);
                 if (both.failed() || !changeSucceeded) return both;
-                return bounded(deadline, remaining -> run(remaining, "rm", "-rf", saved()))
+                return bounded(budget, remaining -> run(remaining, "rm", "-rf", saved()))
                     .map(result -> requireSuccess(result, "Removing the configuration copy"));
             }));
     }
 
-    private Future<Void> restoreConfiguration(Duration timeout) {
-        long deadline = System.nanoTime() + timeout.toNanos();
-        return bounded(deadline, remaining -> run(remaining, "test", "-d", saved())).compose(present -> {
+    private Future<Void> restoreConfiguration(Budget budget) {
+        return bounded(budget, remaining -> run(remaining, "test", "-d", saved())).compose(present -> {
             if (present.exitCode() != 0) return Future.<Void>succeededFuture();
-            return bounded(deadline, remaining -> run(remaining, "find", saved(), "-maxdepth", "1", "-type", "f",
+            return bounded(budget, remaining -> run(remaining, "find", saved(), "-maxdepth", "1", "-type", "f",
                 "-name", "*.conf", "-exec", "cp", "-p", "{}", dataDirectory + "/", ";"))
                 .map(result -> requireSuccess(result, "Restoring the configuration files"));
         });
@@ -343,9 +339,9 @@ public final class PgCtlProcessControl implements PgProcessControl {
      * reads the files as a start would (check 11). A read that fails, or output that is not a number, refuses the start
      * before {@code pg_ctl start}; so does a file with an invalid value, which {@code postgres -C} rejects (check 12).
      */
-    private Future<List<String>> recoveryOptions(long deadline) {
+    private Future<List<String>> recoveryOptions(Budget budget) {
         // The labels are read in the C locale, whatever the host's locale.
-        Future<String> controlData = bounded(deadline, remaining -> run(remaining, "env", "LC_ALL=C", pgControldata,
+        Future<String> controlData = bounded(budget, remaining -> run(remaining, "env", "LC_ALL=C", pgControldata,
             "-D", dataDirectory)).map(result -> {
                 requireSuccess(result, "pg_controldata");
                 return result.output();
@@ -354,7 +350,7 @@ public final class PgCtlProcessControl implements PgProcessControl {
             Future<List<String>> chain = Future.succeededFuture(new ArrayList<>());
             for (var parameter : HOT_STANDBY.entrySet()) {
                 long fromControlFile = number(field(output, parameter.getValue()), "Malformed control data: " + output);
-                chain = chain.compose(collected -> bounded(deadline, remaining -> run(remaining, postgres, "-D",
+                chain = chain.compose(collected -> bounded(budget, remaining -> run(remaining, postgres, "-D",
                         dataDirectory, "-C", parameter.getKey()))
                     .map(result -> {
                         requireSuccess(result, "postgres -C " + parameter.getKey());
@@ -449,12 +445,21 @@ public final class PgCtlProcessControl implements PgProcessControl {
     @FunctionalInterface
     private interface Step<T> { Future<T> within(Duration remaining); }
 
-    private static <T> Future<T> bounded(long deadline, Step<T> step) {
-        long remaining = deadline - System.nanoTime();
-        if (remaining <= 0) {
-            return Future.failedFuture(new PgProcessControlException(
-                "Stop budget exhausted before PostgreSQL was confirmed stopped"));
+    /**
+     * The time one operation may take, with the failure that names the operation when that time runs out. An operator
+     * who reads the failure then knows which operation did not finish: a stop, a start, an inspection, a rewind, or a
+     * rebuild. Derived for each call, never stored.
+     */
+    private record Budget(long deadline, String exhausted) {
+        static Budget of(Duration length, String exhausted) {
+            return new Budget(System.nanoTime() + length.toNanos(), exhausted);
         }
+    }
+
+    /** Runs the step with the time that remains, or fails with the budget's own failure when none remains. */
+    private static <T> Future<T> bounded(Budget budget, Step<T> step) {
+        long remaining = budget.deadline() - System.nanoTime();
+        if (remaining <= 0) return Future.failedFuture(new PgProcessControlException(budget.exhausted()));
         return step.within(Duration.ofNanos(remaining));
     }
 

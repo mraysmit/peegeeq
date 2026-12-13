@@ -1,6 +1,6 @@
 # Handover: phase 7b.3, PostgreSQL failover supervisor
 
-**Written:** 2026-10-26, at the end of the P2 session. **Last updated:** 2026-11-28 (UTC+8).
+**Written:** 2026-10-26, at the end of the P2 session. **Last updated:** 2026-12-13 (UTC+8).
 **Updated:**
 - 2026-11-03: P3, P4 design.
 - 2026-11-12: P4 to P6.
@@ -12,13 +12,14 @@
   PostgreSQL parameters in the coordinator (plan §9.35). Committed by the owner on 2026-11-19 in `18c27376`.
 - 2026-11-20: review against git, the code, the plan, and `logs/`; two review findings on plan §9.35.
 - 2026-11-21: Jenkins builds #41 and #42 on `18c27376`; PP1 (plan §9.35, OD-76).
-- 2026-11-21 13:37 (this file, `HANDOVER-7B3-PG-FAILOVER-2026-11-21-1337.md`, replaces `HANDOVER-7B3-PG-FAILOVER.md`):
+- 2026-11-21 13:37 (`HANDOVER-7B3-PG-FAILOVER-2026-11-21-1337.md` replaced `HANDOVER-7B3-PG-FAILOVER.md`):
   PP1 built; a review of every live document under `docs-design`; the task register rebuilt as an index; the plan's
   closed sections archived; 25 documents corrected; defects D1 to D13 recorded in the register.
 - 2026-11-24 and 2026-11-25: local rerun of the 2026-11-14 and 2026-11-15 Jenkins-host evidence (§3); defects D27 to
   D29 found and closed (register).
 - 2026-11-28: commit hashes, PP1, git state, and log locations corrected (§1, §3, §4, §7).
-- 2026-11-29: PP2, PP3, PP5, the status endpoints, and the callbacks built (§2, §4).
+- 2026-11-29 17:52: PP2, PP3, PP5, the status endpoints, and the callbacks built (§2, §4). The file was renamed to
+  `HANDOVER-7B3-PG-FAILOVER-2026-11-29-1752.md`, the date and time of this change.
 
 **Commit hashes.** On 2026-11-21 at 17:55 the history was rewritten to remove co-author trailers from commit messages
 (reflog: "Remove 'Co-authored-by: Copilot' trailers"). Each commit kept its tree and its dates and got a new hash.
@@ -29,10 +30,10 @@ and #42 checked out `0ffaafb6`, which is now `18c27376`.
 **For:** the next session that continues Task 8, phase 7b.3, in `peegeeq-pg-failover`.
 **Status of this document:** a briefing, not state. Status lives in code, tests, and logs. Check each claim against the
 artifact before relying on it. The authoritative records are:
-- the task register `docs-design/tasks/tasks.md`: status, the ordered pending list, and defects D1 to D44;
+- the task register `docs-design/tasks/tasks.md`: status, the ordered pending list, and defects D1 to D46;
 - the plan `docs-design/failover and resilience/PEEGEEQ_PG_CONNECTION_MANAGEMENT_HAPROXY_IMPLEMENTATION_PLAN.md`:
-  contracts (§5), the evidence table (§8.1), the owner decisions of 2026-11-13 (§9.28), and the open design of the
-  PostgreSQL parameters (§9.35);
+  contracts (§5), the evidence table (§8.1), the owner decisions of 2026-11-13 (§9.28), the PostgreSQL parameters
+  (§9.35; PP4 open), the status endpoints (§9.36), the callbacks (§9.37), and defect D46 (§9.38);
 - the archived plan sections
   `docs-design/_archived/completed-records/PEEGEEQ_PG_FAILOVER_PLAN_CLOSED_SECTIONS_TO_2026-11-21.md`: §2 to §4, §8.2,
   §9.1 to §9.27, and §9.29 to §9.34, moved unchanged with their numbers on 2026-11-21. A reference such as
@@ -62,6 +63,12 @@ artifact before relying on it. The authoritative records are:
   and asked for this handover.
 - **Owner direction, 2026-11-17** (recorded in `tasks.md`). Task 8 is completed before work on any other task starts,
   Task 9 included.
+- **Owner directions since, recorded in `tasks.md`.** 2026-11-25: Task 10 was released to run ahead of Task 8; Task 9
+  still waits for Task 8. 2026-11-26: no links in documents; a document names another by its name. 2026-11-28: "start
+  D1 now" (a Task 9 defect; done and pushed the same day).
+- **Owner rule, 2026-11-28** (`.claude/CLAUDE.md`, rule 9). Every run that starts a container or needs PostgreSQL goes
+  to the Jenkins host or a Jenkins job build, even when the workstation has Docker: "why are you running these tests on
+  my local machine when you have a powerful jenkins server".
 - **Done 2026-11-13: P7 (answers 5 to 8), implemented and probed; regression not finished.**
   - P7a: `PgMemberPositionException`; neutral `PgMemberPositionsContract`; `ConsulMemberPositionsIntegrationTest` is its
     Consul binding.
@@ -89,22 +96,45 @@ artifact before relying on it. The authoritative records are:
 - **Designed 2026-11-18: PostgreSQL parameters in the coordinator (answer 12, plan §9.35).** Plan `f793b564`. The
   feature: an operator sets PostgreSQL settings once for the whole cluster; each node's supervisor writes them into
   `peegeeq-cluster.conf`, reloads, and checks that they took effect, so that no node runs different settings after a
-  failover. PP2 to PP5 are not built.
+  failover. PP2, PP3, and PP5 were built on 2026-11-29 (below). PP4, the apply, is not built.
 - **Done 2026-11-21: PP1, `PgClusterParameters` (plan §9.35, contract 1, OD-76), commit `1c9697d9` (18:03).** The list of
   cluster-wide settings. It refuses a denied name, a name that is not lower case, and a value with a line break or NUL;
   converts to and from the JSON the coordinator will hold; and renders the file text with quotes and backslashes
   doubled. OD-76 decided review finding 2: `recovery_min_apply_delay`, the eight recovery target parameters, and
-  `promote_trigger_file` are denied. Nothing calls the class yet. Files:
+  `promote_trigger_file` are denied. Since 2026-11-29 `PgClusterParametersRecord`, `PgClusterConfiguration`,
+  `ConsulClusterConfiguration`, and `PgStatusServer` use it; nothing outside tests constructs any of them. Files:
   `peegeeq-pg-failover/src/main/java/dev/mars/peegeeq/failover/PgClusterParameters.java` and
   `peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgClusterParametersTest.java` (16 tests).
-- **Open for the owner (2026-11-21):** whether the cluster-wide parameters may contain settings PostgreSQL runs as a
-  shell command or loads as code (plan §9.35, "Danger found in PP1"); raising the Jenkins pipeline limit of 150
-  minutes; whether defect D3 means the code or the guide is wrong.
+- **Done 2026-11-29: PP2, PP3, and PP5 (plan §9.35), the status endpoints ST1 to ST4 (plan §9.36), and the callbacks
+  CB1 and CB2 (plan §9.37).** Code and tests `171341a0` to `a7f9be8c`, documents `09010c4d` to `e96803e8`; the 25
+  commits are on this workstation only (Git, below). PP2: the parameters record of the cluster configuration port and
+  its Consul key `peegeeq/pg/<cluster>/<incarnation>/postgresql`. PP3: the managed file `peegeeq-cluster.conf` and its
+  entries. PP5: every start in recovery passes the control file's values of the five hot-standby parameters, because a
+  standby started with less than the writer's value aborts recovery. ST1 to ST4: `PgStatusServer`, read-only
+  `/node`, `/cluster`, `/history`, `/metrics`, on a loopback address only (OD-80). CB1 and CB2: `PgCallbacks` and the
+  monitor's events. Left of these: PP4; `on_role_change` after a re-join (not built); a test of the `on_stop` of a
+  demotion forced by a failed renewal; remote access to the status endpoints. Evidence in §3.
+- **Done 2026-12-13, in the working tree: defect D46.** `PgCtlProcessControl` failed every operation that ran out of
+  time with "Stop budget exhausted before PostgreSQL was confirmed stopped", also a start in recovery, an inspection, a
+  rewind, and a rebuild, so the error named the wrong operation. Each operation now has a budget that carries its own
+  message. Evidence in §3.
+- **Open for the owner (2026-11-21 and 2026-11-29):** whether the cluster-wide parameters may contain settings
+  PostgreSQL runs as a shell command or loads as code (plan §9.35, "Danger found in PP1"); PP4 waits for it. How remote
+  access to the status endpoints and any edit endpoint is authenticated (plan §9.36; recommendation: a bearer token on a
+  TLS listener for reads, mutual TLS for edits, because an edit endpoint can stop or move the writer). Raising the
+  Jenkins pipeline limit of 150 minutes (`Jenkinsfile` line 48, checked 2026-12-13). Whether defect D3 means the code
+  or the guide is wrong.
 - **Document review, 2026-11-21.** Every live document under `docs-design` was read and checked against the code. The
   task register is now a short index; its earlier text is in `docs-design/tasks/archive/TASKS_REGISTER_TO_2026-11-21.md`.
   Six documents were archived. The review confirmed in code that nothing runs failover in production: no module
-  depends on `peegeeq-pg-failover`, and it has no `main`.
-- **Git on 2026-11-28.** Local `master`, `origin/master`, and the remote `refs/heads/master` are `282a1726` (checked
+  depends on `peegeeq-pg-failover`, and it has no `main`. Checked again on 2026-12-13: no other pom names the module,
+  its `src/main` has no `main` method, and outside its own file no `src/main` names `PgStatusServer` or `PgBootstrap`.
+- **Git on 2026-12-13.** Local `master` is `e96803e8`. `origin/master` and the remote `refs/heads/master` are
+  `7e61f3b2` (`git rev-parse`, `git ls-remote`; `git status`: ahead 25). The 25 commits of 2026-11-29 (`171341a0` to
+  `e96803e8`) are on this workstation only. A Jenkins job build checks out `origin/master`, so no job build has run them.
+  `282a1726..7e61f3b2` holds 39 commits of 2026-11-28 (Task 9 D1 and D35, documents, and the Jenkins-host rule), all
+  pushed. The working tree holds the 2026-12-13 changes (§4).
+- **Git on 2026-11-28.** Local `master`, `origin/master`, and the remote `refs/heads/master` were `282a1726` (checked
   with `git rev-parse` and `git ls-remote`). The PP1 files and the document review edits were committed together in
   `1c9697d9` (2026-11-21 18:03, 61 paths; the archived files are recorded as additions and renames). Later commits:
   `7e93c567` (2026-11-21), the 2026-11-22 commits `0fa37c4d` to `d0560b9c` (D14 to D23 and D25 fixed, D24 and D26
@@ -121,7 +151,7 @@ artifact before relying on it. The authoritative records are:
 
 | Item | Purpose |
 |---|---|
-| `PgFailoverMonitor.builder()` | Requires config, elector, store, process, gate, watchdog, durability, promotion, positions, configuration (added 2026-11-17); `build()` names a missing one (`NullPointerException` message = the name) |
+| `PgFailoverMonitor.builder()` | Requires config, elector, store, process, gate, watchdog, durability, promotion, positions, configuration (added 2026-11-17); `build()` names a missing one (`NullPointerException` message = the name). `callbacks(PgCallbacks)` is optional (2026-11-29, plan §9.37) and defaults to `PgCallbacks.none()` |
 | `PgFailoverMonitor.publishPosition()` | Serialized. Refused under quarantine. Observes `durability.position(self)` and publishes it |
 | `PgFailoverMonitor.advanceMemberSlots()` | Serialized. Refused under quarantine. Ensures slots for other members, reads positions, advances. Returns the members advanced |
 | `PgFailoverMonitor.takeoverCandidacy(observed)` | Serialized. Refused (synchronous, "rejected" log) when the confirmed policy does not name this node; refused under quarantine. Not preferred when another member of the confirmed policy published a higher timeline, or the same timeline beyond this node's candidate position. Missing records ignored |
@@ -130,17 +160,21 @@ artifact before relying on it. The authoritative records are:
 | `PgMemberPositions` / `ConsulMemberPositions` | Port and adapter as in §1. Failures are `PgMemberPositionException` |
 | `PgMemberPositionsContract` | Abstract contract: read-back, replace, empty, expiry, keep-alive, re-publish after expiry, unheld record, rejected write, malformed, non-member, filtered, unanswered, unreachable |
 | `PgFailoverMonitor.rejoin(observed, writer, budget)` | Added 2026-11-15 (plan §9.32). Automatic rewind, and a rebuild when the rewind does not produce a caught-up standby, under the re-join quarantine. Refuses a record naming this node or with no lease holder, and a foreign quarantine. Checks the source (writable, same system, usable slot) before the stop and again before any removal. Another system or an unreadable directory outside an interrupted re-join gets the operator quarantine |
-| `PgProcessControl.inspect`, `rewind`, `rebuild` | Added 2026-11-15. `pg_ctl status`, `pg_controldata` (C locale), `pg_rewind`, `pg_basebackup -S <own slot>`; binaries derived from the `pg_ctl` path. The node's top-level `*.conf` files are saved to `<data directory>.rejoin-saved` and restored; the inhibitor is recreated after every rewind and base backup |
+| `PgProcessControl.inspect`, `rewind`, `rebuild` | Added 2026-11-15. `pg_ctl status`, `pg_controldata` (C locale), `pg_rewind`, `pg_basebackup -S <own slot>`; binaries derived from the `pg_ctl` path. The node's top-level `*.conf` files are saved to `<data directory>.rejoin-saved` and restored; the inhibitor is recreated after every rewind and base backup. Since 2026-12-13 (D46) a step that would start after the operation's budget fails with that operation's message: "Rewind budget exhausted before the rewind finished", "Rebuild budget exhausted before the rebuild finished", "Command timeout exhausted before the data directory was inspected" |
+| `PgProcessControl.startInRecovery` (`PgCtlProcessControl`) | Since 2026-11-29 (plan §9.35, PP5). A standby started with a lower value than the writer's for a hot-standby parameter aborts recovery, so each start in recovery reads `pg_controldata` and, through `postgres -D <dir> -C <name>`, the files' values of `max_connections`, `max_worker_processes`, `max_wal_senders`, `max_prepared_transactions`, and `max_locks_per_transaction`, and passes `-c <name>=<control-file value>` for each one the control file gives higher. The crash recovery before a rewind does the same. A failed or malformed read refuses the start before `pg_ctl start`. Since 2026-12-13 (D46) running out of the command timeout fails with "Start timeout exhausted before PostgreSQL could start in recovery" |
 | `PgPromotionControl.observeSource`, `confirmCaughtUp` | Added 2026-11-15. `IDENTIFY_SYSTEM`, `READ_REPLICATION_SLOT`, and `pg_is_in_recovery()` through the node's replication role; catch-up = same system, streaming from the writer's address on its timeline, replay at or after its flush position |
-| `PgConfigurationControl` / `PgSqlConfigurationControl` | Added 2026-11-17 (plan §9.33, contract 1). `settings()`: postmaster start time, server version, recovery, parameters pending a restart (`PgServerSettings`). `reload()`: refuses a file PostgreSQL rejects before the reload, confirms by `pg_conf_load_time()`, and fails on an invalid value after the reload. Failures are `PgConfigurationException` |
+| `PgConfigurationControl` / `PgSqlConfigurationControl` | Added 2026-11-17 (plan §9.33, contract 1). `settings()`: postmaster start time, server version, recovery, parameters pending a restart (`PgServerSettings`). `reload()`: refuses a file PostgreSQL rejects before the reload, confirms by `pg_conf_load_time()`, and fails on an invalid value after the reload. Failures are `PgConfigurationException`. Since 2026-11-29: `MANAGED_FILE` (`peegeeq-cluster.conf`), `managedFile()`, `writeManagedFile(content)` (written beside its name, moved into place, read back), `removeManagedFile()`, and `managedEntries()` (`PgManagedEntry`; plan §9.35, PP3, OD-77, OD-78); and `timelineHistory()` (`PgTimelineSwitch`; plan §9.36, OD-85). Nothing outside tests calls the managed-file operations; `PgStatusServer` calls `timelineHistory` |
 | `PgConfigurationFiles` | Package-private. The one error query: `rejected`, `hba`, `invalid` lists. Also used by `PgSqlDurabilityControl.install`, `PgSqlPromotionControl.follow`, and `PgHbaAdmissionGate`, which refuse a `rejected` file; the gate's close ends the sessions first, then fails (OD-62) |
-| `PgFailoverMonitor.reload()` | Serialized. No lease, no receipt. Allowed under quarantine (OD-61) |
+| `PgFailoverMonitor.reload()` | Serialized. No lease, no receipt. Allowed under quarantine (OD-61). Since 2026-11-29 it reads the settings after the reload and fires `on_reload` with the role, or with `unknown` and a WARN line when the settings cannot be read; the reload's own result is unchanged |
 | `PgFailoverMonitor.restart(observed, request)` | Serialized. `PgRestartRequest` (own operation, `onlyIfPending`, role, `belowVersion`); `PgRestartResult(restarted, reason)`. Reload first; an unmet condition is a result (OD-57). Own stop and guarded start under the `restart` receipt, never `pg_ctl restart` (OD-54). A serving writer is admitted again with the same mode and revision (OD-58). Confirmed by a later postmaster start time |
 | `PgFailoverMonitor.scheduleRestart`, `cancelScheduledRestart`, `runScheduledRestart(observed, now)` | One `PgScheduledRestart` per node in `scheduled-restart.json` (OD-59), with the postmaster start time when scheduled; a later start cancels it; removed after its attempt. Nothing outside tests calls `runScheduledRestart` |
 | `PgClusterSettings`, `PgNodeConfig.clusterSettings()` / `withClusterSettings(settings)` | Added 2026-11-18 (plan §9.34, CC1). The four lease timing values with the lease and local-stop rule, the one copy of that rule; stored form `leaseTtlMillis`, `loopIntervalMillis`, `requestTimeoutMillis`, `stopTimeoutMillis`, exact fields, never adjusted |
-| `PgClusterConfiguration` / `ConsulClusterConfiguration` | Added 2026-11-18 (plan §9.34, CC2). `read()` (consistent; no known leader, ACL filtering, or a refused status fails), `create(settings)` (`?cas=0`), `update(expected, settings)` (`?cas=<revision>`); a reply other than `true` fails; the record is read back. Key `peegeeq/pg/<cluster>/<incarnation>/config`. `PgClusterSettingsRecord(revision, settings)`. Failures are `PgClusterConfigurationException`. `PgBootstrap` calls `read` and `create`; nothing calls `update`, and nothing outside tests constructs `PgBootstrap`. Since 2026-11-29 (plan §9.35, PP2) the port also has `readParameters`, `createParameters(parameters)`, and `updateParameters(expected, parameters)` for the cluster parameters, key `peegeeq/pg/<cluster>/<incarnation>/postgresql`, record `PgClusterParametersRecord(revision, parameters)`, with the same read, write, and read-back rules; nothing outside tests calls them |
+| `PgClusterConfiguration` / `ConsulClusterConfiguration` | Added 2026-11-18 (plan §9.34, CC2). `read()` (consistent; no known leader, ACL filtering, or a refused status fails), `create(settings)` (`?cas=0`), `update(expected, settings)` (`?cas=<revision>`); a reply other than `true` fails; the record is read back. Key `peegeeq/pg/<cluster>/<incarnation>/config`. `PgClusterSettingsRecord(revision, settings)`. Failures are `PgClusterConfigurationException`. `PgBootstrap` calls `read` and `create`; nothing calls `update`, and nothing outside tests constructs `PgBootstrap`. Since 2026-11-29 (plan §9.35, PP2) the port also has `readParameters`, `createParameters(parameters)`, and `updateParameters(expected, parameters)` for the cluster parameters, key `peegeeq/pg/<cluster>/<incarnation>/postgresql`, record `PgClusterParametersRecord(revision, parameters)`, with the same read, write, and read-back rules; `PgStatusServer` calls `readParameters`, and nothing else outside tests calls them |
 | `PgBootstrap(vertx, config, elector, settings, store, monitor, loop)` | Changed 2026-11-18 (plan §9.34, CC3). After the control-record check and before the initial intent, `start` writes the deployment timing as the first settings record, accepts an equal record, and refuses other values (`PgBootstrapException`); a failed read or write fails before the initial intent |
-| `PgClusterParameters` | Added 2026-11-21 (plan §9.35, PP1), commit `1c9697d9`. The cluster-wide PostgreSQL settings: a sorted, unmodifiable map of name to value. The constructor refuses a denied name (the supervisor's own settings, per-node endpoints, file locations and directives, and the replay and promotion settings of OD-76), a name that is not lower case, and a value with a carriage return, line feed, or NUL. `toJson`/`fromJson`: exactly the field `parameters` with string values. `render()`: a header line, then `name = 'value'` lines in name order with each quote and backslash doubled. Stores nothing, writes no file; no caller yet |
+| `PgClusterParameters` | Added 2026-11-21 (plan §9.35, PP1), commit `1c9697d9`. The cluster-wide PostgreSQL settings: a sorted, unmodifiable map of name to value. The constructor refuses a denied name (the supervisor's own settings, per-node endpoints, file locations and directives, and the replay and promotion settings of OD-76), a name that is not lower case, and a value with a carriage return, line feed, or NUL. `toJson`/`fromJson`: exactly the field `parameters` with string values. `render()`: a header line, then `name = 'value'` lines in name order with each quote and backslash doubled. Stores nothing, writes no file. Used since 2026-11-29 by the parameters record, the configuration port and its Consul adapter, and `PgStatusServer`; only tests construct them |
+| `PgStatusServer` | Added 2026-11-29 (plan §9.36, ST1 to ST4). An operator or a scraper on the node reads what the supervisor sees, without a shell: read-only `GET /node`, `/cluster`, `/history`, and `/metrics` (Prometheus text 0.0.4, ten gauges). The builder requires Vert.x, config, a loopback host (OD-80, because the endpoints have no authentication), process, configuration, store, lease, positions, and cluster configuration. Each answer is read live within the node's request timeout; a failed or late source answers 503 naming it, with one ERROR line. Nothing outside tests constructs it |
+| `PgCallbacks` | Added 2026-11-29 (plan §9.37, CB1, CB2). The deployment's own commands for `on_start`, `on_stop`, `on_restart`, `on_reload`, and `on_role_change`, for example to move a virtual address. Each runs with `<action> <role> <cluster>` after its operation succeeded, queued one at a time (OD-84), on the supervisor's host without the PostgreSQL command prefix (OD-83). A failure, non-zero exit, or timeout is logged at ERROR and never changes or delays the operation. `rejoin` fires none: `on_role_change` after a re-join is not built. Nothing outside tests constructs it |
+| `PgManagedEntry`, `PgTimelineSwitch` | Added 2026-11-29. Observations, never stored: one line of the managed file with its state (`applied`, error, pending restart, source, source file), and one timeline switch (timeline, switch position, reason) |
 | Everything listed in the 2026-11-12 handover | Unchanged except bootstrap (row above): promotion, follow, slots, lost-slot replacement, policy cutover, renewal loop, watchdog modes, admission gate, local store |
 
 ## 3. Evidence
@@ -158,6 +192,21 @@ or 2026-11-25 either: the runs of those days were made on the checkout whose com
 `git pull`. The Jenkins host's `/var/lib/jenkins/peegeeq-work/logs` has no file dated 2026-11-13, 2026-11-17,
 2026-11-18, 2026-11-24, or 2026-11-25; its newest files are the `rejoin-regress-*-20261115.log` set. So a log named
 below for one of those dates is on the machine that ran it, if it still exists, and nowhere this workstation can read.
+
+Since 2026-11-29 the runs are made on the Jenkins host clone `/var/lib/jenkins/verify-cg/repo`. Each run's script and
+log are one level up, in `/var/lib/jenkins/verify-cg/` (for example `pp5-red.log`), and a copy of each log is under
+this workstation's `logs/` with `-host-<date>` in its name (for example `logs/pp5-red-host-20261129.log`; 152 files
+dated 20261129, checked 2026-12-13).
+
+**2026-11-29, PP2, PP3, PP5, ST1 to ST4, CB1, and CB2 (plan §9.35 to §9.37).** Jenkins host clone at `7e61f3b2` with
+the working tree copied in, SHA-256 compared with the workstation's files. Red, green, and mutation probes 150 to 223
+are recorded step by step in the plan. Module run on the final code, per-class `Tests run:` lines read again on
+2026-12-13: integration tier 29 classes, 513 tests; core 14 classes, 460 tests; guards 14 classes, 77 tests; 0
+failures, errors, or skips (`final-module-integration-`, `final-module-core-`, `final-guards-host-20261129.log`). On
+2026-12-13 the SHA-256 of each changed production file at `e96803e8` equalled its last probe record
+(`ConsulClusterConfiguration` `18711c6e`, `PgSqlConfigurationControl` `f1e03a4d`, `PgCtlProcessControl` `a9ea4366`,
+`PgStatusServer` `7c1df9ad`, `PgCallbacks` `95fca379`, `PgFailoverMonitor` `4fd2adcc`), and the host clone's 132
+module files had the blob ids of `e96803e8`. So the runs tested the committed code. No Jenkins job build has run it.
 
 **2026-11-13, as reported at that handover.** On 2026-11-18 each count below was checked against its log's
 `Tests run:` lines, and the `-p7ab-mutation-sha-` before and after records were compared; they matched. (A check on
@@ -281,6 +330,12 @@ so the production file's SHA-256 now differs from the probe record. No integrati
 classes, 0 failures (`logs/peegeeq-test-support-guards-docreview-20261121.log`). A link check of the live documents
 found no broken relative link.
 
+**2026-12-13, D46 (plan §9.38).** Jenkins host clone `/var/lib/jenkins/verify-cg/repo`, its module files checked
+equal to `e96803e8` first; the changed files copied in, SHA-256 compared. Logs `logs/bm-*-host-20261213.log`. Red on the
+committed production file (`a9ea4366`): 5 run, 4 failures, each the stop message where the operation's own message was
+expected. Green: `PgCtlProcessControlIntegrationTest` 21 of 21, `PgRejoinControlIntegrationTest` 27 of 27. Probes 224
+to 229 detected, each on its own case; SHA-256 of `PgCtlProcessControl.java` `90dce27d` before and after.
+
 ## 4. Next steps
 
 The ordered list of pending Task 8 work is in the task register, `docs-design/tasks/tasks.md`, section "Task 8"; it
@@ -292,11 +347,17 @@ built the same day, and so were the status endpoints (plan §9.36, `PgStatusServ
 endpoints waits for the owner's decision on its authentication (register, Task 8). The next item without a ruling is
 the rest of 7b.3 (register, Task 8, item 4).
 
+State on 2026-12-13: the 2026-11-29 work is committed on this workstation and not on `origin/master` (§1, Git), so
+the next Jenkins job build of the module runs it only once it is there. The working tree holds the D46 fix
+(`PgCtlProcessControl.java`, `PgCtlProcessControlIntegrationTest.java`, the new `LateAnsweringCommandRunner.java`) and
+the document corrections of that day (this handover, `tasks.md`, the plan, and the coordinator design).
+
 Completed items and their commits, for orientation (the run records are in the plan and its archived sections):
 P7 regression and records, the build #37 defect fixes, takeover after real lease expiry (`51e0af37`, `1ccd8f91`,
 `45232321`), planned stop with release (`6afee3e5`), member tags (`bb9502c9`), automatic rewind and rebuild
 (`f588dfe7`, `56ef23c5`, `24fea508`), restart and reload (code `d09ed730` to `c8903e58`, tests `37425fa8` to
-`a5daf7b4`), coordinator configuration CC1 to CC3 (`8fd82032` to `4bacb13d`), and PP1 (`1c9697d9`).
+`a5daf7b4`), coordinator configuration CC1 to CC3 (`8fd82032` to `4bacb13d`), PP1 (`1c9697d9`), and PP2, PP3, PP5,
+ST1 to ST4, CB1, and CB2 (`171341a0` to `a7f9be8c`, not pushed).
 
 Each item is designed in its own plan section, with its data model and contracts, before its tests.
 
@@ -323,6 +384,10 @@ Each item is designed in its own plan section, with its data model and contracts
   - Rebuild: `mvn clean install -DskipTests -pl ":peegeeq-pg-failover" -am 2>&1 | Tee-Object -FilePath logs\<name>-<YYYYMMDD>.log`
   - One class: `mvn test -Pintegration-tests -pl ":peegeeq-pg-failover" "-Dtest=<Class>"`; methods: `"-Dtest=Class#a+b"`
   - Core: `mvn test -pl ":peegeeq-pg-failover"`; guards: `mvn test -pl ":peegeeq-test-support"`
+  - On the Jenkins host the same commands run with `-B`, `JAVA_HOME=/usr/lib/jvm/temurin-27-jdk-amd64`, and
+    `/opt/maven/bin` on the path, from a script started with `nohup`, its output sent to a log. Since 2026-11-29 the
+    clone is `/var/lib/jenkins/verify-cg/repo` (at `7e61f3b2`, with the later work copied over it). Before a run,
+    compare its module files with the workstation's `HEAD` and working tree (blob ids or SHA-256).
 - **Class run times on 2026-11-13** (Surefire "Time elapsed"; the command adds build time): durability 8 min 26 s
   (29 tests), promotion 6 min 4 s, promotion adapter
   6 min 1 s, bootstrap serving 5 min 33 s, slot 4 min 40 s, policy installation 4 min 30 s, takeover 4 min 19 s,
@@ -356,8 +421,10 @@ logs, Windows quoting, Git Bash paths, stale IDE diagnostics, no Python, Jenkins
 - **Where to run probes and targeted tests.** First check whether the Jenkins host is available. If it is, run there
   through `Invoke-QraftJenkinsShell` (`.env/jenkins-tools.ps1`): a clone under `/var/lib/jenkins/peegeeq-work`, changed
   files copied in base64 chunks below 64 KB, long commands started with `nohup` and read from their log. Do not run there
-  while a PeeGeeQ job build runs (shared `.m2`). If it is not available, run locally: Docker is available on every
-  machine used in this project. (Corrected 2026-11-17: this line earlier said the workstation has no Docker.)
+  while a PeeGeeQ job build runs (shared `.m2`). If it does not answer, look for another Jenkins server; do not start
+  containers on the workstation (owner rule of 2026-11-28, `.claude/CLAUDE.md` rule 9). (Corrected 2026-12-13: this
+  line said to run locally when the host is not available. The 2026-11-17 to 2026-11-25 runs in §3 were made that way,
+  before the rule.)
 - **WAL receiver observations.** `pg_stat_wal_receiver` shows `streaming` with the sender address and slot before
   replication has started. Only `wait_event = WalReceiverMain` shows a receiver inside its streaming loop.
 - **PostgreSQL 15.13 facts (observed in tests and probe 49).** After the writer is stopped, a standby has no
@@ -435,6 +502,31 @@ New on 2026-11-18 (plan §9.35 checks):
   UTC, while the writer's checkpointer ran; the cause was not measured. Checks 11 and 12 used `-c fast` and finished in
   under a minute.
 
+New on 2026-11-29 (plan §9.35 to §9.37):
+
+- **Restart loop after a start in recovery (danger, plan §9.35 "As built (PP5)").** After a start in recovery with
+  the control file's value, a reload reports that parameter pending a restart, and a restart does not clear it. A
+  supervisor loop that restarts whenever `pending_restart` is set would restart that standby on every pass. Lost: the
+  standby's availability and replay, repeatedly. Trigger: the writer raised a hot-standby parameter that the standby's
+  files give lower. Blast radius: every standby in that state. Detectable: `pending_restart` stays true and the
+  postmaster start time changes on every pass. Safety net: none, but nothing calls `restart` outside tests today.
+  Severity: ERROR. The supervisor loop must not treat that parameter as a restart reason, or PP4 must raise the files'
+  value to the writer's.
+- **The managed file travels as one command argument.** Linux limits one argument to 128 KiB (`MAX_ARG_STRLEN`), so a
+  rendering above about 96 KiB before `base64` would fail the write with the runner's error. No check and no test.
+- **A failed managed-file write can leave `peegeeq-cluster.conf.tmp`** in the data directory. PostgreSQL does not read
+  it, and the re-join's `*.conf` copy does not match it.
+- **The status server needs the coordinator.** Its builder requires the lease, positions, and cluster configuration
+  ports, so `PgStatusServerIntegrationTest` runs a Consul server and gives each test its own incarnation.
+
+New on 2026-12-13 (D46):
+
+- **Two forms of "out of time" in `PgCtlProcessControl`.** A step that would start after the operation's deadline
+  fails with the operation's budget message (since D46 it names the operation). A step that starts with less than one
+  millisecond left fails in `run` with "No time remains to run <program>". A 1 ms budget gives the second form; only
+  a command that answers late gives the first, so the D46 tests use `LateAnsweringCommandRunner`, which returns a
+  real command's result when its timeout has ended.
+
 ## 7. Not checked at handover
 
 - The follow confirmation rests on PostgreSQL 15 behaviour: the REL_15_STABLE source and one 3000-sample probe on
@@ -465,8 +557,15 @@ New on 2026-11-18 (plan §9.35 checks):
 - The 2026-11-13, 2026-11-17, 2026-11-18, 2026-11-24, and 2026-11-25 logs named in §3 are not in this checkout's
   `logs/` or on the Jenkins host (checked 2026-11-28, §3 "Where the logs are"). They can be read only on the machine
   that ran them.
-- PP1 (2026-11-21): PostgreSQL has not read a file rendered by `PgClusterParameters`; the escaping rests on the
-  check 7 probe of 2026-11-18. No limit on name length (none is designed).
+- PP1 (2026-11-21): no limit on name length (none is designed). Since 2026-11-29 PostgreSQL reads files rendered by
+  `PgClusterParameters` in `PgSqlConfigurationControlIntegrationTest` (the entries case), and a rendered quote,
+  backslash, and double quote reach the file unchanged. No test reads the value in effect of a rendered quote or
+  backslash; that rests on the check 7 probe of 2026-11-18.
+- 2026-11-29 work (plan §9.35 to §9.37): no Prometheus server has scraped `/metrics` (only the tests' parser read it);
+  no status request was made while other supervisor operations ran (no supervisor loop exists); `on_role_change`
+  after a re-join is not built; no test covers the `on_stop` of a demotion forced by a failed renewal or keepalive
+  (static, not reproduced); nothing applies the cluster parameters to a server (PP4); a managed file above about
+  96 KiB was not tried; and no Jenkins job build has run the 25 commits, because they are not on `origin/master`.
 - The document review of 2026-11-21 read code and did not run it. Defects D4 and D10 to D12 in the register come from
   reading by review agents and need a probe. Java comments still name documents by paths archived before 2026-11-21
   (D13).
