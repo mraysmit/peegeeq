@@ -36,6 +36,11 @@ import static org.junit.jupiter.api.Assertions.*;
 class PgFixtureLeftoverServerContractIntegrationTest {
     private static final Logger logger = LoggerFactory.getLogger(PgFixtureLeftoverServerContractIntegrationTest.class);
     private static final Duration COMMAND_TIMEOUT = Duration.ofSeconds(20);
+    /**
+     * A provisioning after the first of a class copies the class's cluster instead of building one (plan §9.39). Building
+     * three nodes takes 20 to 35 seconds, so this budget fails a fixture that builds again for every test.
+     */
+    private static final Duration REPROVISIONING_BUDGET = Duration.ofSeconds(15);
     private static final PgReplicationFixture NODES = new PgReplicationFixture();
     private static final PgSupervisedContainer SINGLE = new PgSupervisedContainer();
     private PgCommandRunner runner;
@@ -129,6 +134,56 @@ class PgFixtureLeftoverServerContractIntegrationTest {
                     + PgSupervisedContainer.PROVISIONING_BUDGET.toSeconds() + " s");
             context.completeNow();
         })).onFailure(context::failNow);
+    }
+
+    // A class builds its clusters once and copies them for each test (plan §9.39). Each test must still start from a
+    // cluster no earlier test touched, and the copy must be fast enough to be worth it.
+
+    @io.vertx.junit5.Timeout(value = 200, timeUnit = TimeUnit.SECONDS)
+    @Test void provisioningAgainStartsFromAnUntouchedClusterWithinItsBudget(VertxTestContext context) {
+        PgSupervisedContainer writer = NODES.node(WRITER);
+        NODES.provision(runner).compose(ignored -> NODES.control(runner, WRITER).startPrimary())
+            .compose(ignored -> checked(writer.sql(runner, "create table written_by_an_earlier_test (id int)")))
+            .compose(ignored -> NODES.forceStopAll(runner))
+            .compose(ignored -> NODES.provision(runner))
+            .compose(ignored -> {
+                Duration measured = NODES.lastProvisioningDuration();
+                logger.info("Provisioned three nodes again in {} ms (budget {} ms)", measured.toMillis(),
+                    REPROVISIONING_BUDGET.toMillis());
+                assertTrue(measured.compareTo(REPROVISIONING_BUDGET) < 0, "Provisioning again took "
+                    + measured.toSeconds() + " s; the budget is " + REPROVISIONING_BUDGET.toSeconds() + " s");
+                return NODES.control(runner, WRITER).startPrimary();
+            })
+            .compose(ignored -> writer.sql(runner, "select to_regclass('written_by_an_earlier_test') is null"))
+            .onSuccess(fresh -> context.verify(() -> {
+                assertEquals(0, fresh.exitCode(), fresh.output());
+                assertEquals("t", fresh.output().strip(), "The second provisioning kept a table an earlier test wrote");
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    @Test void aNewDataDirectoryAgainStartsFromAnUntouchedCluster(VertxTestContext context) {
+        SINGLE.newDataDirectory(runner).compose(created -> {
+            singleDirectory = created;
+            return control(created).startPrimary();
+        }).compose(ignored -> checked(SINGLE.sql(runner, "create table written_by_an_earlier_test (id int)")))
+            .compose(ignored -> SINGLE.newDataDirectory(runner)).compose(created -> {
+                singleDirectory = created;
+                return control(created).startPrimary();
+            })
+            .compose(ignored -> SINGLE.sql(runner, "select to_regclass('written_by_an_earlier_test') is null"))
+            .onSuccess(fresh -> context.verify(() -> {
+                assertEquals(0, fresh.exitCode(), fresh.output());
+                assertEquals("t", fresh.output().strip(), "The second data directory kept a table an earlier test wrote");
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    private static Future<Void> checked(Future<PgCommandResult> command) {
+        return command.map(result -> {
+            assertEquals(0, result.exitCode(), result.output());
+            return null;
+        });
     }
 
     private PgProcessControl control(String directory) {

@@ -49,7 +49,7 @@ OD-5).
 | 5. Transactional REST API | REJECTED 2026-09-15 | `docs-design/_archived/superseded-designs/` | None |
 | 6. Partitioned consumption pre-GA gates | COMPLETE, Jenkins build #11, 2026-09-17 | `docs-design/consumer-groups/PEEGEEQ_PARTITIONED_CONSUMPTION_DESIGN.md` | Open defects of this engine are Task 9 work (finding 4, P-1) |
 | 7. Jenkins UI test-result publishing | COMPLETE, Jenkins build #48, 2026-09-05 | Archived register, Task 7 | None |
-| 8. Connection management and PostgreSQL failover | ACTIVE | `docs-design/failover and resilience/PEEGEEQ_PG_CONNECTION_MANAGEMENT_HAPROXY_IMPLEMENTATION_PLAN.md` | PP2, PP3, PP5, the status endpoints ST1 to ST4, and the callbacks CB1 and CB2 done 2026-11-29; D46 fixed 2026-12-13; PP4 waits for an owner decision (below) |
+| 8. Connection management and PostgreSQL failover | ACTIVE | `docs-design/failover and resilience/PEEGEEQ_PG_CONNECTION_MANAGEMENT_HAPROXY_IMPLEMENTATION_PLAN.md` | PP2, PP3, PP5, the status endpoints ST1 to ST4, and the callbacks CB1 and CB2 done 2026-11-29; D46 fixed 2026-12-13; CB3 done 2026-12-14; PP4 waits for an owner decision (below) |
 | 9. Delivery-outcome redesign (finding 20) | ACTIVE, waits for Task 8 | `docs-design/consumer-groups/PEEGEEQ_DELIVERY_OUTCOME_REDESIGN_PROPOSAL.md` and its appendix | Owner review of increment 1b corrections (below) |
 | 10. Reduce `docs/` from 24 files to 11 and correct it against the code | COMPLETE 2026-11-26; released ahead of Task 8. Phases 1 to 6 committed as `75313be6`. OD-5 (owner, 2026-11-26): no links in documents; documents refer to each other by name | `docs-design/tasks/PEEGEEQ_DOCUMENTATION_REDUCTION_PLAN.md` (section 12) | The OD-5 change is committed as `282a1726` (2026-11-27). Owner decision whether OD-5 also applies to the 92 other tracked Markdown files that hold links |
 
@@ -97,6 +97,16 @@ Evidence in plan §9.35, "PP2 status", "PP3 status", and "PP5 status"; §9.36, "
 tree on top: 29 integration classes, 513 tests, and 14 core classes, 460 tests, 0 failures (plan §9.37, "Module run
 after ST1 to ST4, CB1, and CB2").
 
+**Done 2026-12-14, in the working tree (Jenkins host runs):**
+
+- CB3 (plan §9.37): `on_role_change standby` after a successful re-join of a node whose data directory ran as the
+  writer (OD-86, `PgDataDirectory.ranAsWriter()`); a standby, a refused re-join, and an unknown earlier role fire
+  nothing. Red, green, probes 230 to 237 detected; module tiers in plan §9.37.
+- A real Prometheus server (v3.5.0) scraped `/metrics` in a probe that is not committed: target `up`, `promtool`
+  clean, all ten gauges read back (plan §9.36).
+- Jenkins build #43 on `9831bfcd`: 38 of the module's 43 classes, 933 tests, 0 failures; then `ABORTED` by the
+  150-minute limit inside `peegeeq-pg-failover` (plan §9.38).
+
 **Not built: nothing runs failover in production.** No module depends on `peegeeq-pg-failover`, the module has no
 `main`, and only tests construct the monitor, bootstrap, renewal loop, and takeover (checked 2026-11-21; checked again
 on 2026-12-13, with the status server). No loop on a standby watches the lease and starts a takeover.
@@ -109,8 +119,10 @@ on 2026-12-13, with the status server). No loop on a standby watches the lease a
    `shared_preload_libraries`, and others). Until it is decided, the write token for the parameters key carries the
    same trust as a shell on every node (plan §9.35, "Danger found in PP1").
 3. Status and metrics endpoints (owner answer 13, plan §9.36) and callbacks (owner answer 14, plan §9.37): ST1 to ST4
-   and CB1 and CB2 built 2026-11-29 (see "Done"). Left: the `on_role_change` after a re-join (needs a two-node
-   fixture), and a case for the `on_stop` of a demotion forced by a failed renewal (plan §9.37, "As built (CB2)").
+   and CB1 and CB2 built 2026-11-29, CB3 (`on_role_change` after a re-join) 2026-12-14 (see "Done"). Left: a case
+   for the `on_stop` of a demotion forced by a failed renewal (plan §9.37, "As built (CB2)"), and a committed
+   Prometheus scrape test, which needs a Prometheus image constant in `TestContainerImages` (owner decision, shared
+   test infrastructure).
    Owner decision recorded in plan §9.36, not needed for ST1 to ST4: how remote access to the status endpoints and any edit
    endpoint (`PATCH /config`, switchover, restart) is authenticated. Options: (a) a bearer token on a TLS listener,
    (b) mutual TLS per operator or scraper, (c) no remote listener. Recommendation: (a) for read endpoints and (b) for
@@ -122,7 +134,8 @@ on 2026-12-13, with the status server). No loop on a standby watches the lease a
 5. 7b.2: the real-device watchdog run on a Linux host.
 6. Phase 5: a Jenkins build from `beginning` that passes `peegeeq-db` with the repair `9e7f12b0`. Blocked by the
    150-minute pipeline limit; raising `timeout(time: 150, unit: 'MINUTES')` in `Jenkinsfile` needs an owner
-   commit.
+   commit. Since 2026-12-14 the limit also stops a build from `peegeeq-pg-failover` inside that module (build #43,
+   933 of 978 tests run), so no job build can now pass the failover module.
 7. Phases 8 to 15 (plan §8): autonomous initiation, operation deadlines, LISTEN and writer-status recovery in the
    client tier, shared pooled access in every module, readiness, frozen-node qualification, the three-node target
    stacks with scenarios S1 to S59, and release evidence G-1 to G-7.

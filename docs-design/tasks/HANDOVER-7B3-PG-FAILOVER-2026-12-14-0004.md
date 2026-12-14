@@ -121,12 +121,20 @@ artifact before relying on it. The authoritative records are:
   time with "Stop budget exhausted before PostgreSQL was confirmed stopped", also a start in recovery, an inspection, a
   rewind, and a rebuild, so the error named the wrong operation. Each operation now has a budget that carries its own
   message. Evidence in §3.
+- **Done 2026-12-14, in the working tree: CB3, a Prometheus scrape probe, and Jenkins build #43.** CB3:
+  `on_role_change standby` after a successful re-join of a node whose data directory ran as the writer (plan §9.37,
+  OD-86, `PgDataDirectory.ranAsWriter()`); a standby, a refused re-join, and an unknown earlier role fire nothing. A
+  real Prometheus server scraped `/metrics` in a probe that is not committed (plan §9.36). Build #43 on `9831bfcd`
+  ran 933 of the module's 978 tests with 0 failures and was stopped by the 150-minute limit inside the module (plan
+  §9.38). Evidence in §3.
 - **Open for the owner (2026-11-21 and 2026-11-29):** whether the cluster-wide parameters may contain settings
   PostgreSQL runs as a shell command or loads as code (plan §9.35, "Danger found in PP1"); PP4 waits for it. How remote
   access to the status endpoints and any edit endpoint is authenticated (plan §9.36; recommendation: a bearer token on a
   TLS listener for reads, mutual TLS for edits, because an edit endpoint can stop or move the writer). Raising the
-  Jenkins pipeline limit of 150 minutes (`Jenkinsfile` line 48, checked 2026-12-13). Whether defect D3 means the code
-  or the guide is wrong.
+  Jenkins pipeline limit of 150 minutes (`Jenkinsfile` line 48, checked 2026-12-13): since build #43 (2026-12-14) it
+  stops a build inside `peegeeq-pg-failover`, so no job build can pass the module. Whether a Prometheus image
+  constant may be added to `TestContainerImages`, so that the scrape probe becomes a committed test. Whether defect D3
+  means the code or the guide is wrong.
 - **Document review, 2026-11-21.** Every live document under `docs-design` was read and checked against the code. The
   task register is now a short index; its earlier text is in `docs-design/tasks/archive/TASKS_REGISTER_TO_2026-11-21.md`.
   Six documents were archived. The review confirmed in code that nothing runs failover in production: no module
@@ -180,7 +188,7 @@ artifact before relying on it. The authoritative records are:
 | `PgBootstrap(vertx, config, elector, settings, store, monitor, loop)` | Changed 2026-11-18 (plan §9.34, CC3). After the control-record check and before the initial intent, `start` writes the deployment timing as the first settings record, accepts an equal record, and refuses other values (`PgBootstrapException`); a failed read or write fails before the initial intent |
 | `PgClusterParameters` | Added 2026-11-21 (plan §9.35, PP1), commit `1c9697d9`. The cluster-wide PostgreSQL settings: a sorted, unmodifiable map of name to value. The constructor refuses a denied name (the supervisor's own settings, per-node endpoints, file locations and directives, and the replay and promotion settings of OD-76), a name that is not lower case, and a value with a carriage return, line feed, or NUL. `toJson`/`fromJson`: exactly the field `parameters` with string values. `render()`: a header line, then `name = 'value'` lines in name order with each quote and backslash doubled. Stores nothing, writes no file. Used since 2026-11-29 by the parameters record, the configuration port and its Consul adapter, and `PgStatusServer`; only tests construct them |
 | `PgStatusServer` | Added 2026-11-29 (plan §9.36, ST1 to ST4). An operator or a scraper on the node reads what the supervisor sees, without a shell: read-only `GET /node`, `/cluster`, `/history`, and `/metrics` (Prometheus text 0.0.4, ten gauges). The builder requires Vert.x, config, a loopback host (OD-80, because the endpoints have no authentication), process, configuration, store, lease, positions, and cluster configuration. Each answer is read live within the node's request timeout; a failed or late source answers 503 naming it, with one ERROR line. Nothing outside tests constructs it |
-| `PgCallbacks` | Added 2026-11-29 (plan §9.37, CB1, CB2). The deployment's own commands for `on_start`, `on_stop`, `on_restart`, `on_reload`, and `on_role_change`, for example to move a virtual address. Each runs with `<action> <role> <cluster>` after its operation succeeded, queued one at a time (OD-84), on the supervisor's host without the PostgreSQL command prefix (OD-83). A failure, non-zero exit, or timeout is logged at ERROR and never changes or delays the operation. `rejoin` fires none: `on_role_change` after a re-join is not built. Nothing outside tests constructs it |
+| `PgCallbacks` | Added 2026-11-29 (plan §9.37, CB1, CB2). The deployment's own commands for `on_start`, `on_stop`, `on_restart`, `on_reload`, and `on_role_change`, for example to move a virtual address. Each runs with `<action> <role> <cluster>` after its operation succeeded, queued one at a time (OD-84), on the supervisor's host without the PostgreSQL command prefix (OD-83). A failure, non-zero exit, or timeout is logged at ERROR and never changes or delays the operation. Since 2026-12-14 (CB3) `rejoin` fires `on_role_change standby` when the data directory it found ran as the writer (`PgDataDirectory.ranAsWriter()`: `in production`, `shut down`, `shutting down`, or `in crash recovery`). Nothing outside tests constructs it |
 | `PgManagedEntry`, `PgTimelineSwitch` | Added 2026-11-29. Observations, never stored: one line of the managed file with its state (`applied`, error, pending restart, source, source file), and one timeline switch (timeline, switch position, reason) |
 | Everything listed in the 2026-11-12 handover | Unchanged except bootstrap (row above): promotion, follow, slots, lost-slot replacement, policy cutover, renewal loop, watchdog modes, admission gate, local store |
 
@@ -357,10 +365,11 @@ built the same day, and so were the status endpoints (plan §9.36, `PgStatusServ
 endpoints waits for the owner's decision on its authentication (register, Task 8). The next item without a ruling is
 the rest of 7b.3 (register, Task 8, item 4).
 
-State on 2026-12-14: the 2026-11-29 work and the D46 fix are on `origin/master` (`9831bfcd`, §1, Git), so a Jenkins
-job build from `peegeeq-pg-failover` can now run them; none has yet. The working tree holds the document edits made
-after that commit: this handover's rename to its 2026-12-14 name, and the module and guard results in `tasks.md`, the
-plan, and this handover.
+State on 2026-12-14: the 2026-11-29 work and the D46 fix are on `origin/master` (`9831bfcd`, §1, Git). Jenkins
+build #43 ran them and was stopped by the 150-minute limit inside the module (§3). The working tree holds CB3
+(`PgDataDirectory.java`, `PgFailoverMonitor.java`, the new `PgDataDirectoryTest.java`, and
+`PgRejoinIntegrationTest.java`) and the document edits made after that commit (this handover, `tasks.md`, and the
+plan).
 
 Completed items and their commits, for orientation (the run records are in the plan and its archived sections):
 P7 regression and records, the build #37 defect fixes, takeover after real lease expiry (`51e0af37`, `1ccd8f91`,
@@ -571,12 +580,13 @@ New on 2026-12-13 (D46):
   `PgClusterParameters` in `PgSqlConfigurationControlIntegrationTest` (the entries case), and a rendered quote,
   backslash, and double quote reach the file unchanged. No test reads the value in effect of a rendered quote or
   backslash; that rests on the check 7 probe of 2026-11-18.
-- 2026-11-29 work (plan §9.35 to §9.37): no Prometheus server has scraped `/metrics` (only the tests' parser read it);
-  no status request was made while other supervisor operations ran (no supervisor loop exists); `on_role_change`
-  after a re-join is not built; no test covers the `on_stop` of a demotion forced by a failed renewal or keepalive
-  (static, not reproduced); nothing applies the cluster parameters to a server (PP4); a managed file above about
-  96 KiB was not tried; and no Jenkins job build has run this code or D46: the last job build is #42 of 2026-11-21
-  (checked 2026-12-14).
+- 2026-11-29 work (plan §9.35 to §9.37): no status request was made while other supervisor operations ran (no
+  supervisor loop exists); no test covers the `on_stop` of a demotion forced by a failed renewal or keepalive (static,
+  not reproduced); nothing applies the cluster parameters to a server (PP4); and a managed file above about 96 KiB was
+  not tried. The Prometheus scrape is checked by a probe only, not a committed test (plan §9.36). Jenkins build #43
+  ran 38 of the module's 43 classes and no downstream module or UI suite (plan §9.38).
+- CB3 (2026-12-14): the writer states `shutting down` and `in crash recovery` rest on a reading of PostgreSQL's
+  source; no test produces them. No job build has run CB3, because it is in the working tree.
 - The document review of 2026-11-21 read code and did not run it. Defects D4 and D10 to D12 in the register come from
   reading by review agents and need a probe. Java comments still name documents by paths archived before 2026-11-21
   (D13).

@@ -20,6 +20,13 @@ public final class PgSupervisedContainer implements AutoCloseable {
     /** What creating a data directory may take. A contract test asserts it. */
     public static final Duration PROVISIONING_BUDGET = Duration.ofSeconds(30);
     private static final Duration COMMAND_TIMEOUT = Duration.ofSeconds(30);
+    /**
+     * The cluster that {@link #newDataDirectory} creates once per container and copies for each test (plan §9.39). No test
+     * starts or writes it, so every copy is the same untouched cluster.
+     */
+    private static final String INITDB_TEMPLATE = "/var/lib/postgresql/template-initdb";
+    /** Set only after the template was created; a failed creation is repeated by the next call. */
+    private volatile boolean initdbTemplateCreated;
     private final GenericContainer<?> container = new GenericContainer<>(PostgreSQLTestConstants.POSTGRES_IMAGE)
         .withCreateContainerCmdModifier(command -> command.withEntrypoint("tail", "-f", "/dev/null"));
     private volatile String lastDataDirectory;
@@ -68,18 +75,31 @@ public final class PgSupervisedContainer implements AutoCloseable {
     /**
      * Creates a new, stopped database cluster and returns its data directory. A server that an earlier
      * test left running holds the port of this one, because vertx-junit5 does not await an asynchronous
-     * teardown after a failed test. It is stopped first.
+     * teardown after a failed test. It is stopped first. The cluster is a copy of a template that
+     * {@code initdb} creates once per container, because an {@code initdb} for every test is slow and gives
+     * the same cluster (plan §9.39).
      */
     public Future<String> newDataDirectory(PgCommandRunner runner) {
         long started = System.nanoTime();
         String dataDirectory = "/var/lib/postgresql/" + UUID.randomUUID();
         Future<Void> previous = lastDataDirectory == null ? Future.succeededFuture()
             : forceStop(runner, lastDataDirectory);
-        return previous.compose(ignored -> exec(runner, "initdb", "-D", dataDirectory)).map(result -> {
-            if (result.exitCode() != 0) throw new AssertionError("initdb failed: " + result.output());
-            lastDataDirectory = dataDirectory;
-            lastProvisioning = Duration.ofNanos(System.nanoTime() - started);
-            return dataDirectory;
+        return previous.compose(ignored -> initdbTemplate(runner))
+            .compose(ignored -> exec(runner, "cp", "-a", INITDB_TEMPLATE, dataDirectory)).map(result -> {
+                if (result.exitCode() != 0) throw new AssertionError("Copying the template cluster failed: " + result.output());
+                lastDataDirectory = dataDirectory;
+                lastProvisioning = Duration.ofNanos(System.nanoTime() - started);
+                return dataDirectory;
+            });
+    }
+
+    /** Creates the template once. A partial template of a failed attempt is removed first. */
+    private Future<Void> initdbTemplate(PgCommandRunner runner) {
+        if (initdbTemplateCreated) return Future.succeededFuture();
+        return exec(runner, "sh", "-c", "rm -rf " + INITDB_TEMPLATE + " && initdb -D " + INITDB_TEMPLATE).map(result -> {
+            if (result.exitCode() != 0) throw new AssertionError("initdb of the template failed: " + result.output());
+            initdbTemplateCreated = true;
+            return null;
         });
     }
 

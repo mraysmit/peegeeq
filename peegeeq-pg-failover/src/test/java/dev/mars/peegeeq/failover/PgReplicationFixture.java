@@ -12,8 +12,10 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 /**
- * An initial writer and two physical standbys, each in its own container on one network. Each
- * provisioning does what a deployment does before first-start bootstrap (OD-10): it creates the
+ * An initial writer and two physical standbys, each in its own container on one network. The first
+ * provisioning of a fixture builds a template cluster on every node, and each provisioning copies it into a
+ * new data directory, so that every test starts from the same untouched cluster without building one (plan
+ * §9.39). The build does what a deployment does before first-start bootstrap (OD-10): it creates the
  * writer's cluster, starts it once with application admission closed to create one replication
  * role per standby, takes each standby's base backup under that standby's own role with
  * {@code standby.signal} in place, and stops the writer. Nothing is left running. A standby's
@@ -37,10 +39,17 @@ public final class PgReplicationFixture implements AutoCloseable {
     /** The deployment's bound on the WAL a slot keeps (OD-27 refuses an unbounded one). Check 1 of plan §9.24 used it. */
     public static final String SLOT_RETENTION = "256MB";
     private static final Duration COMMAND_TIMEOUT = Duration.ofSeconds(20);
+    /**
+     * Where the cluster is built once per fixture, on every node, with each node's password files beside it (plan
+     * §9.39). It is left stopped, and no test starts or writes it, so every copy is the same untouched cluster.
+     */
+    private static final String TEMPLATE = "/var/lib/postgresql/template-cluster";
     private final Network network = Network.newNetwork();
     private final Map<String, PgSupervisedContainer> nodes = new LinkedHashMap<>();
     private String dataDirectory;
     private volatile Duration lastProvisioning;
+    /** Set only after the template was built; a failed build is repeated by the next provisioning. */
+    private volatile boolean templateBuilt;
 
     public PgReplicationFixture() {
         nodes.put(WRITER, new PgSupervisedContainer(network, WRITER));
@@ -93,13 +102,45 @@ public final class PgReplicationFixture implements AutoCloseable {
     /**
      * Provisions a new cluster in a new data directory on every node. Every node is left stopped. A
      * cluster that an earlier test left running holds the ports of this one, because vertx-junit5 does
-     * not await an asynchronous teardown after a failed test. It is stopped first.
+     * not await an asynchronous teardown after a failed test. It is stopped first. The cluster is a copy
+     * of a template that the first provisioning builds, because building three nodes for every test takes
+     * 20 to 35 seconds and gives the same cluster (plan §9.39).
      */
     public Future<Void> provision(PgCommandRunner runner) {
         long started = System.nanoTime();
-        return forceStopAll(runner).compose(ignored -> provisionNew(runner)).map(provisioned -> {
-            lastProvisioning = Duration.ofNanos(System.nanoTime() - started);
-            return provisioned;
+        return forceStopAll(runner).compose(ignored -> templateBuilt ? Future.<Void>succeededFuture()
+                : buildTemplate(runner))
+            .compose(ignored -> copyTemplate(runner)).map(provisioned -> {
+                lastProvisioning = Duration.ofNanos(System.nanoTime() - started);
+                return provisioned;
+            });
+    }
+
+    /** Copies the template, and the password files beside it, into a new data directory on every node. */
+    private Future<Void> copyTemplate(PgCommandRunner runner) {
+        String directory = "/var/lib/postgresql/" + UUID.randomUUID();
+        Future<Void> copied = Future.succeededFuture();
+        for (String member : MEMBERS) {
+            copied = copied.compose(ignored -> checked(node(member).exec(runner, "sh", "-c", "cp -a " + TEMPLATE + " "
+                + directory + " && for f in " + TEMPLATE + ".*.pgpass; do if [ -e $f ]; then cp -a $f " + directory
+                + "${f#" + TEMPLATE + "}; fi; done"), "Copying the template cluster on " + member));
+        }
+        return copied.map(ignored -> {
+            dataDirectory = directory;
+            return null;
+        });
+    }
+
+    /** Builds the template on every node. A partial template of a failed attempt is removed first. */
+    private Future<Void> buildTemplate(PgCommandRunner runner) {
+        Future<Void> cleared = Future.succeededFuture();
+        for (String member : MEMBERS) {
+            cleared = cleared.compose(ignored -> checked(node(member).exec(runner, "sh", "-c", "rm -rf " + TEMPLATE + " "
+                + TEMPLATE + ".*.pgpass"), "Removing a partial template on " + member));
+        }
+        return cleared.compose(ignored -> buildCluster(runner)).map(built -> {
+            templateBuilt = true;
+            return built;
         });
     }
 
@@ -108,8 +149,13 @@ public final class PgReplicationFixture implements AutoCloseable {
         return lastProvisioning;
     }
 
-    private Future<Void> provisionNew(PgCommandRunner runner) {
-        String directory = "/var/lib/postgresql/" + UUID.randomUUID();
+    /**
+     * Builds the cluster in the template directory. The data directory points at the template while it is built, so that
+     * a writer that a failed build left running is stopped by the next provisioning, and the password files are written
+     * beside the template.
+     */
+    private Future<Void> buildCluster(PgCommandRunner runner) {
+        String directory = TEMPLATE;
         dataDirectory = directory;
         PgSupervisedContainer writer = node(WRITER);
         // No command argument contains a double quote: Windows does not pass one to a child process.

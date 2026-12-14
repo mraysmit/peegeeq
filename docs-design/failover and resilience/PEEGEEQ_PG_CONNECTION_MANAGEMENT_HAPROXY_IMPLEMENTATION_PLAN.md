@@ -1,6 +1,8 @@
 # PeeGeeQ Connection Management and HAProxy Failover — Implementation Plan
 
-**Document revision**: 2026-12-13. Defect D46 fixed in `PgCtlProcessControl` (§9.38). Status text that still
+**Document revision**: 2026-12-14. CB3 built, `on_role_change` after a re-join of a former writer (§9.37, OD-86); a
+real Prometheus server scraped `/metrics` in a probe (§9.36); Jenkins build #43 ran 933 tests of the module and was
+stopped by the 150-minute limit (§9.38). 2026-12-13: Defect D46 fixed in `PgCtlProcessControl` (§9.38). Status text that still
 described the state of 2026-11-21 corrected (this header, the section table, §8 phase 7b.3, §8.1, the §9 map), and the
 guard run of 2026-11-29 added to §9.37. 2026-11-29: PP2, PP3, and PP5 of §9.35 built (the parameters record in
 `PgClusterConfiguration` and its Consul binding; the managed file; the start in recovery with the control file's
@@ -9,7 +11,7 @@ sections (§2 to §4, §8.2, §9.1 to §9.27, §9.29 to §9.34) moved unchanged,
 [the archived closed sections](../_archived/completed-records/PEEGEEQ_PG_FAILOVER_PLAN_CLOSED_SECTIONS_TO_2026-11-21.md).
 This plan now holds the contracts and gates (§5), the method (§6, §7), the phases and the evidence table (§8), the
 owner decisions of 2026-11-13 (§9.28), the PostgreSQL parameters (§9.35, PP4 open), the status endpoints (§9.36), the
-callbacks (§9.37), and defect D46 (§9.38). The decisions are OD-1 to OD-85.
+callbacks (§9.37), and defect D46 (§9.38). The decisions are OD-1 to OD-86.
 **Corrected**: 2026-11-25, the P7 probes rerun (§9.28 status). 2026-11-28: PP1 is committed in `1c9697d9`. On
 2026-11-21 at 17:55 the history was rewritten to remove co-author trailers; each commit kept its tree and dates and got
 a new hash, and the old hashes resolve in no branch. Every hash in this plan is now the `master` commit with the same
@@ -541,12 +543,12 @@ on zero executed tests or swallowed teardown failure.
 | Phase | Work and completion condition |
 |---|---|
 | 1 to 4 | Earlier document review and baseline. Dated records remain in §4 and §9. They do not establish revised acceptance. |
-| 5 | Finish the existing profile D test repair under P-14. Inspect the current source and rerun it. Move production convergence to phase 7 without deleting the historical red result. Open: the repair `9e7f12b0` has not run in a Jenkins build from `beginning`, and such a build cannot finish inside the pipeline's 150-minute limit (Jenkins build #41, §9.33 in the archived sections). |
+| 5 | Finish the existing profile D test repair under P-14. Inspect the current source and rerun it. Move production convergence to phase 7 without deleting the historical red result. Open: the repair `9e7f12b0` has not run in a Jenkins build from `beginning`, and such a build cannot finish inside the pipeline's 150-minute limit (Jenkins build #41, §9.33 in the archived sections). Since 2026-12-14 the limit stops a build even inside `peegeeq-pg-failover` (build #43, §9.38). |
 | 6 | Completed earlier document alignment. The optional-watchdog correction superseded its mandatory wording. The companion designs were aligned on 2026-10-08 (§9.10). No Java or Maven change in this reconciliation. |
 | 7a | Architecture selection complete. One local supervisor, node-owned Consul lease, optional watchdog modes, local admission, persistent node storage, and configurable redundant endpoints. Same protocol on Linux hosts/VMs, Docker hosts, and Kubernetes. G-1 to G-7 remain qualification gates. |
 | 7b.1 | Complete: production-manager owned commit-policy enforcement and bounded failure observation. Recorded evidence in §8.1. Broad caller migration remains phase 11. |
 | 7b.2 | Partial: the coordinator port, the Consul adapter, acquisition after release, guarded release, the watchdog timing correction, local persistent contracts, supervisor-owned start and lease-loss shutdown, local admission, and the renewal loop with queued ownership operations are implemented and tested (§8.1, §9.11, §9.12). Optional watchdog modes are implemented with no-device tests (§9.13). Bootstrap scope A is implemented and tested (§9.14). Scope B increment B1, the durability boundary, is implemented and tested (§9.15). Scope B increment B2 is implemented and tested (§9.16 to §9.19, complete 2026-10-25). Remaining in 7b.2: the real-device watchdog run on a Linux host. Complete G-7 incrementally. Machine-reset qualification is not an implementation prerequisite. |
-| 7b.3 | Partial, 2026-11-29: increments P1 to P7, takeover after real lease expiry, planned stop with release, member tags, automatic rewind and rebuild, restart, reload, and `pending_restart`, coordinator configuration CC1 to CC3, and PP1, PP2, PP3, and PP5 (the last three 2026-11-29) of the PostgreSQL parameters are implemented and tested (§8.1). Status endpoints ST1 to ST4 (§9.36) and callbacks CB1 and CB2 (§9.37) are built, 2026-11-29. Remaining: PP4 (§9.35), which waits for the owner's decision on settings that run as code; remote access to the status endpoints and the operator's edit endpoints, which wait for the owner's decision on their authentication (§9.36); the `on_role_change` callback after a re-join (§9.37); and the items of §8.1 row "7b.3 remaining". Prove old-writer exclusion, stale-effect rejection, repeated failover, and two-node unavailability with production-manager data assertions. |
+| 7b.3 | Partial, 2026-11-29: increments P1 to P7, takeover after real lease expiry, planned stop with release, member tags, automatic rewind and rebuild, restart, reload, and `pending_restart`, coordinator configuration CC1 to CC3, and PP1, PP2, PP3, and PP5 (the last three 2026-11-29) of the PostgreSQL parameters are implemented and tested (§8.1). Status endpoints ST1 to ST4 (§9.36) and callbacks CB1 and CB2 (§9.37) are built, 2026-11-29. Remaining: PP4 (§9.35), which waits for the owner's decision on settings that run as code; remote access to the status endpoints and the operator's edit endpoints, which wait for the owner's decision on their authentication (§9.36); and the items of §8.1 row "7b.3 remaining". The `on_role_change` callback after a re-join was built on 2026-12-14 (§9.37, CB3). Prove old-writer exclusion, stale-effect rejection, repeated failover, and two-node unavailability with production-manager data assertions. |
 | 8a | Enable autonomous initiation on the verified common A/B boundary. No second provider, authority, or generation barrier. Test concurrent standby contenders, invalid requests, lease loss during effects, and local activation/revocation races. |
 | 8b | Complete per-node automatic ownership and bootstrap reconciliation. Prove quorum loss, namespace/restore handling, invalid records, and distinction between sidecar/observer failure and writer-supervisor death. |
 | 8c | Verify automatic infrastructure failover: host loss, asymmetric partition, supervisor death, pauses/resume, delayed ownership/keepalive, in-flight effects, and unreachable-host takeover. No remote stop receipt requirement. |
@@ -618,9 +620,9 @@ for that day's revision. The rows dated 2026-10-21 and 2026-10-22 have their run
 | 7b.3 coordinator configuration CC1 to CC3 (answer 12) | Implemented and tested, 2026-11-18 (owner's workstation; the classes touched, core, and guards ran); module green in Jenkins build #41 on `18c27376`, 2026-11-20 (§9.33, "Jenkins builds #41 and #42") | `PgClusterSettings` holds the lease and local-stop rule, the one copy of it; `PgNodeConfig.clusterSettings()` and `withClusterSettings(settings)`. `PgClusterConfiguration` (`read`, `create`, `update` under a revision check) with `PgClusterConfigurationContract` and the Consul adapter on `peegeeq/pg/<cluster>/<incarnation>/config`. `PgBootstrap.start` writes the deployment timing as the first record, accepts an equal record, and refuses other values before the initial intent. Nothing calls `update`; only tests construct `PgBootstrap`. See §9.34. |
 | 7b.3 cluster parameters record, PP2 (answer 12) | Implemented and tested, 2026-11-29 (Jenkins host runs; no Jenkins job build) | `PgClusterConfiguration.readParameters`, `createParameters`, `updateParameters`; `PgClusterParametersRecord(revision, parameters)`; `ConsulClusterConfiguration` binds them to `peegeeq/pg/<cluster>/<incarnation>/postgresql` with the read, write, and read-back rules of the settings record. 12 contract cases and 12 Consul wire cases. Nothing outside tests calls them. See §9.35, "PP2 status" |
 | 7b.3 managed file and start in recovery, PP3 and PP5 (answer 12) | Implemented and tested, 2026-11-29 (Jenkins host runs; no Jenkins job build) | `PgConfigurationControl` writes, reads back, and removes `peegeeq-cluster.conf` and reports its entries (`PgManagedEntry`); `PgCtlProcessControl` passes the control file's values for the five hot-standby parameters at every start in recovery, the crash recovery before a rewind included. Nothing applies the cluster parameters yet (PP4). See §9.35, "PP3 status" and "PP5 status" |
-| 7b.3 status endpoints and callbacks (answers 13 and 14) | Implemented and tested, 2026-11-29 (Jenkins host runs; no Jenkins job build) | `PgStatusServer` with `GET /node`, `/cluster`, `/history`, `/metrics`, loopback only (§9.36); `PgCallbacks` and the monitor's events (§9.37). Nothing outside tests constructs either. See §9.36 and §9.37 status records |
+| 7b.3 status endpoints and callbacks (answers 13 and 14) | Implemented and tested, 2026-11-29 (Jenkins host runs; no Jenkins job build) | `PgStatusServer` with `GET /node`, `/cluster`, `/history`, `/metrics`, loopback only (§9.36); `PgCallbacks` and the monitor's events (§9.37), and since 2026-12-14 `on_role_change` after a re-join of a former writer (CB3). A real Prometheus server scraped `/metrics` in a probe on 2026-12-14 (§9.36). Nothing outside tests constructs either. See §9.36 and §9.37 status records |
 | 7b.3 budget messages of `PgCtlProcessControl` (defect D46) | Fixed and tested, 2026-12-13 (Jenkins host runs; commit `9831bfcd`; no Jenkins job build) | Each operation that runs out of time names itself: stop, start in recovery, inspection, rewind, rebuild. Before, every one said "Stop budget exhausted". See §9.38 |
-| 7b.3 remaining | Not implemented | The re-join policy cutover that restores two-peer coverage; for coordinator configuration (answer 12, §9.34), the supervisor loop that reads the settings before an acquisition, and PostgreSQL parameters in the coordinator (§9.35: PP1 built 2026-11-21, commit `1c9697d9`; PP2, PP3, and PP5 built 2026-11-29; PP4 not built, waiting for the owner's decision on settings that run as code); remote access to the status endpoints and the operator's edit endpoints (answer 13; they wait for the owner's decision on authentication, §9.36); `on_role_change` after a re-join (answer 14, §9.37); manual takeover through an operator entry point, repeated failover, controlled re-join, the production entry point and supervisor loop (no production entry point exists: `PgBootstrap`, `PgPolicyCutover`, `PgRenewalLoop`, and `PgTakeover` call monitor operations, and only tests construct them or the monitor), and routed production-manager assertions. |
+| 7b.3 remaining | Not implemented | The re-join policy cutover that restores two-peer coverage; for coordinator configuration (answer 12, §9.34), the supervisor loop that reads the settings before an acquisition, and PostgreSQL parameters in the coordinator (§9.35: PP1 built 2026-11-21, commit `1c9697d9`; PP2, PP3, and PP5 built 2026-11-29; PP4 not built, waiting for the owner's decision on settings that run as code); remote access to the status endpoints and the operator's edit endpoints (answer 13; they wait for the owner's decision on authentication, §9.36); manual takeover through an operator entry point, repeated failover, controlled re-join, the production entry point and supervisor loop (no production entry point exists: `PgBootstrap`, `PgPolicyCutover`, `PgRenewalLoop`, and `PgTakeover` call monitor operations, and only tests construct them or the monitor), and routed production-manager assertions. |
 | G-7 full coordinator qualification | Open | Snapshot/restore, TLS, stopped-before-release, and expiry versus independent old-writer exclusion remain unverified. Component success does not close G-7. |
 
 Recorded clean installs used `mvn clean install -DskipTests -pl :<changed-module> -am`:
@@ -1501,9 +1503,20 @@ stopped node. `_primary` is the writable role only; its help text says it is no 
 | Green | `st4-green-build-`, `st4-green2-`: `PgStatusServerIntegrationTest` 21 of 21 |
 | Probes 198 to 209 | On the four metrics cases, `st4-mutation198-` to `-209-`, summary `st4-mutations-`; SHA-256 of `PgStatusServer.java` `7c1df9ad...19466c8dda` before and after. 198 the route; 199 the content type; 200 `_postgres_running` inverted; 201 `_primary`; 202 `_standby`; 203 the start time; 204 `_pending_restart`; 205 `_quarantined`; 206 `_writer_grant_open`; 207 `_cluster_unlocked`; 208 `_lease_generation`; 209 a failed source no longer failing the scrape. Each failed at least one metrics case |
 
-**Not checked for ST1 to ST4.** A Prometheus server scraping the endpoint (the format follows the text exposition
-rules, and only the tests' parser read it); a request while the supervisor's other operations run (no supervisor loop
-exists); and the timestamp column of Patroni's `/history`, which the files do not hold (OD-82).
+**Not checked for ST1 to ST4.** A request while the supervisor's other operations run (no supervisor loop exists); and
+the timestamp column of Patroni's `/history`, which the files do not hold (OD-82).
+
+**Prometheus scrape, checked 2026-12-14 by a probe.** A probe class, not committed
+(`logs/PgStatusServerPrometheusProbeTest-host-20261214.java`), ran on the Jenkins host clone with the fixture of
+`PgStatusServerIntegrationTest`: a running writer holding the lease, an open grant, and `max_connections` pending a
+restart. A real Prometheus server (`prom/prometheus:v3.5.0`, on the host network so that it reaches the loopback
+address) scraped `/metrics` every second. Prometheus reported the target `up` with an empty `lastError` (scrape 0.17
+s); `promtool check metrics` on the live body exited 0 with no message; and each of the ten gauges read back through
+the query API with its value and the labels `cluster`, `incarnation`, `node`, and `job`. Log
+`logs/prometheus-probe-host-20261214.log`: 1 of 1. The probe file was removed from the clone after the run, and no
+probe container was left. A committed test of the same needs a Prometheus image constant in
+`TestContainerImages` (`peegeeq-test-support`), which is a change to shared test infrastructure and waits for the
+owner.
 
 ### 9.37 Phase 7b.3: Callbacks (Owner Answer 14), 2026-11-29 (design)
 
@@ -1586,9 +1599,8 @@ Logs `cb2-*-host-20261129.log`:
 
 **As built (CB2).**
 
-- `on_role_change` after a re-join, in the design above, is not built: a re-join test needs a writer and a standby
-  (`PgRejoinIntegrationTest`'s two-node fixture), and no code calls `rejoin` outside tests. A re-joined node fires no
-  callback today.
+- `on_role_change` after a re-join, in the design above, was not built here: a re-join test needs a writer and a
+  standby (`PgRejoinIntegrationTest`'s fixture). Built on 2026-12-14 as CB3, below.
 - The demotion forced by a failed renewal or keepalive fires `on_stop`, and no case covers it: a renewal failure
   needs the coordinator to refuse the renewal, which this class does not set up. Static, not reproduced.
 - `reload` now also reads the settings after the reload, for the callback's role. The reload's own result is
@@ -1630,6 +1642,17 @@ standby, and a re-join that fails, fire nothing.
 state of PostgreSQL 15's control file. `PgRejoinIntegrationTest`: a diverged former writer that is rewound fires
 `on_role_change standby`; a stopped standby that re-joins fires nothing; a former writer whose re-join is refused fires
 nothing. The callback command is the child Java program of `PgCallbacksIntegrationTest`.
+
+**CB3 status, 2026-12-14.** Built: `PgDataDirectory.ranAsWriter()` and, in `PgFailoverMonitor.rejoin`, the event
+`on_role_change standby` after a successful re-join of a directory that ran as the writer. Every member monitor of
+`PgRejoinIntegrationTest` now has a recording callback for each event, and its teardown drains them first. Jenkins host
+clone, on the files of `9831bfcd` with the CB3 files copied in and SHA-256 compared; logs `cb3-*-host-20261214.log`:
+
+| Step | Evidence |
+|---|---|
+| Red | `cb3-red-monitor-unchanged-` (empty diff of `PgFailoverMonitor.java`); `cb3-red-build-` BUILD SUCCESS. `cb3-red-core-`: `PgDataDirectoryTest` 3 run, 3 errors, each "not implemented". `cb3-red-`: the three re-join cases, 3 run, 1 failure: the rewound former writer fired nothing where `on_role_change standby rejoin-tests` was expected. The two cases that fire nothing passed on the old code, with their preconditions met (`shut down in recovery`, `shut down`); probes 231, 235, and 236 are their red |
+| Green | `cb3-green-build-` BUILD SUCCESS; `cb3-green-core-`: `PgDataDirectoryTest` 3 of 3; `cb3-green-`: `PgRejoinIntegrationTest` 18 of 18, `PgCallbacksIntegrationTest` 10 of 10 |
+| Probes 230 to 237 | On the core class and the three cases, `cb3-mutation230-` to `-237-`, summary `cb3-mutations-`; SHA-256 before and after equal and equal to the workstation files: `PgDataDirectory.java` `c166bb7e...`, `PgFailoverMonitor.java` `7241a1c4...`. 230 no state a writer: the core case and the rewound case. 231 every state a writer: two core cases and the standby case. 232 `in production` dropped: the core case and the rewound case. 233 `shutting down` dropped and 234 `in crash recovery` dropped: the core case. 235 fired on a failed re-join: the refused case. 236 fired on every successful re-join: the standby case. 237 the role `primary`: the rewound case. Each failed on its own rule |
 
 ### 9.38 Defect D46: The Budget Message of `PgCtlProcessControl`, 2026-12-13
 
@@ -1677,3 +1700,38 @@ named `bm-*-host-20261213.log`:
 | Probes 224 to 229 | On the five cases, `bm-mutation224-` to `-229-`, summary `bm-mutations-`; SHA-256 of `PgCtlProcessControl.java` `90dce27d...5289ab6` before and after, equal to the workstation file. 224 to 227: the start, inspection, rewind, and rebuild message each replaced by the stop message; 228: the stop message replaced. Each failed its own case only. 229: the deadline check disabled; all five cases failed with "No time remains to run ..." |
 | Module | `bm-final-build-` BUILD SUCCESS. Integration tier, `bm-module-integration-`: 29 classes, 518 tests (the 513 of 2026-11-29 and the 5 new cases), 0 failures, errors, or skips, in 2 h 33 min; every class tagged `INTEGRATION` ran, because every stop, start in recovery, rewind, and rebuild of the module's tests passes through the changed deadlines. Core tier, `bm-module-core-`: 14 classes, 460, 0 failures |
 | Guards | `bm-guards-host-20261214.log`: `peegeeq-test-support`, 14 classes, 77 tests, 0 failures, after the last test and document edit, with the documents of 2026-12-14 in the clone; `bm-guards2-host-20261214.log` again after this record |
+
+**Jenkins build #43, 2026-12-14.** `TEST_SUITE=all` from `peegeeq-pg-failover`; it checked out `9831bfcd`, which holds
+the 2026-11-29 work and D46. Console `logs/jenkins-build43-console-20261214.log`. The Java stage ran 38 of the module's
+43 test classes, 933 tests, with 0 failures, errors, or skips. The pipeline's 150-minute limit (`Jenkinsfile` line 48)
+then stopped the build while `PgBootstrapIntegrationTest` ran. Not run: that class, `PgFollowIntegrationTest`,
+`PgPrimaryElectorQueueingIntegrationTest`, `PgBootstrapRequestTest`, `LocalCommandRunnerTest`, every module after
+`peegeeq-pg-failover`, and the UI stage. Result `ABORTED`. In build #41 (2026-11-20) the module ran 863 tests in 2 h 10
+min; it now has 978, so a job build cannot finish this module inside the limit. The five classes it did not reach ran
+in the host runs of the same code (`bm-module-*-host-20261213.log`).
+
+### 9.39 Test Fixtures: Provision Once per Class, 2026-12-14 (design)
+
+**Purpose.** The module's integration tier took 2 h 33 min on the Jenkins host and no longer fits a job build's
+150-minute limit (§9.38). Every one of its 25 integration classes provisions PostgreSQL in `@BeforeEach`: one `initdb`
+per test on a single node, and an `initdb`, a writer start, and two base backups per test on the three-node fixture
+(20 to 35 seconds before each test, by the fixture's own comment). The owner directed on 2026-12-14 that this stop.
+Success: each class builds its clusters once; every test still starts from an identical, untouched cluster; the tier's
+time falls, measured before and after.
+
+**Data model.**
+
+| Datum | Source of truth or derivable | Contract |
+|---|---|---|
+| Template cluster, per container | Derived: built once per class by the existing procedure, left stopped, under `/var/lib/postgresql/template-initdb` (single node) or `/var/lib/postgresql/template-cluster` (three nodes, with each node's password files beside it) | Never started and never written by a test |
+| A test's data directory | Derived: a `cp -a` copy of the template under a new path per test, as now | The path stays per test, so a server an earlier test left running is still stopped by path, and log files stay per test |
+
+**Contracts.** `PgSupervisedContainer.newDataDirectory` and `PgReplicationFixture.provision` keep their signatures and
+their stop of an earlier server. The first call of a class builds the template; every call then copies it. A
+template that failed to build is built again by the next call. Every copy of a cluster has the template's system
+identifier: tests that need a different system create it themselves, as `aDataDirectoryOfAnotherSystemIsLeftForTheOperator`
+does.
+
+**Failing tests first** (`PgFixtureLeftoverServerContractIntegrationTest`): a second three-node provisioning finishes
+within 15 seconds (red on the current fixture, which rebuilds); a second provisioning, and a second single-node data
+directory, start without the table that a test wrote into the first.

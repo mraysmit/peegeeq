@@ -24,9 +24,15 @@ public record PgDataDirectory(String systemIdentifier, String clusterState, long
 
     /**
      * Whether the server last ran writable, so that a re-join changes its role and the deployment's
-     * {@code on_role_change} must run (plan §9.37, CB3, OD-86).
+     * {@code on_role_change} must run (plan §9.37, CB3, OD-86). {@code in production} is a writable server that stopped
+     * without a shutdown, as a lost host stops; {@code shut down} and {@code shutting down} come from a writable
+     * server's shutdown checkpoint (a standby's is {@code shut down in recovery}); {@code in crash recovery} is a start
+     * without the standby signal, which starts writable. Any other state is a standby, or does not say.
      */
     public boolean ranAsWriter() {
-        throw new UnsupportedOperationException("not implemented");
+        return switch (clusterState) {
+            case "in production", "shut down", "shutting down", "in crash recovery" -> true;
+            default -> false;
+        };
     }
 }

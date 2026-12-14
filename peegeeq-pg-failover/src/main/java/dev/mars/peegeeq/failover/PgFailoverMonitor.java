@@ -287,9 +287,13 @@ public final class PgFailoverMonitor {
      * follow, or the catch-up fails, it is rebuilt under the {@value #REBUILD} receipt. An absent directory is rebuilt.
      * Before each, the writer must be writable, of this node's system, and hold this node's usable slot; another system
      * leaves the node for the operator. {@code budget} bounds the rewind and the rebuild. Admission stays closed.
+     *
+     * <p>A node whose data directory last ran as the writer has changed its role, so a successful re-join fires
+     * {@code on_role_change} as a standby (plan §9.37, CB3, OD-86). A standby, or a node whose earlier role cannot be
+     * read, fires nothing.
      */
     public Future<Void> rejoin(PgControlRecord observed, PgWriterEndpoint writer, Duration budget) {
-        return serialized(() -> {
+        return this.<Boolean>serialized(() -> {
             Objects.requireNonNull(observed, "observed");
             Objects.requireNonNull(writer, "writer");
             Objects.requireNonNull(budget, "budget");
@@ -309,14 +313,18 @@ public final class PgFailoverMonitor {
                 logger.info("Re-joining node {} as a standby of {}:{}", config.nodeId(), writer.host(), writer.port());
                 return store.quarantine(REJOIN_QUARANTINE).compose(ignored -> store.closeGrant())
                     .compose(ignored -> inspectForRejoin(existing.isPresent()))
-                    .compose(found -> found.readable().isPresent()
+                    .compose(found -> (found.readable().isPresent()
                         ? rewindOrRebuild(rejoin, found.readable().orElseThrow())
-                        : rebuild(rejoin, null, found.exists()));
-            }).compose(ignored -> store.clearQuarantine()).map(ignored -> {
+                        : rebuild(rejoin, null, found.exists()))
+                        // The role before the re-join, read from the directory before anything changed it.
+                        .map(ignored -> found.readable().filter(PgDataDirectory::ranAsWriter).isPresent()));
+            }).compose(wasWriter -> store.clearQuarantine().map(wasWriter)).map(wasWriter -> {
                 logger.info("Node {} re-joined as a standby of {}:{}", config.nodeId(), writer.host(), writer.port());
-                return null;
+                return wasWriter;
             });
-        });
+        }).andThen(outcome -> {
+            if (outcome.succeeded() && outcome.result()) callbacks.fire(PgCallbacks.Event.ON_ROLE_CHANGE, "standby");
+        }).mapEmpty();
     }
 
     /** One re-join's inputs. */
