@@ -20,11 +20,15 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import java.io.IOException;
 import java.net.URI;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -52,12 +56,17 @@ class PgRejoinIntegrationTest {
     private static final String NEW_WRITER = STANDBYS.get(0);
     private static final String FOLLOWER = STANDBYS.get(1);
     private static final PgReplicationFixture NODES = new PgReplicationFixture();
+    private static final String JAVA = Path.of(System.getProperty("java.home"), "bin", "java").toString();
     @TempDir Path stateDirectory;
+    @TempDir Path programs;
     private final List<PgPrimaryElector> electors = new ArrayList<>();
     private final List<PgMemberPositions> positionAdapters = new ArrayList<>();
     private Vertx vertx;
     private PgCommandRunner runner;
     private String incarnation;
+    /** Every event of every member's monitor records its arguments, one line per call, in {@link #calls}. */
+    private PgCallbacks callbacks;
+    private Path calls;
 
     @BeforeAll static void startNodes() {
         NODES.start();
@@ -69,10 +78,20 @@ class PgRejoinIntegrationTest {
 
     // Provisioning three nodes takes 20 to 35 seconds; the Vert.x context default is 30.
     @io.vertx.junit5.Timeout(value = 120, timeUnit = TimeUnit.SECONDS)
-    @BeforeEach void setUp(Vertx vertx, VertxTestContext context) {
+    @BeforeEach void setUp(Vertx vertx, VertxTestContext context) throws IOException {
         this.vertx = vertx;
         runner = new LocalCommandRunner(vertx);
         incarnation = "inc-" + UUID.randomUUID();
+        calls = programs.resolve("calls");
+        Path record = Files.writeString(programs.resolve("Record.java"), "class Record { public static void main(String[] a) "
+            + "throws Exception { java.nio.file.Files.writeString(java.nio.file.Path.of(a[0]), String.join(\" \", "
+            + "java.util.Arrays.copyOfRange(a, 1, a.length)) + \"\\n\", java.nio.file.StandardOpenOption.CREATE, "
+            + "java.nio.file.StandardOpenOption.APPEND); } }");
+        Map<PgCallbacks.Event, List<String>> commands = new EnumMap<>(PgCallbacks.Event.class);
+        for (PgCallbacks.Event event : PgCallbacks.Event.values()) {
+            commands.put(event, List.of(JAVA, record.toString(), calls.toString()));
+        }
+        callbacks = new PgCallbacks(runner, commands, Duration.ofSeconds(30), "rejoin-tests");
         Future<Void> started = NODES.provision(runner).compose(ignored -> NODES.control(runner, WRITER).startPrimary());
         for (String standby : STANDBYS) {
             started = started.compose(ignored -> NODES.control(runner, standby).startInRecovery());
@@ -84,7 +103,9 @@ class PgRejoinIntegrationTest {
     // Every step runs, and every failure fails the test.
     @AfterEach void tearDown(VertxTestContext context) {
         List<Throwable> failures = new ArrayList<>();
-        Future<Void> closed = NODES.forceStopAll(runner).transform(stopped -> settle(stopped, failures));
+        // The callbacks end first, so that a callback's own log line falls inside the test that fired it.
+        Future<Void> closed = (callbacks == null ? Future.<Void>succeededFuture() : callbacks.drained())
+            .compose(ignored -> NODES.forceStopAll(runner)).transform(stopped -> settle(stopped, failures));
         for (PgPrimaryElector elector : electors) {
             closed = closed.compose(ignored -> elector.close().transform(done -> settle(done, failures)));
         }
@@ -268,6 +289,57 @@ class PgRejoinIntegrationTest {
                     return null;
                 });
             })).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    // ---------------------------------------------------------------- the role-change callback (plan §9.37, CB3)
+
+    @Test void aRewoundFormerWriterFiresOnRoleChangeAsStandby(VertxTestContext context) {
+        var record = serving(NEW_WRITER);
+        diverge().compose(ignored -> clusterState(WRITER)).compose(state -> {
+            assertEquals("in production", state, "The precondition failed: the former writer was not stopped as a lost "
+                + "host stops");
+            return member(WRITER);
+        }).compose(former -> former.monitor().rejoin(record, endpoint(NEW_WRITER, WRITER), BUDGET))
+            .compose(ignored -> callbacks.drained())
+            .onSuccess(ignored -> context.verify(() -> {
+                assertEquals(List.of("on_role_change standby rejoin-tests"), lines());
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    @Test void aStoppedStandbyThatRejoinsFiresNothing(VertxTestContext context) {
+        // The standby re-joins its own writer: its role does not change, so the deployment is not told of a change.
+        var record = serving(WRITER);
+        NODES.control(runner, FOLLOWER).stop(COMMAND_TIMEOUT).compose(ignored -> clusterState(FOLLOWER)).compose(state -> {
+            assertEquals("shut down in recovery", state, "The precondition failed: the node did not stop as a standby");
+            return member(FOLLOWER);
+        }).compose(node -> node.monitor().rejoin(record, endpoint(WRITER, FOLLOWER), BUDGET))
+            .compose(ignored -> callbacks.drained())
+            .onSuccess(ignored -> context.verify(() -> {
+                assertEquals(List.of(), lines(), "A standby that re-joined as a standby reported a role change");
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    @Test
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgFailoverMonitor",
+        message = "Local supervision operation failed on node pg-node-1",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgPromotionException.class)
+    void aFormerWriterWhoseRejoinIsRefusedFiresNothing(VertxTestContext context) {
+        // The record names the new-writer node, which is still a standby, so the source check refuses the re-join.
+        var record = serving(NEW_WRITER);
+        NODES.control(runner, WRITER).stop(COMMAND_TIMEOUT).compose(ignored -> clusterState(WRITER)).compose(state -> {
+            assertEquals("shut down", state, "The precondition failed: the node did not stop as a writer");
+            return member(WRITER);
+        }).compose(node -> node.monitor().rejoin(record, endpoint(NEW_WRITER, WRITER), BUDGET)
+                .transform(rejoin -> refused(rejoin, PgPromotionException.class)))
+            .compose(ignored -> callbacks.drained())
+            .onSuccess(ignored -> context.verify(() -> {
+                assertEquals(List.of(), lines(), "A refused re-join reported a role change");
+                context.completeNow();
+            })).onFailure(context::failNow);
     }
 
     // ---------------------------------------------------------------- refusals before any effect
@@ -562,7 +634,18 @@ class PgRejoinIntegrationTest {
                 .durability(durability(nodeId)).promotion(promotionWrapper.apply(promotion(nodeId)))
                 .positions(positions)
                 .configuration(new PgSqlConfigurationControl(vertx, runner, node.prefix(), PgSupervisedContainer.PG_CTL,
-                    "psql", directory, COMMAND_TIMEOUT)).build()));
+                    "psql", directory, COMMAND_TIMEOUT))
+                .callbacks(callbacks).build()));
+    }
+
+    /** The callback calls so far, one line each: the action, the role, and the cluster. */
+    private List<String> lines() throws IOException {
+        return Files.exists(calls) ? Files.readAllLines(calls) : List.of();
+    }
+
+    /** The cluster state that the control file of the node's data directory reports. */
+    private Future<String> clusterState(String nodeId) {
+        return NODES.control(runner, nodeId).inspect().map(directory -> directory.orElseThrow().clusterState());
     }
 
     /** A serving record that names {@code writer}, held under a lease, as the coordinator returns it. */

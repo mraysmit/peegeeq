@@ -1,6 +1,6 @@
 # Handover: phase 7b.3, PostgreSQL failover supervisor
 
-**Written:** 2026-10-26, at the end of the P2 session. **Last updated:** 2026-12-13 (UTC+8).
+**Written:** 2026-10-26, at the end of the P2 session. **Last updated:** 2026-12-14 (UTC+8).
 **Updated:**
 - 2026-11-03: P3, P4 design.
 - 2026-11-12: P4 to P6.
@@ -20,6 +20,9 @@
 - 2026-11-28: commit hashes, PP1, git state, and log locations corrected (§1, §3, §4, §7).
 - 2026-11-29 17:52: PP2, PP3, PP5, the status endpoints, and the callbacks built (§2, §4). The file was renamed to
   `HANDOVER-7B3-PG-FAILOVER-2026-11-29-1752.md`, the date and time of this change.
+- 2026-12-13 and 2026-12-14 00:04: checked against git, the code, the 2026-11-29 logs, the plan, and the register;
+  out-of-date state corrected in §1 to §7. Defect D46 fixed and run on the Jenkins host (§1, §2, §3, §6). The file was
+  renamed to `HANDOVER-7B3-PG-FAILOVER-2026-12-14-0004.md`, the date and time of this change.
 
 **Commit hashes.** On 2026-11-21 at 17:55 the history was rewritten to remove co-author trailers from commit messages
 (reflog: "Remove 'Co-authored-by: Copilot' trailers"). Each commit kept its tree and its dates and got a new hash.
@@ -106,15 +109,15 @@ artifact before relying on it. The authoritative records are:
   `peegeeq-pg-failover/src/main/java/dev/mars/peegeeq/failover/PgClusterParameters.java` and
   `peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgClusterParametersTest.java` (16 tests).
 - **Done 2026-11-29: PP2, PP3, and PP5 (plan §9.35), the status endpoints ST1 to ST4 (plan §9.36), and the callbacks
-  CB1 and CB2 (plan §9.37).** Code and tests `171341a0` to `a7f9be8c`, documents `09010c4d` to `e96803e8`; the 25
-  commits are on this workstation only (Git, below). PP2: the parameters record of the cluster configuration port and
+  CB1 and CB2 (plan §9.37).** Code and tests `171341a0` to `a7f9be8c`, documents `09010c4d` to `e96803e8`; pushed by
+  the owner with `9831bfcd` on 2026-12-13 (Git, below). PP2: the parameters record of the cluster configuration port and
   its Consul key `peegeeq/pg/<cluster>/<incarnation>/postgresql`. PP3: the managed file `peegeeq-cluster.conf` and its
   entries. PP5: every start in recovery passes the control file's values of the five hot-standby parameters, because a
   standby started with less than the writer's value aborts recovery. ST1 to ST4: `PgStatusServer`, read-only
   `/node`, `/cluster`, `/history`, `/metrics`, on a loopback address only (OD-80). CB1 and CB2: `PgCallbacks` and the
   monitor's events. Left of these: PP4; `on_role_change` after a re-join (not built); a test of the `on_stop` of a
   demotion forced by a failed renewal; remote access to the status endpoints. Evidence in §3.
-- **Done 2026-12-13, in the working tree: defect D46.** `PgCtlProcessControl` failed every operation that ran out of
+- **Done 2026-12-13: defect D46, committed by the owner in `9831bfcd`.** `PgCtlProcessControl` failed every operation that ran out of
   time with "Stop budget exhausted before PostgreSQL was confirmed stopped", also a start in recovery, an inspection, a
   rewind, and a rebuild, so the error named the wrong operation. Each operation now has a budget that carries its own
   message. Evidence in §3.
@@ -129,11 +132,15 @@ artifact before relying on it. The authoritative records are:
   Six documents were archived. The review confirmed in code that nothing runs failover in production: no module
   depends on `peegeeq-pg-failover`, and it has no `main`. Checked again on 2026-12-13: no other pom names the module,
   its `src/main` has no `main` method, and outside its own file no `src/main` names `PgStatusServer` or `PgBootstrap`.
-- **Git on 2026-12-13.** Local `master` is `e96803e8`. `origin/master` and the remote `refs/heads/master` are
-  `7e61f3b2` (`git rev-parse`, `git ls-remote`; `git status`: ahead 25). The 25 commits of 2026-11-29 (`171341a0` to
-  `e96803e8`) are on this workstation only. A Jenkins job build checks out `origin/master`, so no job build has run them.
-  `282a1726..7e61f3b2` holds 39 commits of 2026-11-28 (Task 9 D1 and D35, documents, and the Jenkins-host rule), all
-  pushed. The working tree holds the 2026-12-13 changes (§4).
+- **Git on 2026-12-14.** Local `master`, `origin/master`, and the remote `refs/heads/master` are `9831bfcd`
+  (`git log`, `git ls-remote`). The owner committed `9831bfcd` on 2026-12-13 at 23:20 and pushed it with the 25 commits
+  of 2026-11-29 (`171341a0` to `e96803e8`). It holds the D46 code and tests and the document edits as they stood at
+  23:20, when this handover still had its 2026-11-29 name. The working tree holds the later edits (§4). The last
+  Jenkins job build of PeeGeeQ is still #42 (2026-11-21, checked 2026-12-14), so no job build has run the work of
+  2026-11-29 or D46.
+- **Git on 2026-12-13, before that commit.** Local `master` was `e96803e8`, ahead 25; `origin/master` and the remote
+  were `7e61f3b2`. `282a1726..7e61f3b2` holds 39 commits of 2026-11-28 (Task 9 D1 and D35, documents, and the
+  Jenkins-host rule).
 - **Git on 2026-11-28.** Local `master`, `origin/master`, and the remote `refs/heads/master` were `282a1726` (checked
   with `git rev-parse` and `git ls-remote`). The PP1 files and the document review edits were committed together in
   `1c9697d9` (2026-11-21 18:03, 61 paths; the archived files are recorded as additions and renames). Later commits:
@@ -334,7 +341,10 @@ found no broken relative link.
 equal to `e96803e8` first; the changed files copied in, SHA-256 compared. Logs `logs/bm-*-host-20261213.log`. Red on the
 committed production file (`a9ea4366`): 5 run, 4 failures, each the stop message where the operation's own message was
 expected. Green: `PgCtlProcessControlIntegrationTest` 21 of 21, `PgRejoinControlIntegrationTest` 27 of 27. Probes 224
-to 229 detected, each on its own case; SHA-256 of `PgCtlProcessControl.java` `90dce27d` before and after.
+to 229 detected, each on its own case; SHA-256 of `PgCtlProcessControl.java` `90dce27d` before and after. Module on the
+fixed code: integration tier 29 classes, 518 tests (513 plus the 5 new cases), in 2 h 33 min; core 14 classes, 460
+tests; 0 failures, errors, or skips (`bm-module-integration-`, `bm-module-core-host-20261213.log`). Guards after the
+last test and document edit: 14 classes, 77 tests, 0 failures (`bm-guards-`, `bm-guards2-host-20261214.log`).
 
 ## 4. Next steps
 
@@ -347,17 +357,17 @@ built the same day, and so were the status endpoints (plan §9.36, `PgStatusServ
 endpoints waits for the owner's decision on its authentication (register, Task 8). The next item without a ruling is
 the rest of 7b.3 (register, Task 8, item 4).
 
-State on 2026-12-13: the 2026-11-29 work is committed on this workstation and not on `origin/master` (§1, Git), so
-the next Jenkins job build of the module runs it only once it is there. The working tree holds the D46 fix
-(`PgCtlProcessControl.java`, `PgCtlProcessControlIntegrationTest.java`, the new `LateAnsweringCommandRunner.java`) and
-the document corrections of that day (this handover, `tasks.md`, the plan, and the coordinator design).
+State on 2026-12-14: the 2026-11-29 work and the D46 fix are on `origin/master` (`9831bfcd`, §1, Git), so a Jenkins
+job build from `peegeeq-pg-failover` can now run them; none has yet. The working tree holds the document edits made
+after that commit: this handover's rename to its 2026-12-14 name, and the module and guard results in `tasks.md`, the
+plan, and this handover.
 
 Completed items and their commits, for orientation (the run records are in the plan and its archived sections):
 P7 regression and records, the build #37 defect fixes, takeover after real lease expiry (`51e0af37`, `1ccd8f91`,
 `45232321`), planned stop with release (`6afee3e5`), member tags (`bb9502c9`), automatic rewind and rebuild
 (`f588dfe7`, `56ef23c5`, `24fea508`), restart and reload (code `d09ed730` to `c8903e58`, tests `37425fa8` to
 `a5daf7b4`), coordinator configuration CC1 to CC3 (`8fd82032` to `4bacb13d`), PP1 (`1c9697d9`), and PP2, PP3, PP5,
-ST1 to ST4, CB1, and CB2 (`171341a0` to `a7f9be8c`, not pushed).
+ST1 to ST4, CB1, and CB2 (`171341a0` to `a7f9be8c`), and D46 (`9831bfcd`).
 
 Each item is designed in its own plan section, with its data model and contracts, before its tests.
 
@@ -565,7 +575,8 @@ New on 2026-12-13 (D46):
   no status request was made while other supervisor operations ran (no supervisor loop exists); `on_role_change`
   after a re-join is not built; no test covers the `on_stop` of a demotion forced by a failed renewal or keepalive
   (static, not reproduced); nothing applies the cluster parameters to a server (PP4); a managed file above about
-  96 KiB was not tried; and no Jenkins job build has run the 25 commits, because they are not on `origin/master`.
+  96 KiB was not tried; and no Jenkins job build has run this code or D46: the last job build is #42 of 2026-11-21
+  (checked 2026-12-14).
 - The document review of 2026-11-21 read code and did not run it. Defects D4 and D10 to D12 in the register come from
   reading by review agents and need a probe. Java comments still name documents by paths archived before 2026-11-21
   (D13).

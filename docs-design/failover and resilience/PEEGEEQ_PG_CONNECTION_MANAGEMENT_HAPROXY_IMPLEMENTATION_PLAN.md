@@ -619,7 +619,7 @@ for that day's revision. The rows dated 2026-10-21 and 2026-10-22 have their run
 | 7b.3 cluster parameters record, PP2 (answer 12) | Implemented and tested, 2026-11-29 (Jenkins host runs; no Jenkins job build) | `PgClusterConfiguration.readParameters`, `createParameters`, `updateParameters`; `PgClusterParametersRecord(revision, parameters)`; `ConsulClusterConfiguration` binds them to `peegeeq/pg/<cluster>/<incarnation>/postgresql` with the read, write, and read-back rules of the settings record. 12 contract cases and 12 Consul wire cases. Nothing outside tests calls them. See §9.35, "PP2 status" |
 | 7b.3 managed file and start in recovery, PP3 and PP5 (answer 12) | Implemented and tested, 2026-11-29 (Jenkins host runs; no Jenkins job build) | `PgConfigurationControl` writes, reads back, and removes `peegeeq-cluster.conf` and reports its entries (`PgManagedEntry`); `PgCtlProcessControl` passes the control file's values for the five hot-standby parameters at every start in recovery, the crash recovery before a rewind included. Nothing applies the cluster parameters yet (PP4). See §9.35, "PP3 status" and "PP5 status" |
 | 7b.3 status endpoints and callbacks (answers 13 and 14) | Implemented and tested, 2026-11-29 (Jenkins host runs; no Jenkins job build) | `PgStatusServer` with `GET /node`, `/cluster`, `/history`, `/metrics`, loopback only (§9.36); `PgCallbacks` and the monitor's events (§9.37). Nothing outside tests constructs either. See §9.36 and §9.37 status records |
-| 7b.3 budget messages of `PgCtlProcessControl` (defect D46) | Fixed and tested, 2026-12-13 (Jenkins host runs; working tree, no Jenkins job build) | Each operation that runs out of time names itself: stop, start in recovery, inspection, rewind, rebuild. Before, every one said "Stop budget exhausted". See §9.38 |
+| 7b.3 budget messages of `PgCtlProcessControl` (defect D46) | Fixed and tested, 2026-12-13 (Jenkins host runs; commit `9831bfcd`; no Jenkins job build) | Each operation that runs out of time names itself: stop, start in recovery, inspection, rewind, rebuild. Before, every one said "Stop budget exhausted". See §9.38 |
 | 7b.3 remaining | Not implemented | The re-join policy cutover that restores two-peer coverage; for coordinator configuration (answer 12, §9.34), the supervisor loop that reads the settings before an acquisition, and PostgreSQL parameters in the coordinator (§9.35: PP1 built 2026-11-21, commit `1c9697d9`; PP2, PP3, and PP5 built 2026-11-29; PP4 not built, waiting for the owner's decision on settings that run as code); remote access to the status endpoints and the operator's edit endpoints (answer 13; they wait for the owner's decision on authentication, §9.36); `on_role_change` after a re-join (answer 14, §9.37); manual takeover through an operator entry point, repeated failover, controlled re-join, the production entry point and supervisor loop (no production entry point exists: `PgBootstrap`, `PgPolicyCutover`, `PgRenewalLoop`, and `PgTakeover` call monitor operations, and only tests construct them or the monitor), and routed production-manager assertions. |
 | G-7 full coordinator qualification | Open | Snapshot/restore, TLS, stopped-before-release, and expiry versus independent old-writer exclusion remain unverified. Component success does not close G-7. |
 
@@ -1604,6 +1604,33 @@ uploaded on top. Logs `final-*-host-20261129.log`:
 | Core tier | `final-module-core-`: 14 classes, 460 tests, 0 failures, errors, or skips; every class tagged `CORE` ran, `PgCallbacksTest` 8 among them |
 | Guards | `final-guards-`: `peegeeq-test-support`, 14 classes, 77 tests, 0 failures, errors, or skips, after the last test edit (added to this record on 2026-12-13, from the saved log) |
 
+**CB3, 2026-12-14 (design): `on_role_change` after a re-join.** Contract 3 names this event, and "As built (CB2)"
+left it out. Purpose: a deployment that moves an address or tells a load balancer when a node stops being the writer
+learns that the former writer is back as a standby, as Patroni's `on_role_change` tells it. Success: a re-join of a node
+that last ran as the writer fires `on_role_change standby <cluster>` once, after the re-join succeeded; a re-join of a
+standby, and a re-join that fails, fire nothing.
+
+| Datum | Source of truth or derivable | Contract |
+|---|---|---|
+| The role before the re-join | Derived: the cluster state in the data directory's control file, as `inspect` reads it at the start of the re-join | Never stored. Read before the re-join changes the directory |
+
+- OD-86 (implementer, reversible): a node was the writer when that state is `in production` (it stopped without a
+  shutdown, as a lost host stops), `shut down` (a clean stop of a writable server), `shutting down` (set only by a
+  writer's shutdown checkpoint; a standby's shutdown writes `shut down in recovery`), or `in crash recovery` (a start
+  without `standby.signal`, which is a writable start; a start with it is `in archive recovery`). The last two rest on
+  a reading of PostgreSQL 15's `xlog.c`, not on a probe. `shut down in recovery`, `in archive recovery`, and
+  `starting up` are not a writer, so the role does not change or is not known. An absent or unreadable data directory
+  gives no role. In both cases nothing fires. Reason: Patroni
+  fires `on_role_change` only when the role changes, and the control file is the one record of the earlier role that
+  the supervisor reads before it changes the directory. `PgDataDirectory.ranAsWriter()` holds the rule, beside
+  `shutDownCleanly()`.
+- Fired as the other events are: after the operation succeeded and before the caller sees the result (`andThen`).
+
+**Dependency failure modes, each with a failing test before its code.** `PgDataDirectoryTest` (core): each cluster
+state of PostgreSQL 15's control file. `PgRejoinIntegrationTest`: a diverged former writer that is rewound fires
+`on_role_change standby`; a stopped standby that re-joins fires nothing; a former writer whose re-join is refused fires
+nothing. The callback command is the child Java program of `PgCallbacksIntegrationTest`.
+
 ### 9.38 Defect D46: The Budget Message of `PgCtlProcessControl`, 2026-12-13
 
 **Purpose.** When an operation of the local process control runs out of time, its error must name that operation, so
@@ -1648,3 +1675,5 @@ named `bm-*-host-20261213.log`:
 | Red, on the unchanged production file | `bm-red-main-sha-` (`a9ea4366...fc13472`, the committed file); `bm-red-build-` BUILD SUCCESS; `bm-red-`: 5 run, 4 failures, each "Stop budget exhausted before PostgreSQL was confirmed stopped" where the operation's own message was expected. The stop case passed: it pins the unchanged stop message, and probe 228 is its red |
 | Green | `bm-green-build-` BUILD SUCCESS; `bm-green-`: `PgCtlProcessControlIntegrationTest` 21 of 21, `PgRejoinControlIntegrationTest` 27 of 27 (the rewind and the rebuild through the changed helpers) |
 | Probes 224 to 229 | On the five cases, `bm-mutation224-` to `-229-`, summary `bm-mutations-`; SHA-256 of `PgCtlProcessControl.java` `90dce27d...5289ab6` before and after, equal to the workstation file. 224 to 227: the start, inspection, rewind, and rebuild message each replaced by the stop message; 228: the stop message replaced. Each failed its own case only. 229: the deadline check disabled; all five cases failed with "No time remains to run ..." |
+| Module | `bm-final-build-` BUILD SUCCESS. Integration tier, `bm-module-integration-`: 29 classes, 518 tests (the 513 of 2026-11-29 and the 5 new cases), 0 failures, errors, or skips, in 2 h 33 min; every class tagged `INTEGRATION` ran, because every stop, start in recovery, rewind, and rebuild of the module's tests passes through the changed deadlines. Core tier, `bm-module-core-`: 14 classes, 460, 0 failures |
+| Guards | `bm-guards-host-20261214.log`: `peegeeq-test-support`, 14 classes, 77 tests, 0 failures, after the last test and document edit, with the documents of 2026-12-14 in the clone; `bm-guards2-host-20261214.log` again after this record |

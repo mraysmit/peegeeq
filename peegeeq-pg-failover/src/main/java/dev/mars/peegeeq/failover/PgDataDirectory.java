@@ -21,4 +21,12 @@ public record PgDataDirectory(String systemIdentifier, String clusterState, long
     public boolean shutDownCleanly() {
         return "shut down".equals(clusterState) || "shut down in recovery".equals(clusterState);
     }
+
+    /**
+     * Whether the server last ran writable, so that a re-join changes its role and the deployment's
+     * {@code on_role_change} must run (plan §9.37, CB3, OD-86).
+     */
+    public boolean ranAsWriter() {
+        throw new UnsupportedOperationException("not implemented");
+    }
 }
