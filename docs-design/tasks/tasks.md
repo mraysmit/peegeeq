@@ -49,7 +49,7 @@ OD-5).
 | 5. Transactional REST API | REJECTED 2026-09-15 | `docs-design/_archived/superseded-designs/` | None |
 | 6. Partitioned consumption pre-GA gates | COMPLETE, Jenkins build #11, 2026-09-17 | `docs-design/consumer-groups/PEEGEEQ_PARTITIONED_CONSUMPTION_DESIGN.md` | Open defects of this engine are Task 9 work (finding 4, P-1) |
 | 7. Jenkins UI test-result publishing | COMPLETE, Jenkins build #48, 2026-09-05 | Archived register, Task 7 | None |
-| 8. Connection management and PostgreSQL failover | ACTIVE | `docs-design/failover and resilience/PEEGEEQ_PG_CONNECTION_MANAGEMENT_HAPROXY_IMPLEMENTATION_PLAN.md` | PP2, PP3, PP5, the status endpoints ST1 to ST4, and the callbacks CB1 and CB2 done 2026-11-29; D46 fixed 2026-12-13; CB3 done 2026-12-14; PP4 waits for an owner decision (below) |
+| 8. Connection management and PostgreSQL failover | ACTIVE | `docs-design/failover and resilience/PEEGEEQ_PG_CONNECTION_MANAGEMENT_HAPROXY_IMPLEMENTATION_PLAN.md` | PP2, PP3, PP5, the status endpoints ST1 to ST4, and the callbacks CB1 and CB2 done 2026-11-29; D46 fixed 2026-12-13; CB3 done 2026-12-14; plan §9.39 fixtures committed 2026-12-14 without a recorded run; PP4 waits for an owner decision (below) |
 | 9. Delivery-outcome redesign (finding 20) | ACTIVE, waits for Task 8 | `docs-design/consumer-groups/PEEGEEQ_DELIVERY_OUTCOME_REDESIGN_PROPOSAL.md` and its appendix | Owner review of increment 1b corrections (below) |
 | 10. Reduce `docs/` from 24 files to 11 and correct it against the code | COMPLETE 2026-11-26; released ahead of Task 8. Phases 1 to 6 committed as `75313be6`. OD-5 (owner, 2026-11-26): no links in documents; documents refer to each other by name | `docs-design/tasks/PEEGEEQ_DOCUMENTATION_REDUCTION_PLAN.md` (section 12) | The OD-5 change is committed as `282a1726` (2026-11-27). Owner decision whether OD-5 also applies to the 92 other tracked Markdown files that hold links |
 
@@ -74,8 +74,8 @@ directed on 2026-11-13.
   `peegeeq-pg-failover` on; `peegeeq-pg-failover` ran 863 tests with 0 failures. Build #41 was stopped by the
   150-minute limit in its UI stage; build #42 ran that stage.
 
-**Done 2026-11-29, committed in `171341a0` to `e96803e8`, pushed with `9831bfcd` on 2026-12-13; no Jenkins job build
-has run it (the last is #42 of 2026-11-21, checked 2026-12-14):**
+**Done 2026-11-29, committed in `171341a0` to `e96803e8`, pushed with `9831bfcd` on 2026-12-13; Jenkins build #43
+ran it in part on 2026-12-14 (below):**
 
 - PP2, the parameters record of the cluster configuration port (`readParameters`, `createParameters`,
   `updateParameters`, `PgClusterParametersRecord`) and its Consul binding on the key
@@ -97,11 +97,15 @@ Evidence in plan §9.35, "PP2 status", "PP3 status", and "PP5 status"; §9.36, "
 tree on top: 29 integration classes, 513 tests, and 14 core classes, 460 tests, 0 failures (plan §9.37, "Module run
 after ST1 to ST4, CB1, and CB2").
 
-**Done 2026-12-14, in the working tree (Jenkins host runs):**
+**Done 2026-12-14, committed by the owner in `e4b47336` and `c6c70631` (Jenkins host runs):**
 
 - CB3 (plan §9.37): `on_role_change standby` after a successful re-join of a node whose data directory ran as the
   writer (OD-86, `PgDataDirectory.ranAsWriter()`); a standby, a refused re-join, and an unknown earlier role fire
-  nothing. Red, green, probes 230 to 237 detected; module tiers in plan §9.37.
+  nothing. Red, green, probes 230 to 237 detected; module tiers in plan §9.37. `e4b47336` holds the tests and the
+  "not implemented" stub; `c6c70631` holds the rule and the monitor's event.
+- Test fixtures provision once per class (plan §9.39, owner direction 2026-12-14), committed in `c6c70631`: a template
+  cluster per container, copied for each test, and two cases in `PgFixtureLeftoverServerContractIntegrationTest`. No
+  red run, green run, or tier time before and after is recorded in the plan; that time is its success condition.
 - A real Prometheus server (v3.5.0) scraped `/metrics` in a probe that is not committed: target `up`, `promtool`
   clean, all ten gauges read back (plan §9.36).
 - Jenkins build #43 on `9831bfcd`: 38 of the module's 43 classes, 933 tests, 0 failures; then `ABORTED` by the

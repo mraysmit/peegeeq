@@ -1,6 +1,6 @@
 # Handover: phase 7b.3, PostgreSQL failover supervisor
 
-**Written:** 2026-10-26, at the end of the P2 session. **Last updated:** 2026-12-14 (UTC+8).
+**Written:** 2026-10-26, at the end of the P2 session. **Last updated:** 2026-12-15 (UTC+8).
 **Updated:**
 - 2026-11-03: P3, P4 design.
 - 2026-11-12: P4 to P6.
@@ -23,6 +23,10 @@
 - 2026-12-13 and 2026-12-14 00:04: checked against git, the code, the 2026-11-29 logs, the plan, and the register;
   out-of-date state corrected in §1 to §7. Defect D46 fixed and run on the Jenkins host (§1, §2, §3, §6). The file was
   renamed to `HANDOVER-7B3-PG-FAILOVER-2026-12-14-0004.md`, the date and time of this change.
+- 2026-12-15 15:33: checked against git and the code on another workstation. CB3 and the plan §9.39 fixture change
+  are committed (`e4b47336`, `c6c70631`), not in the working tree; Jenkins build #43 statements made consistent; plan
+  §9.39 added (§1, §3, §4, §7). The file was renamed to `HANDOVER-7B3-PG-FAILOVER-2026-12-15-1533.md`, the date and
+  time of this change.
 
 **Commit hashes.** On 2026-11-21 at 17:55 the history was rewritten to remove co-author trailers from commit messages
 (reflog: "Remove 'Co-authored-by: Copilot' trailers"). Each commit kept its tree and its dates and got a new hash.
@@ -59,8 +63,10 @@ artifact before relying on it. The authoritative records are:
     restart, reload, `pending_restart` (row 9); tags `nofailover`, `nosync`, `noloadbalance`, `clonefrom` (row 19);
     cluster-wide configuration in the coordinator with a guarded edit (row 15); `/cluster`, `/history`, a node status
     endpoint, `/metrics` (row 17); the five Patroni callbacks, non-blocking (row 23).
-  - Corrected 2026-11-21: this line named an assistant memory file, `project-owner-answers-20261113.md`, which does
-    not exist. The answers are recorded verbatim only in plan §9.28.
+  - Corrected 2026-11-21 and 2026-12-15: this line named an assistant memory file,
+    `project-owner-answers-20261113.md`. Assistant memory is kept per workstation: the file was absent on the
+    workstation checked on 2026-11-21 and present on the one checked on 2026-12-15. The repository's verbatim record of
+    the answers is plan §9.28.
 - **Owner direction, 2026-11-13.** "After verification proceed with implementation. Do not stop to ask me any
   questions. I expect you to complete all these tasks." The owner then stopped the session during the regression run
   and asked for this handover.
@@ -121,12 +127,22 @@ artifact before relying on it. The authoritative records are:
   time with "Stop budget exhausted before PostgreSQL was confirmed stopped", also a start in recovery, an inspection, a
   rewind, and a rebuild, so the error named the wrong operation. Each operation now has a budget that carries its own
   message. Evidence in §3.
-- **Done 2026-12-14, in the working tree: CB3, a Prometheus scrape probe, and Jenkins build #43.** CB3:
+- **Done 2026-12-14: CB3, a Prometheus scrape probe, and Jenkins build #43.** CB3:
   `on_role_change standby` after a successful re-join of a node whose data directory ran as the writer (plan §9.37,
-  OD-86, `PgDataDirectory.ranAsWriter()`); a standby, a refused re-join, and an unknown earlier role fire nothing. A
-  real Prometheus server scraped `/metrics` in a probe that is not committed (plan §9.36). Build #43 on `9831bfcd`
-  ran 933 of the module's 978 tests with 0 failures and was stopped by the 150-minute limit inside the module (plan
-  §9.38). Evidence in §3.
+  OD-86, `PgDataDirectory.ranAsWriter()`); a standby, a refused re-join, and an unknown earlier role fire nothing.
+  Committed by the owner in two commits: `e4b47336` (18:00) holds the tests and a `ranAsWriter()` that fails with "not
+  implemented", the red state; `c6c70631` (23:35) holds the rule and the monitor's event. A real Prometheus server
+  scraped `/metrics` in a probe that is not committed (plan §9.36). Build #43 on `9831bfcd` ran 933 of the module's
+  978 tests with 0 failures and was stopped by the 150-minute limit inside the module (plan §9.38). Evidence in §3.
+- **Committed 2026-12-14, no run recorded: test fixtures provision once per class (plan §9.39).** The module's
+  integration classes provisioned PostgreSQL before each test (25 classes, by plan §9.39), so the integration tier no
+  longer fits a job build's 150-minute limit; the owner directed on 2026-12-14 that this stop. In `c6c70631`, `PgSupervisedContainer` runs
+  `initdb` once per container into `/var/lib/postgresql/template-initdb`, and `PgReplicationFixture` builds the
+  three-node cluster once into `/var/lib/postgresql/template-cluster`; each test gets a `cp -a` copy in a new
+  directory. `PgFixtureLeftoverServerContractIntegrationTest` has two new cases: a second three-node provisioning
+  within 15 seconds, and a second provisioning and a second single-node directory without a table an earlier test
+  wrote. Plan §9.39 ends at its failing tests: it records no red run, no green run, and no tier time before and
+  after, and that time is its success condition.
 - **Open for the owner (2026-11-21 and 2026-11-29):** whether the cluster-wide parameters may contain settings
   PostgreSQL runs as a shell command or loads as code (plan §9.35, "Danger found in PP1"); PP4 waits for it. How remote
   access to the status endpoints and any edit endpoint is authenticated (plan §9.36; recommendation: a bearer token on a
@@ -140,12 +156,15 @@ artifact before relying on it. The authoritative records are:
   Six documents were archived. The review confirmed in code that nothing runs failover in production: no module
   depends on `peegeeq-pg-failover`, and it has no `main`. Checked again on 2026-12-13: no other pom names the module,
   its `src/main` has no `main` method, and outside its own file no `src/main` names `PgStatusServer` or `PgBootstrap`.
-- **Git on 2026-12-14.** Local `master`, `origin/master`, and the remote `refs/heads/master` are `9831bfcd`
+- **Git on 2026-12-15.** Local `master`, `origin/master`, and the remote `refs/heads/master` are `c6c70631`
+  (`git rev-parse`, `git ls-remote`), and the working tree is clean. After `9831bfcd` the owner committed `e4b47336`
+  (2026-12-14 18:00: CB3 tests and stub, this handover, `tasks.md`, the plan) and `c6c70631` (2026-12-14 23:35: CB3
+  rule and event, the plan §9.39 fixtures and their test, the same three documents).
+- **Git on 2026-12-14.** Local `master`, `origin/master`, and the remote `refs/heads/master` were `9831bfcd`
   (`git log`, `git ls-remote`). The owner committed `9831bfcd` on 2026-12-13 at 23:20 and pushed it with the 25 commits
   of 2026-11-29 (`171341a0` to `e96803e8`). It holds the D46 code and tests and the document edits as they stood at
-  23:20, when this handover still had its 2026-11-29 name. The working tree holds the later edits (§4). The last
-  Jenkins job build of PeeGeeQ is still #42 (2026-11-21, checked 2026-12-14), so no job build has run the work of
-  2026-11-29 or D46.
+  23:20, when this handover still had its 2026-11-29 name. Jenkins build #43, later on 2026-12-14, checked out
+  `9831bfcd`; before it the last job build was #42 (2026-11-21).
 - **Git on 2026-12-13, before that commit.** Local `master` was `e96803e8`, ahead 25; `origin/master` and the remote
   were `7e61f3b2`. `282a1726..7e61f3b2` holds 39 commits of 2026-11-28 (Task 9 D1 and D35, documents, and the
   Jenkins-host rule).
@@ -221,7 +240,8 @@ failures, errors, or skips (`final-module-integration-`, `final-module-core-`, `
 2026-12-13 the SHA-256 of each changed production file at `e96803e8` equalled its last probe record
 (`ConsulClusterConfiguration` `18711c6e`, `PgSqlConfigurationControl` `f1e03a4d`, `PgCtlProcessControl` `a9ea4366`,
 `PgStatusServer` `7c1df9ad`, `PgCallbacks` `95fca379`, `PgFailoverMonitor` `4fd2adcc`), and the host clone's 132
-module files had the blob ids of `e96803e8`. So the runs tested the committed code. No Jenkins job build has run it.
+module files had the blob ids of `e96803e8`. So the runs tested the committed code. Jenkins build #43 ran it in
+part (below, 2026-12-14).
 
 **2026-11-13, as reported at that handover.** On 2026-11-18 each count below was checked against its log's
 `Tests run:` lines, and the `-p7ab-mutation-sha-` before and after records were compared; they matched. (A check on
@@ -354,6 +374,25 @@ fixed code: integration tier 29 classes, 518 tests (513 plus the 5 new cases), i
 tests; 0 failures, errors, or skips (`bm-module-integration-`, `bm-module-core-host-20261213.log`). Guards after the
 last test and document edit: 14 classes, 77 tests, 0 failures (`bm-guards-`, `bm-guards2-host-20261214.log`).
 
+**2026-12-14, CB3 (plan §9.37, "CB3 status").** Jenkins host clone, on the files of `9831bfcd` with the CB3 files
+copied in. Logs `cb3-*-host-20261214.log`. Red: `PgDataDirectoryTest` 3 run, 3 errors ("not implemented"); the three
+re-join cases 3 run, 1 failure (the rewound former writer fired nothing). Green: `PgDataDirectoryTest` 3 of 3,
+`PgRejoinIntegrationTest` 18 of 18, `PgCallbacksIntegrationTest` 10 of 10. Probes 230 to 237 detected, SHA-256 equal
+before and after.
+
+**2026-12-14, Jenkins build #43 (plan §9.38).** `TEST_SUITE=all` from `peegeeq-pg-failover`, checked out `9831bfcd`.
+Console `logs/jenkins-build43-console-20261214.log`. 38 of the module's 43 classes, 933 tests, 0 failures, errors, or
+skips; then `ABORTED` by the 150-minute limit while `PgBootstrapIntegrationTest` ran. No module after
+`peegeeq-pg-failover` and no UI suite ran.
+
+**2026-12-14, plan §9.39 fixtures.** No run is recorded.
+
+**Where these logs are, checked 2026-12-15.** The checkout checked on 2026-12-15 (`C:\Users\markr\dev\java\corejava\peegeeq`)
+has no file with `-host-` in its name and no log dated after 2026-11-25 under `logs/`. The copies of the 2026-11-29 to
+2026-12-14 logs named above are recorded under the `logs/` of the checkout that ran them, and the originals under
+`/var/lib/jenkins/verify-cg/` on the Jenkins host. The Jenkins host did not answer within 8 seconds on 2026-12-15, and
+that checkout has no `.env/jenkins-tools.ps1`, so neither copy was read that day.
+
 ## 4. Next steps
 
 The ordered list of pending Task 8 work is in the task register, `docs-design/tasks/tasks.md`, section "Task 8"; it
@@ -365,18 +404,18 @@ built the same day, and so were the status endpoints (plan §9.36, `PgStatusServ
 endpoints waits for the owner's decision on its authentication (register, Task 8). The next item without a ruling is
 the rest of 7b.3 (register, Task 8, item 4).
 
-State on 2026-12-14: the 2026-11-29 work and the D46 fix are on `origin/master` (`9831bfcd`, §1, Git). Jenkins
-build #43 ran them and was stopped by the 150-minute limit inside the module (§3). The working tree holds CB3
-(`PgDataDirectory.java`, `PgFailoverMonitor.java`, the new `PgDataDirectoryTest.java`, and
-`PgRejoinIntegrationTest.java`) and the document edits made after that commit (this handover, `tasks.md`, and the
-plan).
+State on 2026-12-15: everything above, CB3 and the plan §9.39 fixtures included, is on `origin/master`
+(`c6c70631`, §1, Git), and the working tree is clean. Jenkins build #43 ran the 2026-11-29 work and D46 and was
+stopped by the 150-minute limit inside the module (§3). Plan §9.39 has no recorded run: its red run, its green run,
+and the integration tier's time before and after (its success condition) are not in the plan.
 
 Completed items and their commits, for orientation (the run records are in the plan and its archived sections):
 P7 regression and records, the build #37 defect fixes, takeover after real lease expiry (`51e0af37`, `1ccd8f91`,
 `45232321`), planned stop with release (`6afee3e5`), member tags (`bb9502c9`), automatic rewind and rebuild
 (`f588dfe7`, `56ef23c5`, `24fea508`), restart and reload (code `d09ed730` to `c8903e58`, tests `37425fa8` to
 `a5daf7b4`), coordinator configuration CC1 to CC3 (`8fd82032` to `4bacb13d`), PP1 (`1c9697d9`), and PP2, PP3, PP5,
-ST1 to ST4, CB1, and CB2 (`171341a0` to `a7f9be8c`), and D46 (`9831bfcd`).
+ST1 to ST4, CB1, and CB2 (`171341a0` to `a7f9be8c`), D46 (`9831bfcd`), CB3 (`e4b47336`, `c6c70631`), and the
+plan §9.39 fixtures (`c6c70631`, no run recorded).
 
 Each item is designed in its own plan section, with its data model and contracts, before its tests.
 
@@ -586,7 +625,10 @@ New on 2026-12-13 (D46):
   not tried. The Prometheus scrape is checked by a probe only, not a committed test (plan §9.36). Jenkins build #43
   ran 38 of the module's 43 classes and no downstream module or UI suite (plan §9.38).
 - CB3 (2026-12-14): the writer states `shutting down` and `in crash recovery` rest on a reading of PostgreSQL's
-  source; no test produces them. No job build has run CB3, because it is in the working tree.
+  source; no test produces them. CB3 is on `origin/master` since `c6c70631`. Whether a job build has run that commit
+  was not checked on 2026-12-15: the Jenkins host did not answer.
+- Plan §9.39 (2026-12-14): no red, green, or timing run is recorded for the fixtures in `c6c70631`. Its logs, if any,
+  are not in the checkout checked on 2026-12-15, and the Jenkins host did not answer that day.
 - The document review of 2026-11-21 read code and did not run it. Defects D4 and D10 to D12 in the register come from
   reading by review agents and need a probe. Java comments still name documents by paths archived before 2026-11-21
   (D13).
