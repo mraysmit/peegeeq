@@ -2,7 +2,7 @@
 
 **Status:** CURRENT CODING STANDARD
 **Last reconciled:** 2026-11-21 against commit 18c27376
-**Corrected:** 2026-11-21 against `18c27376`: six guard tests in `quality/`; two module guards; the `.eventually` probe ran on Vert.x 5.0.4 and the root pom is now 5.1.10.
+**Corrected:** 2026-11-21 against `18c27376`: six guard tests in `quality/`; two module guards; the `.eventually` probe ran on Vert.x 5.0.4 and the root pom is now 5.1.10. 2026-12-17: §3 "A loop of asynchronous rounds" (`AsyncLoop`, defects D47 to D51) and the seventh guard, `RecursiveFutureLoopGuardTest`.
 
 This document is the coding standard for PeeGeeQ. `.claude/CLAUDE.md` requires every
 implementation task to read it in full before any code is written. Every rule here is
@@ -245,6 +245,41 @@ change the outcome, and the supplier then logs that failure itself. When a close
 reach the caller, use `CloseSteps` (`peegeeq-api`, `api.lifecycle`): every step runs, a failed
 step is logged at ERROR, and the first failure is the result.
 
+### Pattern: a loop of asynchronous rounds
+
+A loop whose number of rounds depends on data, load, or time (batches of a backlog, pages of a
+replay, a poll until a deadline) runs through `AsyncLoop.repeatWhile` (`peegeeq-api`,
+`api.async`). Each round's Future answers `true` to run another round and `false` when the work is
+done; the loop completes one Future for the whole loop and fails with the first failed round.
+
+The reason: a loop that returns the next round's Future from the round before it nests one Future
+per round. The stack does not grow while the rounds run, but when the last round finishes, its
+completion passes back through every nested Future in one call on one thread. About 2,700 nested
+Futures overflowed a 1 MB event-loop stack (defect D47). Vert.x logged nothing, and the loop's
+Future never completed, so its caller waited for ever. Whether it overflows depends on the
+thread: a Future completed from another Vert.x instance hands its listeners to its own event loop,
+which breaks the nesting, so the fault can stay hidden in a test and appear in production.
+
+```java
+// WRONG: one nested Future per batch; the last batch's completion can overflow the stack
+private Future<Void> processBatches(long from) {
+    return processBatch(from).compose(next -> next.done()
+        ? Future.succeededFuture()
+        : processBatches(next.from()));
+}
+
+// CORRECT: one Future for the whole loop; each round starts from the completion of the one before
+AtomicLong from = new AtomicLong(start);
+return AsyncLoop.repeatWhile(() -> processBatch(from.get()).map(next -> {
+    from.set(next.from());
+    return !next.done();
+}));
+```
+
+A recursive `.compose` is acceptable only where a small fixed count bounds the rounds, such as a
+retry limit of three. `RecursiveFutureLoopGuardTest` lists every method that calls itself inside
+`.compose`, `.transform`, `.eventually`, `.flatMap`, or `.andThen`, and fails on a new one.
+
 ### Pattern: test assertions on asynchronous results
 
 ```java
@@ -320,9 +355,9 @@ pool.withTransaction(conn -> conn.preparedQuery("SELECT ...").execute(Tuple.of(i
 
 ### Enforcement
 
-Six guard tests in
+Seven guard tests in
 `peegeeq-test-support/src/test/java/dev/mars/peegeeq/test/quality/` enforce these rules at
-build time. All six are `@Tag(TestCategories.CORE)` and run under plain `mvn test`.
+build time. All seven are `@Tag(TestCategories.CORE)` and run under plain `mvn test`.
 
 | Guard | Enforces |
 |---|---|
@@ -332,6 +367,7 @@ build time. All six are `@Tag(TestCategories.CORE)` and run under plain `mvn tes
 | `DisabledTestsGuardTest` | `@Disabled` annotations not recorded in `quality/disabled-tests-allowlist.csv`. |
 | `InvalidDurationLiteralGuardTest` | ISO-8601 duration literals written with a millisecond suffix (`PT`, digits, `MS`), which `Duration.parse` rejects. It scans Java, properties, YAML, JSON, XML, and every Markdown file under `docs` and `docs-design`, so the literal must not appear in documentation either. |
 | `SchemaInitializerTestInfrastructureGuardTest` | Hand-built `new PostgreSQLContainer(` and raw JDBC imports in the `src/test/java` tree of every top-level module, `@Container PostgreSQLContainer` fields that do not come from a test-support container factory, and container images named in the test instead of `PostgreSQLTestConstants.POSTGRES_IMAGE` or `TestContainerImages`. One class keeps raw JDBC by a named exception: `SharedPostgresTestExtension` in `peegeeq-db`, until Task 9 moves its schema to the Flyway test path. |
+| `RecursiveFutureLoopGuardTest` | A method that calls itself inside `.compose(`, `.transform(`, `.eventually(`, `.flatMap(`, or `.andThen(`, in production and test sources, ratcheted against `quality/recursive-future-loop-baseline.csv`, whose comments name the bound of each production row. A new loop of this shape uses `AsyncLoop` (§3, "A loop of asynchronous rounds"). |
 
 Two module guards sit outside `quality/`:
 
