@@ -1,6 +1,14 @@
 # PeeGeeQ Connection Management and HAProxy Failover — Implementation Plan
 
-**Document revision**: 2026-12-14. CB3 built, `on_role_change` after a re-join of a former writer (§9.37, OD-86); a
+**Document revision** 2026-12-21. Tested first admission, interrupted stops, supervisor loss and recovery after Consul quorum loss (§§9.49–9.54).
+2026-12-20. Verified the stop callback after a failed lease renewal or keepalive (§9.37)
+and the return to two required standbys after re-join (§9.40). Added writer supervision after explicit
+takeover (§9.41) and a permanent Prometheus scrape test (§9.36).
+Verified PostgreSQL parameter application (§9.42), authenticated access (§9.43), routed switchovers
+(§9.44), restart admission (§9.45) and automatic initiation after release and expiry (§9.46).
+Linux softdog checks and the per-class verification results are in §§9.47 and 9.48.
+2026-12-17. A module run on the Jenkins host measured the test fixtures of §9.39:
+`peegeeq-pg-failover`, every tag, 986 tests in 1 h 26 min with 0 failures (§9.39, "Run, 2026-12-16"). 2026-12-14. CB3 built, `on_role_change` after a re-join of a former writer (§9.37, OD-86); a
 real Prometheus server scraped `/metrics` in a probe (§9.36); Jenkins build #43 ran 933 tests of the module and was
 stopped by the 150-minute limit (§9.38). 2026-12-13: Defect D46 fixed in `PgCtlProcessControl` (§9.38). Status text that still
 described the state of 2026-11-21 corrected (this header, the section table, §8 phase 7b.3, §8.1, the §9 map), and the
@@ -10,8 +18,10 @@ values). §9.36 (status endpoints) and §9.37 (callbacks) designed and built. 20
 sections (§2 to §4, §8.2, §9.1 to §9.27, §9.29 to §9.34) moved unchanged, with their numbers, to
 [the archived closed sections](../_archived/completed-records/PEEGEEQ_PG_FAILOVER_PLAN_CLOSED_SECTIONS_TO_2026-11-21.md).
 This plan now holds the contracts and gates (§5), the method (§6, §7), the phases and the evidence table (§8), the
-owner decisions of 2026-11-13 (§9.28), the PostgreSQL parameters (§9.35, PP4 open), the status endpoints (§9.36), the
-callbacks (§9.37), and defect D46 (§9.38). The decisions are OD-1 to OD-86.
+owner decisions of 2026-11-13 (§9.28), the PostgreSQL parameters (§9.35, PP4 in §9.42), the status endpoints (§9.36), the
+callbacks (§9.37), defect D46 (§9.38), the test fixtures (§9.39), synchronous coverage after re-join (§9.40)
+and writer supervision (§9.41). Sections 9.42 to 9.46 cover parameters, authenticated operation,
+startup, restart admission and automatic takeover. The decisions are OD-1 to OD-86.
 **Corrected**: 2026-11-25, the P7 probes rerun (§9.28 status). 2026-11-28: PP1 is committed in `1c9697d9`. On
 2026-11-21 at 17:55 the history was rewritten to remove co-author trailers; each commit kept its tree and dates and got
 a new hash, and the old hashes resolve in no branch. Every hash in this plan is now the `master` commit with the same
@@ -36,7 +46,7 @@ prerequisites for the next implementation phase.
 | §6 | TDD method |
 | §7 | Scenario coverage |
 | §8 | Phases, and §8.1 what is built with its evidence |
-| §9 | Map of the increment records; §9.28 owner decisions of 2026-11-13; §9.35 PostgreSQL parameters (PP4 open); §9.36 status endpoints; §9.37 callbacks; §9.38 defect D46 |
+| §9 | Map of the increment records; §9.28 owner decisions of 2026-11-13; §9.35 PostgreSQL parameters (PP4 in §9.42); §9.36 status endpoints; §9.37 callbacks; §9.38 defect D46; §9.39 test fixtures provisioned once per class, §9.40 re-join, §9.41 writer supervision, §9.42 parameters, §9.43 TLS access, §9.44 node startup, §9.45 restart admission, §9.46 automatic initiation |
 
 ---
 
@@ -274,7 +284,7 @@ Optional watchdog support follows Patroni's modes:
 Mode and device configuration are authoritative. Watchdog activation and health are derived.
 No persisted watchdog-ready flag grants permission after restart. Device errors remain visible.
 The modes are implemented in `PgFailoverMonitor` with the `PgDeviceWatchdog` adapter (OD-5,
-§8.1). No test has armed a real device.
+§8.1). The isolated Linux softdog device checks are in §9.47. Hardware reset remains unverified.
 See [Patroni's watchdog documentation](https://patroni.readthedocs.io/en/latest/watchdog.html)
 and [the pinned v4.1.5 mode implementation](https://github.com/patroni/patroni/blob/v4.1.5/patroni/watchdog/base.py).
 
@@ -425,7 +435,7 @@ to defer real-device tests to a Linux host.
   loop-and-retry cycle, and longer than the stop budget. Otherwise it disarms the watchdog and
   treats it as unavailable.
 - Device activation, keepalive, magic close, `nowayout` behaviour, and the timeout check
-  against a real device run later on a Linux host with `softdog soft_noboot=1`. The development
+  ran on 2026-12-20 in Linux guests with `softdog soft_noboot=1` (§9.47). The development
   machine's Docker kernel (WSL2 6.18) builds softdog as a module that is not loaded, and has no
   `/dev/watchdog` (`logs/probe-docker-watchdog-20261021.log`).
 
@@ -437,9 +447,9 @@ of the other members, or where policy installation is built.
   Filesystem permissions are its only authentication. It has exactly the fields `clusterId`,
   `incarnation`, `memberNodeIds`, `initialWriterNodeId`, `operationId`, and
   `requiredStandbyNodeIds`, and each must match the node's configuration. The owner chose this
-  over a signed request and over a caller-authenticated value. **This does not authenticate an
-  operator, which system design §5.11 step 1 requires.** The difference is a recorded gap.
-- OD-7 All-node evidence: left until later. The initial writer verifies its own node only.
+  over a signed request and over a caller-authenticated value. The file relies on local permissions.
+  The operator must also present a client certificate to issue the bootstrap command (§9.44).
+- OD-7 All-node evidence was deferred in October. The initial writer now checks every peer (§9.49).
 - OD-8 Scope: two scopes. Scope A: request verification, refusal against local and coordinator
   history, the conditional initial intent, the renewal loop, the bootstrap receipt, and the
   guarded primary start with admission closed. Scope B: standby provisioning, the replication
@@ -468,8 +478,8 @@ bound to authenticated configured nodes. They do not name the mechanisms.
 
 Defaults applied without a separate decision, because each follows an existing pattern or
 decision: SQL runs through `psql` on the local socket through `LocalCommandRunner`, as in
-`PgHbaAdmissionGate`; the writer observes standbys only through its own `pg_stat_replication`,
-as OD-7 leaves all-node evidence until later; each standby is started by its own supervisor.
+`PgHbaAdmissionGate`. Each standby is started by its own supervisor. First startup checks remote
+status (§9.49). The writer uses `pg_stat_replication` to verify replication coverage.
 
 ## 6. TDD method
 
@@ -543,14 +553,14 @@ on zero executed tests or swallowed teardown failure.
 | Phase | Work and completion condition |
 |---|---|
 | 1 to 4 | Earlier document review and baseline. Dated records remain in §4 and §9. They do not establish revised acceptance. |
-| 5 | Finish the existing profile D test repair under P-14. Inspect the current source and rerun it. Move production convergence to phase 7 without deleting the historical red result. Open: the repair `9e7f12b0` has not run in a Jenkins build from `beginning`, and such a build cannot finish inside the pipeline's 150-minute limit (Jenkins build #41, §9.33 in the archived sections). Since 2026-12-14 the limit stops a build even inside `peegeeq-pg-failover` (build #43, §9.38). |
+| 5 | Verify the profile D repair `9e7f12b0` in a Jenkins build from `beginning` through `peegeeq-db`. Builds #41 and #43 reached the former 150-minute limit. The local Jenkinsfile allows 360 minutes for the full suite (§9.49). The job still needs the published revision. |
 | 6 | Completed earlier document alignment. The optional-watchdog correction superseded its mandatory wording. The companion designs were aligned on 2026-10-08 (§9.10). No Java or Maven change in this reconciliation. |
 | 7a | Architecture selection complete. One local supervisor, node-owned Consul lease, optional watchdog modes, local admission, persistent node storage, and configurable redundant endpoints. Same protocol on Linux hosts/VMs, Docker hosts, and Kubernetes. G-1 to G-7 remain qualification gates. |
 | 7b.1 | Complete: production-manager owned commit-policy enforcement and bounded failure observation. Recorded evidence in §8.1. Broad caller migration remains phase 11. |
-| 7b.2 | Partial: the coordinator port, the Consul adapter, acquisition after release, guarded release, the watchdog timing correction, local persistent contracts, supervisor-owned start and lease-loss shutdown, local admission, and the renewal loop with queued ownership operations are implemented and tested (§8.1, §9.11, §9.12). Optional watchdog modes are implemented with no-device tests (§9.13). Bootstrap scope A is implemented and tested (§9.14). Scope B increment B1, the durability boundary, is implemented and tested (§9.15). Scope B increment B2 is implemented and tested (§9.16 to §9.19, complete 2026-10-25). Remaining in 7b.2: the real-device watchdog run on a Linux host. Complete G-7 incrementally. Machine-reset qualification is not an implementation prerequisite. |
-| 7b.3 | Partial, 2026-11-29: increments P1 to P7, takeover after real lease expiry, planned stop with release, member tags, automatic rewind and rebuild, restart, reload, and `pending_restart`, coordinator configuration CC1 to CC3, and PP1, PP2, PP3, and PP5 (the last three 2026-11-29) of the PostgreSQL parameters are implemented and tested (§8.1). Status endpoints ST1 to ST4 (§9.36) and callbacks CB1 and CB2 (§9.37) are built, 2026-11-29. Remaining: PP4 (§9.35), which waits for the owner's decision on settings that run as code; remote access to the status endpoints and the operator's edit endpoints, which wait for the owner's decision on their authentication (§9.36); and the items of §8.1 row "7b.3 remaining". The `on_role_change` callback after a re-join was built on 2026-12-14 (§9.37, CB3). Prove old-writer exclusion, stale-effect rejection, repeated failover, and two-node unavailability with production-manager data assertions. |
-| 8a | Enable autonomous initiation on the verified common A/B boundary. No second provider, authority, or generation barrier. Test concurrent standby contenders, invalid requests, lease loss during effects, and local activation/revocation races. |
-| 8b | Complete per-node automatic ownership and bootstrap reconciliation. Prove quorum loss, namespace/restore handling, invalid records, and distinction between sidecar/observer failure and writer-supervisor death. |
+| 7b.2 | The coordinator port, the Consul adapter, acquisition after release, guarded release, the watchdog timing correction, local persistent contracts, supervisor-owned start and lease-loss shutdown, local admission, and the renewal loop with queued ownership operations are implemented and tested (§8.1, §9.11, §9.12). Optional watchdog modes are implemented with no-device tests (§9.13). Bootstrap scope A is implemented and tested (§9.14). Scope B increment B1, the durability boundary, is implemented and tested (§9.15). Scope B increment B2 is implemented and tested (§9.16 to §9.19, complete 2026-10-25). The Linux softdog run passed in isolated guests (§9.47). Complete G-7 incrementally. Machine-reset qualification is not an implementation prerequisite. |
+| 7b.3 | Manual takeover and re-join through HAProxy tested 2026-12-20. See §8.1 and §§9.40–9.44 for policy restoration, supervision, PP4, authenticated access and node startup. Restart coverage and two-node unavailability passed (§9.45). Interrupted effects remain open. |
+| 8a | Opt-in standby polling and automatic takeover tested on the Jenkins host (§9.46). Two supervisors contested one revision through a Consul quorum. The writer isolation test covered demotion before expiry. Failed activation closed the grant. Interrupted release left the writer stopped until expiry. See §9.53 for process death during service and revocation with the watchdog off. |
+| 8b | Verified peer checks, bootstrap recovery, supervisor loss with the watchdog off, loss of one Consul follower and manual recovery after quorum loss (§§9.49–9.54). Verify automatic recovery after majority loss, other interrupted effects, namespace and restore handling, invalid records and independent sidecar loss. |
 | 8c | Verify automatic infrastructure failover: host loss, asymmetric partition, supervisor death, pauses/resume, delayed ownership/keepalive, in-flight effects, and unreachable-host takeover. No remote stop receipt requirement. |
 | 8d | Verify automatic database transition safety with three PostgreSQL nodes, Consul quorum, supervisors, selected watchdog mode, proxies, and confirmed policies. Use the production-manager commit path. Full application timing waits for phases 10 to 14. Qualify independent protection separately before claiming supervisor-death or whole-VM pause safety. |
 | 9 | Complete operation and statement deadlines, millisecond precision, lifetime at idle, context-aware discard, and observed cleanup. Retain the verified phase 7 commit boundary and its required bounded failure observation. Add loader, defaults, property-contract, and guide changes for proposed keys. |
@@ -576,13 +586,13 @@ old-writer exclusion. Optional watchdog mode alone is not exclusion evidence.
 This reconciliation records completed implementation slices. It does not close any new
 runtime or production qualification obligation. Task 8 carries the same status and next scope.
 
-### 8.1 Current Implementation and Recorded Evidence, 2026-10-08 to 2026-12-13
+### 8.1 Current Implementation and Recorded Evidence, 2026-10-08 to 2026-12-20
 
 Source inventory and saved logs were checked for the 2026-10-08 reconciliation. The runs dated
 2026-10-08 are recorded runs, not new test executions. The runs dated 2026-10-09 were executed
 for that day's revision. The rows dated 2026-10-21 and 2026-10-22 have their runs in §9.12 to
 §9.15. The rows dated 2026-10-24 to 2026-11-18 have their runs in §9.16 to §9.34. The rows dated 2026-11-21 to
-2026-12-13 have their runs in §9.35 to §9.38. None is a release gate.
+2026-12-13 have their runs in §9.35 to §9.38. The 2026-12-20 runs are in §9.37 and §9.40. None is a release gate.
 
 | Slice | State | Artifact and limit |
 |---|---|---|
@@ -597,14 +607,14 @@ for that day's revision. The rows dated 2026-10-21 and 2026-10-22 have their run
 | 7b.2 local admission (OD-1) | Implemented 2026-10-08, compiled and tested 2026-10-09 | `PgAdmissionGate` port; `PgHbaAdmissionGate` adapter (§5.3). `PgFailoverMonitor` has `prepareWriter`, `activateWriter`, and `revokeWriter`; `PgPrimaryElector` has `holds`. Standby start and primary start close the gate first. Preparation requires fresh ownership and a confirmed policy. Activation requires fresh ownership of `SERVING` intent and the matching prepared grant; if the gate does not open, admission is revoked and the call fails. Revocation closes the grant and the gate and leaves PostgreSQL running. Commit `eb42d42e` contained this code before it had been compiled. `PgHbaAdmissionGateIntegrationTest` (6 tests) covers the gate's failure modes: an active file that does not hold the installed rules, a `pg_ctl status` exit code other than 0 or 3, a reload with invalid rules on open and on close, an exhausted or non-positive budget, and `open` while PostgreSQL is stopped. A close with invalid rules fails and PostgreSQL keeps the rules that admit applications, so the caller must stop the writer. Each test was confirmed by removing the behaviour from the gate (§9.11). |
 | 7b.2 failure logging | Corrected and tested, 2026-10-09 | The module had twelve WARN statements, and eleven of them reported failed, refused, or forced operations. The test-support gate fails a test on an undeclared ERROR and does not see WARN, so no test had to declare them. Those eleven now log at ERROR or, for a requested demotion or revocation, at INFO. `pg_ctl stop` returning a non-zero exit code stays at WARN because the following status check decides. `PgLocalStateStore` reports a storage or decoding fault as "Node-local storage failed", apart from a refusal by one of its rules. Failures that were returned to the caller without any log are now reported too: `PgFailoverMonitor` logs every failed operation at its boundary, and `PgPrimaryElector` logs every refused operation and every late reply. 75 test methods declare the errors they cause with 82 `@ExpectedErrorLog` declarations (§9.11). |
 | Sidecar | Role-only | `PgPrimaryCheckVerticle` answers `/primary` from `pg_is_in_recovery()` alone. Commit `f718becb` (2026-11-08) made `stop` fail when the pool close fails and added `PgPrimaryCheckReplicaIntegrationTest`; findings IMP-05 and IMP-12 of §3 (archived) were not reassessed against it. It has no coordinator read, grant check, node identity check, coverage check, `/writer` route, authentication, or request deadline. |
-| 7b.2 renewal loop (OD-4) | Implemented and tested, 2026-10-21 | `PgRenewalLoop` calls `PgFailoverMonitor.renew()` on the loop interval, never with a renewal in flight, and starts renewals at least one interval apart. Start requires fresh ownership and is allowed once. A failed renewal ends the loop after the monitor has demoted the writer; `completion()` fails with that failure. `stop()` cancels the next renewal, waits for one in flight, and changes neither ownership nor the writer. A timer that cannot be scheduled fails `start()`; mid-run it demotes the writer and ends the loop. `PgPrimaryElector` queues `renew`, `update`, and `release` (OD-4, §5.3). `PgBootstrap` starts the loop directly after the initial acquisition. No production entry point constructs the loop or `PgBootstrap`. |
-| 7b.2 optional watchdog modes (OD-5) | Implemented 2026-10-21; no-device paths tested | `PgWatchdog` port; `PgDeviceWatchdog` adapter (§5.3). `PgFailoverMonitor` applies the mode before a primary start: `off` never uses the watchdog; `automatic` arms it or reports at ERROR and continues; `required` refuses the start when it cannot be armed with a safe timeout. An armed watchdog is fed only after a successful renewal; a failed keepalive demotes the writer. A confirmed stop disarms it; an unconfirmed stop leaves it armed and unfed. The armed state is in memory only. Nothing has run against a real device. Since 7b.3 increment P1 (2026-10-26) the mode is applied before a primary start and before a promotion (`PgFailoverMonitor.promoteStandby`). |
-| 7b.2 bootstrap scope A (OD-6 to OD-8) | Implemented and tested, 2026-10-21 | `PgBootstrapRequest` reads and verifies the request file. `PgBootstrap.start` refuses a quarantined node, a node with any stored grant, and an existing control record; a record of the same operation is reported as an interrupted bootstrap. It then creates the withdrawn initial intent with pending policy revision 1, starts the renewal loop, records the `bootstrap` receipt with the request as parameters, and starts PostgreSQL through the monitor with admission closed. A failed start stops the loop. The receipt has no result; completion is derived in scope B. A rerun is refused, not resumed. The request is not operator-authenticated (OD-6) and other members are not inspected (OD-7). |
+| 7b.2 renewal loop (OD-4) | Implemented and tested, 2026-10-21 | `PgRenewalLoop` calls `PgFailoverMonitor.renew()` on the loop interval, never with a renewal in flight, and starts renewals at least one interval apart. Start requires fresh ownership and is allowed once. A failed renewal ends the loop after the monitor has demoted the writer; `completion()` fails with that failure. `stop()` cancels the next renewal, waits for one in flight, and changes neither ownership nor the writer. A timer that cannot be scheduled fails `start()`; mid-run it demotes the writer and ends the loop. `PgPrimaryElector` queues `renew`, `update`, and `release` (OD-4, §5.3). `PgBootstrap` starts the loop directly after the initial acquisition. `PgSupervisorMain` wires both through the node runtime and supervisor loop (§9.44). |
+| 7b.2 optional watchdog modes (OD-5) | Implemented 2026-10-21; no-device paths tested | `PgWatchdog` port; `PgDeviceWatchdog` adapter (§5.3). `PgFailoverMonitor` applies the mode before a primary start: `off` never uses the watchdog; `automatic` arms it or reports at ERROR and continues; `required` refuses the start when it cannot be armed with a safe timeout. An armed watchdog is fed only after a successful renewal; a failed keepalive demotes the writer. A confirmed stop disarms it; an unconfirmed stop leaves it armed and unfed. The armed state is in memory only. The Linux softdog device was tested on 2026-12-20 (§9.47). Since 7b.3 increment P1 (2026-10-26) the mode is applied before a primary start and before a promotion (`PgFailoverMonitor.promoteStandby`). |
+| 7b.2 bootstrap scope A (OD-6 to OD-8) | Implemented and tested, 2026-10-21 | `PgBootstrapRequest` reads and verifies the request file. `PgBootstrap.start` refuses a quarantined node, a node with any stored grant, and an existing control record; a record of the same operation is reported as an interrupted bootstrap. It then creates the withdrawn initial intent with pending policy revision 1, starts the renewal loop, records the `bootstrap` receipt with the request as parameters, and starts PostgreSQL through the monitor with admission closed. A failed start stops the loop. The receipt has no result; completion is derived in scope B. Fresh startup refuses a rerun. For explicit recovery see §§9.50–9.52. The request file relies on OS permissions (OD-6). The runtime also requires an operator certificate (§9.44). See §9.49 for peer inspection (OD-7). |
 | 7b.2 bootstrap scope B, increment B1 (OD-9 to OD-11) | Implemented and tested, 2026-10-22 | `PgDurabilityControl` port; `PgSqlDurabilityControl` adapter. It reads the writer's WAL flush boundary (refused in recovery), lists replication peers, and installs a policy by OD-9. `PgDurabilityPolicy` is the typed form of the control record's policy: it generates the quoted setting and holds the coverage rule (OD-11). `PgLsn` and `PgReplicationPeer` are derived observations. No command argument contains a double quote: the installed value is an escape string. Nothing calls the port yet. |
 | 7b.2 bootstrap scope B, increment B2, step 1: guarded policy installation | Implemented and tested, 2026-10-24 | `PgDurabilityControl.confirmCovered` observes one fresh flush boundary and waits for every required standby to cover it within the adapter's budget. `PgFailoverMonitor.installPendingPolicy(held)` derives the policy from the held record's pending policy, closes the grant and the gate, confirms coverage, and installs under the `install-policy` receipt (`COMPLETED`, or `UNKNOWN` after a failed install). The control record is not changed. `PgFailoverMonitor` takes a `PgDurabilityControl`. See §9.16. |
 | 7b.2 bootstrap scope B, increment B2, step 2: confirmation, publication, activation | Implemented and tested, 2026-10-24 | `PgBootstrap.serve(held, mode)` runs after `start`: install the pending policy, confirm revision 1 (the pending policy becomes `durabilityPolicy`), prepare the grant, publish `SERVING`, activate the grant. A failure at any step leaves admission closed and the record where the step left it. No bootstrap receipt result is written; completion is derived. See §9.17. |
 | 7b.2 bootstrap scope B, increment B2, step 3: production-manager write (OD-12) | Implemented and tested, 2026-10-25 | `peegeeq-db` is a test-scope dependency. The production `PgConnectionManager` connects directly to the writer node (the fixture publishes its port), not through HAProxy. Three tests in `PgBootstrapServingIntegrationTest`: a write before serving is rejected by the closed gate; a write after serving is acknowledged by both standbys (flush position checked); a caller that sets `synchronous_commit = off` still waits for both standbys and gets `PgCommitOutcomeUnknownException` with one standby stopped. See §9.19. |
-| 7b.2 bootstrap scope B, remaining | Not implemented | A production entry point that calls `PgBootstrap`, the renewal loop, and the watchdog; resuming an interrupted `serve` (the takeover path, 7b.3). The planned stop before release is implemented (2026-11-14, §9.30). |
+| 7b.2 bootstrap scope B | Manual startup tested on the Jenkins host (§9.44) | `PgSupervisorMain` starts the node. The bootstrap operation starts renewal and serves under the configured watchdog mode. See §9.51 for recovery before activation. Ambiguous activation still blocks startup. |
 | 7b.3 increment P1: guarded local promotion with CHECKPOINT | Implemented and tested, 2026-10-26 | `PgPromotionControl` and `PgSqlPromotionControl` (`pg_ctl promote`, role observation, forced and verified CHECKPOINT); `PgFailoverMonitor.promoteStandby(held)` under `promote` and `checkpoint-after-promote` receipts, with admission closed. See §9.21. Not in P1: slots, repointing standbys, the policy cutover, planned stop with release, expiry takeover. |
 | 7b.3 increment P2: a standby follows the new writer | Implemented and tested, 2026-10-26 | `PgPromotionControl.follow`, `PgWriterEndpoint` (host, port, password-file path; no password), `PgFailoverMonitor.followWriter` under a `follow-writer` receipt, no lease required. See §9.22. Not in P2: the policy cutover, slots, following after a rewind. |
 | 7b.3 increment P3: the policy cutover on the new writer | Implemented and tested, 2026-11-03 | `PgTakeover.cutover(held, mode)` derives the next policy (confirmed set minus the new writer, next revision), persists it as pending, then runs the serving sequence shared with `PgBootstrap.serve`. Fixture finding: standby admission files lacked replication rules. See §9.23. |
@@ -616,13 +626,16 @@ for that day's revision. The rows dated 2026-10-21 and 2026-10-22 have their run
 | 7b.3 planned stop with release (OD-15) | Implemented and tested, 2026-11-14; module green on Jenkins build #39 | `PgFailoverMonitor.stopAndRelease(held, reason)` stops PostgreSQL, then releases the lease only after a confirmed stop. An unconfirmed stop retires ownership and fails without a release. `demoteNow` retires, then stops. See §9.30. |
 | 7b.3 member tags (answer 11) | Implemented and tested, 2026-11-14 (Jenkins host runs; Jenkins build #40 on `e3112c33`, 2026-11-15: SUCCESS, `peegeeq-pg-failover` 728 tests, 0 failures) | `PgMemberTags` (`nofailover`, `nosync`, `noloadbalance`, `clonefrom`) in `PgNodeConfig` as deployment configuration. A node tagged `nofailover` or `nosync` never acquires a takeover, is never promoted, and is ignored as a rival candidate. A new policy cannot require a `nosync` member, and the cutover does not count a `nosync` standby. `noloadbalance` and `clonefrom` are validated and stored; nothing acts on them yet. See §9.31. |
 | 7b.3 automatic rewind and rebuild (answer 9) | Implemented and tested, 2026-11-16 (Jenkins host runs); module green in Jenkins build #41 on `18c27376`, 2026-11-20 (§9.33, "Jenkins builds #41 and #42") | `PgFailoverMonitor.rejoin(observed, writer, budget)` under the re-join quarantine: a rewind (`pg_rewind`, after a crash recovery that keeps the inhibitor), and a rebuild (`pg_basebackup` through the node's slot) when the rewind does not produce a caught-up standby. The source must hold the lease, be writable, share the system identifier, and hold the node's usable slot, checked before the stop and before any removal. Own configuration files kept; inhibitor recreated after every rewind and base backup. Reverses P-6. See §9.32. |
-| 7b.3 restart, reload, and `pending_restart` (answer 10) | Implemented and tested, 2026-11-17 and 2026-11-18 (owner's workstation, local Docker; the integration tier did not pass in one run there); module green in Jenkins build #41 on `18c27376`, 2026-11-20 (§9.33, "Jenkins builds #41 and #42") | `PgConfigurationControl` and `PgSqlConfigurationControl`: `settings()` and a `reload()` that refuses a file PostgreSQL rejects and reports an invalid value after the reload. The three existing reload sites (policy installation, follow, the admission gate) refuse a rejected file; the gate's close still installs the closed rules and ends the sessions before it fails (OD-62). `PgFailoverMonitor.reload`, `restart(observed, request)` (own stop and guarded start, re-admission of a serving writer, confirmation by postmaster start time), `scheduleRestart`, `cancelScheduledRestart`, `runScheduledRestart(observed, now)`; the schedule is node-local (`scheduled-restart.json`). Nothing outside tests calls them. See §9.33. |
-| 7b.3 coordinator configuration CC1 to CC3 (answer 12) | Implemented and tested, 2026-11-18 (owner's workstation; the classes touched, core, and guards ran); module green in Jenkins build #41 on `18c27376`, 2026-11-20 (§9.33, "Jenkins builds #41 and #42") | `PgClusterSettings` holds the lease and local-stop rule, the one copy of it; `PgNodeConfig.clusterSettings()` and `withClusterSettings(settings)`. `PgClusterConfiguration` (`read`, `create`, `update` under a revision check) with `PgClusterConfigurationContract` and the Consul adapter on `peegeeq/pg/<cluster>/<incarnation>/config`. `PgBootstrap.start` writes the deployment timing as the first record, accepts an equal record, and refuses other values before the initial intent. Nothing calls `update`; only tests construct `PgBootstrap`. See §9.34. |
-| 7b.3 cluster parameters record, PP2 (answer 12) | Implemented and tested, 2026-11-29 (Jenkins host runs; no Jenkins job build) | `PgClusterConfiguration.readParameters`, `createParameters`, `updateParameters`; `PgClusterParametersRecord(revision, parameters)`; `ConsulClusterConfiguration` binds them to `peegeeq/pg/<cluster>/<incarnation>/postgresql` with the read, write, and read-back rules of the settings record. 12 contract cases and 12 Consul wire cases. Nothing outside tests calls them. See §9.35, "PP2 status" |
-| 7b.3 managed file and start in recovery, PP3 and PP5 (answer 12) | Implemented and tested, 2026-11-29 (Jenkins host runs; no Jenkins job build) | `PgConfigurationControl` writes, reads back, and removes `peegeeq-cluster.conf` and reports its entries (`PgManagedEntry`); `PgCtlProcessControl` passes the control file's values for the five hot-standby parameters at every start in recovery, the crash recovery before a rewind included. Nothing applies the cluster parameters yet (PP4). See §9.35, "PP3 status" and "PP5 status" |
-| 7b.3 status endpoints and callbacks (answers 13 and 14) | Implemented and tested, 2026-11-29 (Jenkins host runs; no Jenkins job build) | `PgStatusServer` with `GET /node`, `/cluster`, `/history`, `/metrics`, loopback only (§9.36); `PgCallbacks` and the monitor's events (§9.37), and since 2026-12-14 `on_role_change` after a re-join of a former writer (CB3). A real Prometheus server scraped `/metrics` in a probe on 2026-12-14 (§9.36). Nothing outside tests constructs either. See §9.36 and §9.37 status records |
+| 7b.3 restart, reload, and `pending_restart` (answer 10) | Implemented and tested, 2026-11-17 and 2026-11-18 (owner's workstation, local Docker; the integration tier did not pass in one run there); module green in Jenkins build #41 on `18c27376`, 2026-11-20 (§9.33, "Jenkins builds #41 and #42") | `PgConfigurationControl` and `PgSqlConfigurationControl`: `settings()` and a `reload()` that refuses a file PostgreSQL rejects and reports an invalid value after the reload. The three existing reload sites (policy installation, follow, the admission gate) refuse a rejected file; the gate's close still installs the closed rules and ends the sessions before it fails (OD-62). `PgFailoverMonitor.reload`, `restart(observed, request)` (own stop and guarded start, re-admission of a serving writer, confirmation by postmaster start time), `scheduleRestart`, `cancelScheduledRestart`, `runScheduledRestart(observed, now)`; the schedule is node-local (`scheduled-restart.json`). `PgSupervisorLoop` schedules and runs due restarts after takeover. See §9.33 and §9.41. |
+| 7b.3 coordinator configuration CC1 to CC3 (answer 12) | Implemented and tested, 2026-11-18 (owner's workstation; the classes touched, core, and guards ran); module green in Jenkins build #41 on `18c27376`, 2026-11-20 (§9.33, "Jenkins builds #41 and #42") | `PgClusterSettings` holds the lease and local-stop rule, the one copy of it; `PgNodeConfig.clusterSettings()` and `withClusterSettings(settings)`. `PgClusterConfiguration` (`read`, `create`, `update` under a revision check) with `PgClusterConfigurationContract` and the Consul adapter on `peegeeq/pg/<cluster>/<incarnation>/config`. `PgBootstrap.start` writes the deployment timing as the first record, accepts an equal record, and refuses other values before the initial intent. `PgSupervisorLoop` reads settings before takeover (§9.41). See §9.34. |
+| 7b.3 cluster parameters record, PP2 (answer 12) | Implemented and tested, 2026-11-29 (Jenkins host runs; no Jenkins job build) | `PgClusterConfiguration.readParameters`, `createParameters`, `updateParameters`; `PgClusterParametersRecord(revision, parameters)`; `ConsulClusterConfiguration` binds them to `peegeeq/pg/<cluster>/<incarnation>/postgresql` with the read, write, and read-back rules of the settings record. 12 contract cases and 12 Consul wire cases. The operator and runtime use them (§9.43 and §9.44). See §9.35, "PP2 status" |
+| 7b.3 managed file and start in recovery, PP3 and PP5 (answer 12) | Implemented and tested, 2026-11-29 (Jenkins host runs; no Jenkins job build) | `PgConfigurationControl` writes, reads back, and removes `peegeeq-cluster.conf` and reports its entries (`PgManagedEntry`); `PgCtlProcessControl` passes the control file's values for the five hot-standby parameters at every start in recovery, the crash recovery before a rewind included. `PgFailoverMonitor.applyParameters` applies the rendering (§9.42). See §9.35, "PP3 status" and "PP5 status" |
+| 7b.3 status endpoints and callbacks (answers 13 and 14) | Implemented and tested, 2026-11-29 (Jenkins host runs; no Jenkins job build) | `PgStatusServer` with `GET /node`, `/cluster`, `/history`, `/metrics`, on loopback (§9.36) and through the authenticated listener (§9.43); `PgCallbacks` and the monitor's events (§9.37), and since 2026-12-14 `on_role_change` after a re-join of a former writer (CB3). `PgStatusServerIntegrationTest` includes a real Prometheus scrape from 2026-12-20. See §9.36 and §9.37 status records |
+| 7b.3 stop callback after a failed lease renewal or watchdog keepalive | Tested on the Jenkins host, 2026-12-20 | `PgCallbacksIntegrationTest` passed 13 of 13. The renewal cases detected a missing notification and a false one. The watchdog case detected a missing notification (§9.37). |
 | 7b.3 budget messages of `PgCtlProcessControl` (defect D46) | Fixed and tested, 2026-12-13 (Jenkins host runs; commit `9831bfcd`; no Jenkins job build) | Each operation that runs out of time names itself: stop, start in recovery, inspection, rewind, rebuild. Before, every one said "Stop budget exhausted". See §9.38 |
-| 7b.3 remaining | Not implemented | The re-join policy cutover that restores two-peer coverage; for coordinator configuration (answer 12, §9.34), the supervisor loop that reads the settings before an acquisition, and PostgreSQL parameters in the coordinator (§9.35: PP1 built 2026-11-21, commit `1c9697d9`; PP2, PP3, and PP5 built 2026-11-29; PP4 not built, waiting for the owner's decision on settings that run as code); remote access to the status endpoints and the operator's edit endpoints (answer 13; they wait for the owner's decision on authentication, §9.36); manual takeover through an operator entry point, repeated failover, controlled re-join, the production entry point and supervisor loop (no production entry point exists: `PgBootstrap`, `PgPolicyCutover`, `PgRenewalLoop`, and `PgTakeover` call monitor operations, and only tests construct them or the monitor), and routed production-manager assertions. |
+| 7b.3 re-join policy cutover | Tested on the Jenkins host, 2026-12-20 | `PgTakeover.restoreAfterRejoin` restores both peers after a former writer rejoins as a standby. A missing peer leaves the new policy pending and admission closed (§9.40). |
+| 7b.3 supervised takeover | Explicit invocation (§9.41) | `PgSupervisorLoop` owns the lease adapter. It loads settings, starts renewal, promotes the standby, waits for coverage and checks scheduled restarts until shutdown. |
+| 7b.3 manual operation | Tested on the Jenkins host, 2026-12-20 | TLS reads and mutual TLS edits (§9.43), local startup and operator commands (§9.44). The production manager wrote through HAProxy across two planned switchovers and controlled re-joins. |
 | G-7 full coordinator qualification | Open | Snapshot/restore, TLS, stopped-before-release, and expiry versus independent old-writer exclusion remain unverified. Component success does not close G-7. |
 
 Recorded clean installs used `mvn clean install -DskipTests -pl :<changed-module> -am`:
@@ -780,10 +793,13 @@ Where the records of each increment are:
 | §9.1 to §9.27 (reading record, document history, 7b.2 increments, P1 to P6) | [Archived closed sections](../_archived/completed-records/PEEGEEQ_PG_FAILOVER_PLAN_CLOSED_SECTIONS_TO_2026-11-21.md) |
 | §9.28 (owner decisions of 2026-11-13, and P7) | Below |
 | §9.29 to §9.34 (takeover after expiry, planned stop, member tags, rewind and rebuild, restart and reload, coordinator configuration) | [Archived closed sections](../_archived/completed-records/PEEGEEQ_PG_FAILOVER_PLAN_CLOSED_SECTIONS_TO_2026-11-21.md) |
-| §9.35 (PostgreSQL parameters in the coordinator; PP4 open) | Below |
+| §9.35 (PostgreSQL parameters in the coordinator; PP4 in §9.42) | Below |
 | §9.36 (status and metrics endpoints) | Below |
 | §9.37 (callbacks) | Below |
 | §9.38 (defect D46, the budget message of `PgCtlProcessControl`) | Below |
+| §9.39 (test fixtures provisioned once per class, and the module run that measured them) | Below |
+| §9.40 (restoring synchronous coverage after re-join) | Below |
+| §9.41 (supervising a writer after takeover) | Below |
 
 ### 9.28 Owner Decisions of 2026-11-13, and Increment P7: Session-Bound Member Positions, Their Contract, the Monitor Builder, and Candidate Ranking (design)
 
@@ -1094,13 +1110,13 @@ is not pending a restart. Contract 5 below narrows that rule.
    file, the load time), as OD-28 and OD-34 decide for slot steps and §9.33 contract 2 for reload. Allowed under
    quarantine, as reload is (OD-61). Refused before any effect while PostgreSQL is stopped
    (`PgProcessControlException`), because the file cannot be checked without the server. Then:
-   1. Render the record. When the file already holds the rendering, go to step 4.
+   1. Render the record. When the file already holds the rendering, skip the write and continue with the reload in step 3.
    2. Keep the current content, or its absence. Write the rendering.
    3. Reload through §9.33 contract 1. A refusal for a whole-file error (check 6) or a reported invalid value (check 5)
       restores the kept content, or removes the file when there was none, and fails the call. After an invalid value
       the restore is followed by a reload; a failure of the restore or of that reload is attached to the failure.
    4. The record has parameters but the file has no `pg_file_settings` row: fail, "the include line is missing".
-   5. Check every row of the file: `applied`, or its parameter pending a restart, or its parameter set on the command
+   5. Confirm each requested name exactly once with this file as its effective source, or its parameter pending a restart, or its parameter set on the command
       line (contract 5). Any other row fails the call and names it: another file overrides the value (check 3). The
       file is kept: its values are valid, and the failure shows the conflict.
    6. Return `PgParametersApplied(changed, pendingRestart)`: whether the file changed, and the names pending a restart.
@@ -1228,13 +1244,10 @@ operator reaches `updateParameters` (answer 13). Restarting every member in turn
 (§9.33, "Not decided here"). `pg_hba` and `pg_ident` content in the coordinator, which Patroni has (fact 3): the
 admission gate owns `pg_hba.conf`.
 
-**Danger found in PP1, not decided.** Contract 1 allows parameters whose value PostgreSQL runs as a shell command or
-loads as code: `archive_command`, `restore_command`, `archive_cleanup_command`, `recovery_end_command`,
-`ssl_passphrase_command`, `shared_preload_libraries`, `session_preload_libraries`, `local_preload_libraries`, and
-`dynamic_library_path`. A token that may write the parameters key can then run a command as the PostgreSQL operating
-system user on every member, at the next apply or the next start. Patroni allows them, and archiving needs
-`archive_command`. Static reading: not reproduced. Whether the record allows them is a product decision for the owner;
-until it is made, the write token for the parameters key carries the same trust as a shell on every node.
+**Owner decision, 2026-12-20.** Allow shell commands and code loading in the cluster parameters, subject to
+the existing contract 1 restrictions. Examples include `archive_command`, `restore_command` and
+`shared_preload_libraries`. Treat permission to write this key as permission to execute code as the PostgreSQL
+operating system user on every node. PP4 must preserve that trust boundary.
 
 **PP1 status, 2026-11-21.** Built: `PgClusterParameters` (contract 1, OD-76) and its core test
 `PgClusterParametersTest` (16 cases), committed in `1c9697d9` (2026-11-21 18:03). Nothing outside tests uses it. Owner's workstation, local Docker 29.9.3 used only
@@ -1415,8 +1428,7 @@ Reversible.**
   check. Patroni also serves them from the agent (fact 1).
 - OD-80: the status server binds a loopback address only, and refuses any other address. Reason: these endpoints have
   no authentication, and they expose the cluster's membership, writer, positions, and PostgreSQL parameters. Remote
-  access needs an authentication and transport design, which is an owner decision (below). A node-local scraper or an
-  operator on the node can use them now.
+  access requires the policy below. A node-local scraper or an operator on the node can use the loopback listener.
 - OD-81: the operator's edit endpoints (Patroni's `PATCH /config`, `POST /switchover`, `POST /restart`, and the
   others) are not built here. Reason: each one changes the cluster, and needs authentication before it can be
   exposed; §9.34 and §9.35 name this answer as the operator's way to `update` and `updateParameters`, which stays open.
@@ -1428,11 +1440,9 @@ Reversible.**
   test wrapper, so no other class changes. The newest history file holds the whole chain of earlier timelines, so
   only that file is read; on the first timeline there is none, and the history is empty.
 
-**Owner decision recorded, not needed for this increment.** Remote access to the status endpoints and any edit
-endpoint needs authentication and TLS. Options: (a) a bearer token from the deployment secret store on a TLS listener;
-(b) mutual TLS with a client certificate per operator or scraper; (c) no remote listener, with access through the
-node's own tools. Recommendation: (a) for the read endpoints and (b) for edit endpoints, because a token is simple for
-a scraper, and an edit endpoint can stop or move the writer. Recorded in the task register, Task 8.
+**Owner decision, 2026-12-20.** Remote reads require a bearer token over TLS. Edits require mutual TLS.
+This includes configuration changes, switchover and restart. Keep ST1 to ST4 on loopback until remote
+authentication is implemented and tested.
 
 **Dependency failure modes, each with a failing test before its code.**
 
@@ -1503,7 +1513,7 @@ stopped node. `_primary` is the writable role only; its help text says it is no 
 | Green | `st4-green-build-`, `st4-green2-`: `PgStatusServerIntegrationTest` 21 of 21 |
 | Probes 198 to 209 | On the four metrics cases, `st4-mutation198-` to `-209-`, summary `st4-mutations-`; SHA-256 of `PgStatusServer.java` `7c1df9ad...19466c8dda` before and after. 198 the route; 199 the content type; 200 `_postgres_running` inverted; 201 `_primary`; 202 `_standby`; 203 the start time; 204 `_pending_restart`; 205 `_quarantined`; 206 `_writer_grant_open`; 207 `_cluster_unlocked`; 208 `_lease_generation`; 209 a failed source no longer failing the scrape. Each failed at least one metrics case |
 
-**Not checked for ST1 to ST4.** A request while the supervisor's other operations run (no supervisor loop exists); and
+**Not checked for ST1 to ST4.** A request while the supervisor's other operations run; and
 the timestamp column of Patroni's `/history`, which the files do not hold (OD-82).
 
 **Prometheus scrape, checked 2026-12-14 by a probe.** A probe class, not committed
@@ -1514,9 +1524,18 @@ address) scraped `/metrics` every second. Prometheus reported the target `up` wi
 s); `promtool check metrics` on the live body exited 0 with no message; and each of the ten gauges read back through
 the query API with its value and the labels `cluster`, `incarnation`, `node`, and `job`. Log
 `logs/prometheus-probe-host-20261214.log`: 1 of 1. The probe file was removed from the clone after the run, and no
-probe container was left. A committed test of the same needs a Prometheus image constant in
-`TestContainerImages` (`peegeeq-test-support`), which is a change to shared test infrastructure and waits for the
-owner.
+probe container was left. The owner approved the shared Prometheus image constant on 2026-12-20.
+
+**Permanent scrape test contract.** The node and cluster sources above supply all ten gauges. The test queries
+Prometheus for one series per gauge and checks the writer's identity, labels and values. No new field is stored.
+Container startup, transport, malformed responses, a missing or unhealthy target, a missing or duplicate series,
+a rejected exposition and cleanup failures must fail the test. Bound the wait for a successful scrape.
+
+**Checked on the Jenkins host, 2026-12-20.** `PgStatusServerIntegrationTest.prometheusScrapesEveryWriterGauge`
+uses `TestContainerImages.PROMETHEUS_IMAGE` (v3.5.0). Testcontainers forwards the loopback port to the scraper.
+Prometheus reported the target up with no error and returned all ten gauges for the writer. The test also
+ran `promtool check metrics`. All 22 status server cases passed in
+`logs/7b3-host-metrics-check-metrics-20261220.log`.
 
 ### 9.37 Phase 7b.3: Callbacks (Owner Answer 14), 2026-11-29 (design)
 
@@ -1601,8 +1620,8 @@ Logs `cb2-*-host-20261129.log`:
 
 - `on_role_change` after a re-join, in the design above, was not built here: a re-join test needs a writer and a
   standby (`PgRejoinIntegrationTest`'s fixture). Built on 2026-12-14 as CB3, below.
-- The demotion forced by a failed renewal or keepalive fires `on_stop`, and no case covers it: a renewal failure
-  needs the coordinator to refuse the renewal, which this class does not set up. Static, not reproduced.
+- The original ten cases did not cover forced demotion. The 2026-12-20 cases below cover failed lease renewal
+  and a failed keepalive with a file in place of the watchdog device.
 - `reload` now also reads the settings after the reload, for the callback's role. The reload's own result is
   unchanged; a failed read gives the role `unknown` and a WARN line, because only the callback's argument depends on it.
 
@@ -1653,6 +1672,46 @@ clone, on the files of `9831bfcd` with the CB3 files copied in and SHA-256 compa
 | Red | `cb3-red-monitor-unchanged-` (empty diff of `PgFailoverMonitor.java`); `cb3-red-build-` BUILD SUCCESS. `cb3-red-core-`: `PgDataDirectoryTest` 3 run, 3 errors, each "not implemented". `cb3-red-`: the three re-join cases, 3 run, 1 failure: the rewound former writer fired nothing where `on_role_change standby rejoin-tests` was expected. The two cases that fire nothing passed on the old code, with their preconditions met (`shut down in recovery`, `shut down`); probes 231, 235, and 236 are their red |
 | Green | `cb3-green-build-` BUILD SUCCESS; `cb3-green-core-`: `PgDataDirectoryTest` 3 of 3; `cb3-green-`: `PgRejoinIntegrationTest` 18 of 18, `PgCallbacksIntegrationTest` 10 of 10 |
 | Probes 230 to 237 | On the core class and the three cases, `cb3-mutation230-` to `-237-`, summary `cb3-mutations-`; SHA-256 before and after equal and equal to the workstation files: `PgDataDirectory.java` `c166bb7e...`, `PgFailoverMonitor.java` `7241a1c4...`. 230 no state a writer: the core case and the rewound case. 231 every state a writer: two core cases and the standby case. 232 `in production` dropped: the core case and the rewound case. 233 `shutting down` dropped and 234 `in crash recovery` dropped: the core case. 235 fired on a failed re-join: the refused case. 236 fired on every successful re-join: the standby case. 237 the role `primary`: the rewound case. Each failed on its own rule |
+
+**CB2 follow-up, 2026-12-20.** The control record in Consul determines ownership. The test reads the process
+state through `pg_ctl status` and the callback arguments from the child process output file. No stored field changed.
+
+Both new cases in `PgCallbacksIntegrationTest` started a primary, renewed once, deleted this test's control
+record in Consul and attempted renewal again. Both observed `PgLeaseProtocolException` and loss of ownership.
+With a confirmed stop, PostgreSQL was stopped and the callback list contained one `on_start primary` followed
+by one `on_stop stopped`. With an absent `pg_ctl` executable on the stopping monitor, PostgreSQL was still
+running. The renewal exception carried a suppressed `PgProcessControlException` and only `on_start primary`
+ran. A separate working process control checked the server in that case. The fixture now polls for the Consul
+leader through `AsyncLoop` with the same deadline.
+
+Local Docker, PostgreSQL and Consul in Testcontainers. Logs under `logs/` with prefix `cb2-renewal-` and
+suffix `-20261220.log`.
+
+| Step | Evidence |
+|---|---|
+| Existing production code | `build` succeeded. `integration` ran 12 tests with no failures, errors or skips. |
+| Reversed callback condition | `mutation-build` succeeded. In `mutation`, both new cases failed on the callback list. The stopped writer lacked the notification and the running writer produced one. The temporary test copy of `PgFailoverMonitor` was removed. The production SHA-256 matched before and after (`mutation-hashes`). |
+| Final verification | `final-build` succeeded. `final` ran all 12 callback integration tests. `guards` ran 22 tests in seven quality guard classes. Both runs had zero failures, errors and skips. |
+
+**Watchdog keepalive and the stop callback, 2026-12-20.** The adapter's open channel determines whether it can
+write a keepalive. The elector supplies lease freshness, the process control supplies PostgreSQL status and the
+callback command records its arguments. No production field changes.
+
+The test uses `PgDeviceWatchdog` in required mode with a temporary file for the device and a separate timeout
+file. A successful renewal must write a keepalive. The test then disarms the adapter without telling the monitor.
+The next renewal must report `PgWatchdogException`, retire ownership, stop the writer and fire one
+`on_stop stopped`. A lease failure, an unconfirmed stop, a missing callback or a second callback fails the test.
+File errors, a failed or missing Future, a timeout and cleanup failures must also fail the test. This checks
+the inactive adapter path. It cannot qualify a Linux watchdog or host reset.
+
+The Jenkins host ran the working tree in a separate checkout of `f3698281`. Logs have prefix
+`logs/7b3-host-` and suffix `-20261220.log`. Each clean reactor build succeeded.
+
+| Run | Result |
+|---|---|
+| `renewal-integration` | All 12 cases passed, including both renewal failures. |
+| `watchdog-red-test` | The temporary test copy omitted the stop event on a watchdog failure. The new case failed because the callback list contained only the start event. |
+| `watchdog-final-integration`, `watchdog-final-guards` | After removal of the test copy, all 13 callback cases and 22 guard tests passed with no skips. |
 
 ### 9.38 Defect D46: The Budget Message of `PgCtlProcessControl`, 2026-12-13
 
@@ -1735,3 +1794,954 @@ does.
 **Failing tests first** (`PgFixtureLeftoverServerContractIntegrationTest`): a second three-node provisioning finishes
 within 15 seconds (red on the current fixture, which rebuilds); a second provisioning, and a second single-node data
 directory, start without the table that a test wrote into the first.
+
+**Run, 2026-12-16 (module, every tag).** The success condition above is a lower tier time. This run measures it on the
+committed fixtures. Jenkins host clone `/var/lib/jenkins/verify-1216/repo`, a new clone of `origin/master` at
+`f3698281` (equal to the workstation's `HEAD`, clean working tree), Temurin 27.0.1.1. Rebuild `mvn clean install
+-DskipTests`: BUILD SUCCESS in 2 min 30 s. Then `mvn clean test -Pall-tests -pl :peegeeq-pg-failover`, 22:49:33 to
+00:15:53 host time: 44 classes, 986 tests, 0 failures, errors, or skips; Maven "Total time: 01:26 h". The core and the
+integration classes ran in one invocation. `PgFixtureLeftoverServerContractIntegrationTest` ran 6 of 6, its two new
+cases among them. Logs under `logs/`: `verify1216-host-rebuild-20261216.log.gz`, `verify1216-host-pg-failover-20261216.log.gz`.
+
+Before the change, the integration tier alone took 2 h 33 min on the same host (§9.38, `bm-module-integration-`). This
+run, both tiers, took 1 h 26 min. The eight longest classes of Jenkins build #41, with Surefire's "Time elapsed" and
+the test count of each run (`logs/jenkins-build41-console-20261120.log` and this run's log):
+
+| Class | Build #41, 2026-11-20 | This run |
+|---|---:|---:|
+| `PgSqlDurabilityControlIntegrationTest` | 849 s, 29 tests | 589 s, 29 tests |
+| `PgRejoinControlIntegrationTest` | 774 s, 23 tests | 605 s, 27 tests (D29 added 4) |
+| `PgSqlPromotionControlIntegrationTest` | 643 s, 20 tests | 407 s, 20 tests |
+| `PgPromotionIntegrationTest` | 550 s, 17 tests | 348 s, 17 tests |
+| `PgBootstrapServingIntegrationTest` | 533 s, 15 tests | 321 s, 15 tests |
+| `PgRejoinIntegrationTest` | 453 s, 13 tests | 502 s, 18 tests (D29 added 2, CB3 3) |
+| `PgTakeoverIntegrationTest` | 447 s, 12 tests | 304 s, 12 tests |
+| `PgPolicyInstallationIntegrationTest` | 433 s, 14 tests | 213 s, 14 tests |
+
+Build #41 ran in a job build, and this run ran from a shell on the same host. Not recorded: the red run of the two new
+fixture cases, and a run of the integration tier alone on the new fixtures. No Jenkins job build has run `c6c70631` or
+later.
+
+### 9.40 Phase 7b.3. Restoring synchronous coverage after re-join, 2026-12-20
+
+**Data model.** The control record supplies the current writer, former writer, operation, confirmed policy
+and pending policy. Membership and tags come from the node configuration. No stored field is added.
+The writer derives the next set from the confirmed standbys and the returning former writer in membership
+order. The revision increases by one. The lease and generation stay the same. A new operation ID separates
+the installation receipt from the earlier takeover receipt. Ordinary updates keep their operation ID.
+
+**Contract.** Only the current holder may start from serving intent. Refuse quarantine, a missing former writer,
+a member tagged `nosync`, or a policy that already includes the returning node. Withdraw and publish the
+pending policy in one guarded update. Revoke admission before slot work. Use the existing installation,
+confirmation and serving sequence. A retry of the matching withdrawn record reuses its operation and revision.
+Until confirmation, the former writer is excluded from the confirmed set.
+
+**Failures to test.** A coordinator throw, failed Future, missing Future, missing record or lost reply makes
+the withdrawal uncertain. Stop the local writer and report the original failure. Do the same when revocation
+fails. Preserve a stop failure as a suppressed error. A missing standby must leave admission closed, the old
+policy confirmed and the new one pending. A retry after catch-up must verify both peers before opening admission.
+
+**Activation.** The writer role and standby coverage come from PostgreSQL. Recheck both against a fresh flush
+boundary after publishing `SERVING` and before activating the grant (system design §5.8, step 5). A peer may
+disconnect after installation. A failed observation must leave the grant prepared and application access closed.
+The test stops the returning node after the real publication in Consul and before the writer gets its reply.
+
+**Jenkins host runs.** Separate checkouts of `f3698281` with working files checked by SHA-256. The logs have
+prefix `logs/7b3-host-` and suffix `-20261220.log`. Each test run followed a clean reactor build.
+
+| Run | Evidence |
+|---|---|
+| `restore-red-integration` | Eight cases failed with the new method unimplemented. One case reported a later assertion instead of the first. The test now checks each refusal separately. |
+| `restore-stop-red-integration` | The unconfirmed stop case failed on the unimplemented method. The ordinary update refused an operation ID change. |
+| `restore-green-integration` | Before the activation check, 22 takeover and 4 elector cases passed. A missing node 1 left only node 3 confirmed. Node 1 rejoined node 2 and the retry kept the pending operation, installed revision 3 and admitted an application write. Both peers streamed in quorum state. |
+| `activation-red-integration` | One case failed. After node 1 rejoined, the test stopped it during publication. The cutover still returned success. |
+| `activation-final-integration` | 42 passed with no failures, errors or skips. All of `PgTakeoverIntegrationTest` (22), `PgPrimaryElectorQueueingIntegrationTest` (5) and `PgCallbacksIntegrationTest` (13). Two cases from `PgBootstrapServingIntegrationTest` checked revision 1 admission and a production manager write acknowledged by both standbys. |
+| `activation-final-guards` | 22 passed with no failures, errors or skips. Schema initializer 1, recursive loops 3, forbidden async patterns 3, exception swallowing 8, disabled tests 2, teardown 3, duration literals 2. |
+| `activation-final-cases` | Surefire case names and SHA-256 values for the seven Java files and the guard baseline. All eight matched the working tree. |
+
+**D53.** A writer could report success after a required peer disconnected during publication. That leaves
+clients exposed to a wait for synchronous commit. The test did not measure lost writes. The control phase
+alone cannot detect this condition. The new check reads PostgreSQL after publication, before the local grant
+opens. It applies to bootstrap, takeover and re-join through `PgPolicyCutover`.
+
+The disconnect case now observed `PgDurabilityException`, a prepared grant for revision 3 and a refused
+application connection. An ordinary update still refused to replace the operation ID. That test now belongs
+to the elector suite. The three integration classes use `AsyncLoop` for four polls removed from the recursive
+loop baseline. No supervisor loop invokes the new operation yet. A host reset, repeated failover and access
+through HAProxy remain outside this run.
+
+### 9.41 Phase 7b.3. Supervising a writer after takeover, 2026-12-20
+
+**Data model.** The coordinator settings record supplies the four lease timings. Deployment supplies
+identity, membership, tags and watchdog mode. Deployment also bounds the settings read and supplies the
+timings when no record exists. The supervisor derives one configuration per acquisition and keeps it for
+that lease (§9.34). The control record supplies writer identity, generation, operation and policy. The local
+store owns the restart schedule, grant, quarantine and receipts. No stored field is added.
+
+**Contract.** An explicit takeover uses the observed unowned record. Read settings before creating the lease
+adapter. Use one configuration for that adapter, the elector, the monitor and the renewal loop. Start renewal
+before promotion. The surviving standby follows through its own monitor. Start checking scheduled restarts
+after the writer serves. Run one check at a time. Renewal continues during a restart. A settings edit applies
+at the next acquisition. A pending PostgreSQL parameter alone never schedules a restart.
+
+**Failure cases.** A settings read can throw, fail, return no Future or no result, time out, or supply timings
+that a required watchdog cannot use. Each must prevent acquisition. Refuse a missing or throwing lease factory.
+An acquisition refusal must leave the standby alone. After acquisition a failed promotion, cutover, timer
+or due restart must stop the writer without releasing an uncertain lease. A rejected request to store a
+schedule fails the request. A failed renewal already demotes the writer. A planned stop waits for any restart
+and renewal, then stops before releasing. Report failures to the caller, preserving secondary cleanup errors.
+Close the per-lease adapter on every exit.
+
+**Implementation.** `PgSupervisorLoop.takeOver` accepts the observed record, deployment configuration and
+a factory for the lease adapter. The caller owns the settings port, store and controls. `serving()` returns
+the record at cutover. It cannot prove current ownership. Both `stop()` and `completion()` return the result
+after adapter cleanup. The module uses `AsyncLoop` and `CloseSteps` from `peegeeq-api`. The production
+connection manager in `peegeeq-db` remains a test dependency.
+
+**Concurrent failures.** With one standby missing, a failed renewal while the promoted node waited for
+coverage led to two stop attempts. The second used a different reason for the same receipt. The local store
+rejected it (`logs/7b3-host-cutover-red-race-20261220.log`, one failure). The supervisor now waits for
+renewal to finish. On renewal failure it keeps the original stop receipt and attaches the renewal failure
+to the cutover failure. The monitor serializes demotion behind the coverage check. The test exercises a
+withdrawn writer with a 60-second lease and a 20-second coverage budget. In the final
+run the renewal error preceded the start of demotion by 19.853 seconds. The test establishes the stop
+receipt and failure reporting. It does not establish a demotion deadline under shorter leases.
+
+**Verification on the Jenkins host, 2026-12-20.** An isolated checkout used the working tree versions of
+the supervisor and its dependencies, including `AsyncLoop.java`. A clean install of `peegeeq-test-support`
+and `peegeeq-pg-failover` with dependencies compiled the tests. The default core profile and
+`integration-tests` ran the selected classes below. All 62 tests passed with no skips. Logs use
+`logs/7b3-host-writer-verified-<step>-20261220.log` with steps `build`, `core`, `integration` and `guards`.
+
+| Step | Class | Tests run |
+|---|---|---:|
+| core | `PgSupervisorLoopTest` | 11 |
+| integration | `PgStatusServerIntegrationTest` | 22 |
+| integration | `PgSupervisorLoopIntegrationTest` | 7 |
+| guards | `SchemaInitializerTestInfrastructureGuardTest` | 1 |
+| guards | `RecursiveFutureLoopGuardTest` | 3 |
+| guards | `VertxAsyncForbiddenPatternsGuardTest` | 3 |
+| guards | `OnSuccessExceptionSwallowingGuardTest` | 8 |
+| guards | `DisabledTestsGuardTest` | 2 |
+| guards | `VertxTeardownAfterFailureGuardTest` | 3 |
+| guards | `InvalidDurationLiteralGuardTest` | 2 |
+
+The restart test observed a successful renewal while the receipt was pending. It checked the postmaster
+start time, an application write and process state at release. See §§9.42–9.45 for subsequent parameter,
+access, startup and routing checks. Real watchdog qualification and the Jenkins pipeline remain open.
+
+### 9.42 Phase 7b.3. Applying PostgreSQL parameters, 2026-12-20
+
+**Data model.** The coordinator record is authoritative. The managed file is its rendering. The prior
+bytes or absence are retained only during an apply. PostgreSQL owns effective sources and restart flags.
+`PgParametersApplied` reports file change and the server's pending restart names. No new state is persisted.
+
+**Contract and failures.** Serialize the operation with other monitor effects. Check process state and
+visibility of setting sources first. A missing, throwing or failed operation, a missing observation,
+malformed data or timeout must fail. A stopped server cannot validate a file. An identical file still
+needs a reload. Restore the file after a rejected reload and reload the previous configuration after a
+partial change. Preserve failures of restore, removal and the second reload. Keep valid overrides visible.
+Reject missing, duplicate, unexpected or unconfirmed entries. A source on the command line or a pending
+restart can explain a value that has yet to take effect.
+
+**Verified on the Jenkins host.** The first run against the stub failed all 44 core and eight integration
+cases. After implementation `PgParameterApplicationTest` passed 44, `PgApplyParametersIntegrationTest`
+passed eight, `PgSqlConfigurationControlIntegrationTest` passed 34 and the seven guards passed 22.
+See `logs/7b3-host-pp4-first-*-20261220.log`. The reload poll now uses `AsyncLoop`. A partial reload
+restored the prior effective value. A preflight refusal removed the new file without reloading.
+
+### 9.43 Phase 7b.3. Remote access, 2026-12-20
+
+**Data model.** Deployment supplies the bind address, two ports, a server identity, operator trust bundle
+and read token. Secrets stay in the deployment. Status and edit responses derive from the existing ports.
+Configuration edits name the record, its expected revision (zero for creation) and the full replacement.
+Node operations name the local node and observed control generation and revision. The coordinator owns
+the current control record. Operator input cannot supply a lease holder, command, directory or peer address.
+
+**Contract and failure cases.** Serve reads only with a TLS bearer token and accept edits only with
+a certificate issued by the configured operator authority. Reject missing, invalid and duplicate credentials,
+untrusted certificates, invalid bodies, unrecognized routes, oversized input and stale revisions. Bind
+both ports or close the first if the second fails. Observe failed and missing command futures, exceptions,
+invalid results and close failures. The loopback-only status server remains available for local deployments.
+
+**Verification.** `PgStatusServerIntegrationTest` passed 25 cases. These include the certificate
+and bearer checks, a stale edit and a failed second bind followed by a new bind on the read port.
+The seven guard classes passed 22 cases. See `logs/7b3-host-tls-ports-*-20261220.log`.
+
+### 9.44 Phase 7b.3. Operator-directed node lifecycle, 2026-12-20
+
+**Data model.** Deployment owns node identity, peers, data and state directories, watchdog selection,
+command budgets, listener and coordinator addresses, and secret file locations. The coordinator owns the
+control record and desired settings. First start requires the existing local bootstrap request. The local
+store owns the grant, quarantine, receipts and restart schedule. Live ownership stays with the supervisor
+for that acquisition. No additional state file or owner flag is used.
+
+**Contract and failure cases.** Reject malformed deployment, missing credentials or state directory and
+failed binds. Refuse stale commands and concurrent local transitions. A shutdown waits for active work.
+Start a provisioned standby only on explicit instruction. Bootstrap only from a local request. A planned
+switchover stops and releases first. On the target, acquire the observed release, then have the remaining
+standby follow the pending writer. Rejoin the stopped former writer before restoring coverage.
+Re-read the control record for each command. Rejoin can replace the old data directory after rewind
+failure. Require explicit consent to that fallback. Verify committed data and write admission through
+one HAProxy endpoint before and after two changes of writer.
+
+**Deployment contract.** Run `dev.mars.peegeeq.failover.PgSupervisorMain` as the PostgreSQL
+operating system user with the deployment JSON path as its only argument. Provision stopped PostgreSQL,
+local socket access, the PostgreSQL tools on PATH, replication roles, passfiles and admission files
+`pg_hba.open.conf` and `pg_hba.closed.conf` inside each data directory. Include
+`include_if_exists 'peegeeq-cluster.conf'` in `postgresql.conf`. Use a separate persistent state directory
+on each node. Supply all fields below except the optional mode.
+
+| Deployment fields | Meaning |
+| --- | --- |
+| `clusterId`, `incarnation`, `nodeId` | Cluster identity, incarnation and local member |
+| `members` | Object keyed by ID with `host`, `port` and optional `noFailover`, `noSync`, `noLoadBalance`, `cloneFrom`. On the initial writer configure `status` on each remote member (§9.49). |
+| `dataDirectory`, `stateDirectory`, `passfile` | Absolute paths on the node |
+| `consul`, `consulNode`, `consulTokenFile` | Coordinator URI, registered agent name and local ACL token file |
+| `watchdog`, `timing` | Mode and the four millisecond fields from §9.34 |
+| `mode` | Optional. Use `manual` by default or `automatic` to enable standby polling after `/standby` or `/rejoin`. |
+| `host`, `readPort`, `editPort` | Bind host and distinct listening ports |
+| `keyStore`, `keyPasswordFile`, `operatorTrust`, `readTokenFile` | PKCS#12 identity, password file, dedicated operator PEM trust and bearer file |
+
+Keep secret files readable only by the supervisor. Grant a client certificate only to an operator trusted
+to run code on all members. Use TLS to Consul outside the isolated test network. Provision only one supervisor
+per node. Stop the writer through the operator endpoint before terminating the service. Abrupt process loss
+requires separate fencing qualification.
+
+**Operations.** Read `GET /cluster` with the bearer token. Send JSON to the edit port with an operator
+certificate. For each POST include `nodeId` and the observed control `generation` and `revision`.
+Use zero for both when the record is absent. Refresh the observation after each transition. Treat a
+lost response as an unknown outcome. Inspect status before the next action.
+
+1. Start fresh replicas with `/standby`. Provision `bootstrap-request.json` in the initial writer's state
+   directory and call `/bootstrap` there. If the reply is lost, read the current generation and
+   revision. Repeat the command on the original running writer to confirm completion (§9.52).
+   For a stopped writer, verify a failure before admission and wait for the record to become
+   unowned. Retry only with the evidence and released revision specified in §§9.50–9.52.
+   Preserve all receipts. Never delete control or history to force startup.
+2. Use `PATCH /config` with `kind` set to `settings` or `parameters`, the record's `revision`
+   and the complete replacement `values`. Call `/apply` on each node to apply the parameter record.
+   A successful `/restart` schedules a writer restart. Check `/node` for the actual postmaster start.
+3. Call `/switchover` on the writer. Confirm success and release before calling `/takeover`.
+   If the reply is lost, inspect control and the local stop receipt (§9.53). With the watchdog
+   off, expiry cannot prove the old writer stopped. Exclude the old writer before manual takeover.
+   While that request runs, observe the pending policy and call `/follow` on the remaining standby.
+4. After the target serves, call `/rejoin` on the former writer with `allowRebuild` set to true only
+   when replacement of its data directory is authorized. Call `/restore` on the new writer and check
+   the confirmed peers.
+
+**Initial evidence.** The startup tests failed on the unimplemented launcher. The first live
+manual run passed four startup cases and one routed case. See `logs/7b3-host-node-first-*-20261220.log`.
+The three supervisors used a single Consul agent, separate TLS endpoints and three PostgreSQL
+containers. The fixture used the PostgreSQL admission check in HAProxy. Watchdog mode was off.
+The test used one `PgConnectionManager` pool and checked the row count after each transaction.
+A later run added a live parameter edit and writer restart before the first switchover. The target
+reported a disconnected standby, refused admission and demoted. See §9.45.
+
+### 9.45 Phase 7b.3. Admission after writer restart
+
+**Data model.** The confirmed durability policy in the serving record names the required replicas.
+Live coverage comes from the writer's flush position and replication peers. A pre-restart grant
+identifies the previous admission. It cannot establish current replication coverage.
+
+**Failure cases.** A missing required peer, a failed observation or expired ownership must keep the
+grant and application gate closed. A restart that loses coverage must report failure. Exercise the
+missing-peer case by stopping one required standby before a restart. Exercise the normal case with
+live PostgreSQL replicas and an immediate operator switchover after an observed postmaster change.
+
+**D54.** `PgRestartIntegrationTest#missingStandbyPreventsReadmissionAfterRestart` first failed
+because restart succeeded without the third node. The restart now checks the same live replication
+boundary as first admission before preparing the replacement grant. It verifies ownership again before
+activating the grant. The test now observes a durability failure, a closed grant and a refused TCP
+connection. The other selected cases verify successful reopening and revocation when reopening the
+gate fails. All three passed with zero skips. See `logs/7b3-host-restart-red-it-20261220.log` and
+`logs/7b3-host-readmission-it-20261220.log`.
+
+**Routed evidence.** The two `PgNodeRuntimeIntegrationTest` cases passed on the Jenkins host.
+A live parameter edit reached the writer. The test observed the 8 MB `work_mem` setting and both
+required peers streaming in quorum mode before and after restart. The postmaster start time advanced.
+The same manager pool then wrote through the two switchovers. In the two-member configuration the
+successor could not form a synchronous set. The target stopped with withdrawn intent, HAProxy showed
+no writer and the manager could not begin a new transaction.
+
+### 9.46 Phase 8a. Starting an automatic takeover
+
+**Data model.** The deployment selects manual or automatic initiation. Manual remains the default.
+The existing control record supplies the owner, operation, generation, revision and confirmed and
+pending policies. The existing member positions rank covered survivors. The standby's follow receipt
+identifies an operation already completed. Eligibility and the next action are derived on each poll.
+No second authority, stored election state or generation check is added.
+
+**Contract.** Only a provisioned, started standby participates. A serving writer renews through its
+own loop. While following a serving writer the standby publishes its observed WAL position. After a
+release or expiry it can try the existing automatic takeover path only if the confirmed policy covers
+it and its tags permit promotion. The coordinator transaction decides ownership. A survivor follows
+the new writer when the pending policy requires that survivor. It must never follow itself. Recovery
+from interrupted or ambiguous control history is separate. Starting a new cluster and allowing a
+rebuild require explicit operator action.
+
+**Failure cases.** An absent record, an unknown operation, malformed data, a failed coordinator read,
+quarantine and missing coverage cannot authorize promotion. No overlapping effects. Observe exceptions,
+failed futures and missing futures. Closing cancels the wait and waits for active work. Exercise
+the live transition through the same proxy and manager, without a takeover or follow request.
+
+**Receiver loss.** The first automatic transition made the expected data and control changes, but
+a publication during shutdown reported an error because the sender had already disconnected.
+Periodic publication now skips an explicitly absent receiver. The strict position operation still
+requires one. Malformed or failed observations still fail. Coverage, reload and quorum checks now
+use `AsyncLoop` with the original command deadlines.
+
+**Lease expiry check.** The authoritative lease and both standby observations remain in Consul.
+A test proxy forwards only the original writer's Consul traffic. After both standby positions appear,
+return an unavailable response on that path. Require a stopped original postmaster and an empty
+HAProxy route while the original record is still owned. The remaining nodes must restore a covered
+writer after expiry without a release or promotion command. The manager must commit through the
+same pool and read both rows.
+
+**Initial verification on the Jenkins host.** Ten `PgStandbyLoopTest` cases and the new routed case
+failed before implementation. After the receiver change the core run passed `PgStandbyLoopTest` 10,
+`PgSupervisorMainTest` 4 and `PgSupervisorLoopTest` 11. `PgNodeRuntimeIntegrationTest` passed three
+cases. The eligible standby acquired generation 2 after a planned release and the other standby, tagged
+`noFailover`, followed. No takeover or follow request was sent. The manager committed and read two rows.
+
+In `ConsulLeaseCoordinatorIntegrationTest`, two simultaneous successors produced exactly one acquisition
+and an acquisition while owned failed. Eleven more cases covered ACLs, history, lost responses, expiry,
+invalid operations and quorum loss. `PgBootstrapIntegrationTest` passed three refusals.
+`PgTakeoverAfterExpiryIntegrationTest` passed three checks for host loss, coordinator isolation and
+standby ranking. These were component checks. The initial routed tests used a single Consul agent.
+See `logs/7b3-host-automatic-*-20261220.log`, `logs/7b3-host-auto-first-it-20261220.log`
+and `logs/7b3-host-ownership-it-20261220.log`. The earlier `auto-first` run includes the receiver error.
+
+**Concurrent acquisition contract.** Use Consul's existing revision and the two actual acquisition
+requests as evidence. Both standby supervisors must submit a lock against the same released revision.
+The test holds the first request until both arrive, then forwards node 2 before node 3. Expect one
+HTTP 200 and one HTTP 409. A timeout, a missing request, a repeated acquisition, an unexpected status,
+or a failed proxy request fails the test. Node 3 must become the required standby of node 2. The same
+manager pool must commit and read both rows through the sole HAProxy writer.
+
+**Routed quorum contract.** Give each PostgreSQL supervisor its corresponding Consul server as the
+agent and session node. Use a private three-server network. Require all three nodes in the consistent
+catalog before provisioning. Agent or catalog failures must fail the test. Run both contention and
+writer isolation with these independent endpoints. Preserve empty response bodies in the fault proxy.
+An initial HTTP 404 for missing state has no body. Passing that null buffer to Vert.x failed in
+`logs/7b3-host-routed-expiry-it-20261220.log`. The routed fixture keeps ACL testing in the separate
+coordinator suite. It does not qualify a reset device or independent supervisor processes.
+
+**Interrupted admission and release.** The control record describes intent. The node grant,
+the process and the application connection are independent observations. On the disposable promotion
+target make the open admission file unavailable after standby startup. Require the new generation
+to publish serving intent, revoke the grant and stop. Verify the empty HAProxy route and refusal
+of a new transaction. For the release case, reject only the Consul unlock transaction. Require
+a refused switchover, a stopped writer, its closed grant, no route and continued ownership of
+generation 1. Then require a new routed commit after actual expiry. Record every coordinator,
+process and proxy failure. A missing fault or an unexpected reply fails the test. After failed
+activation, check the closed grant, empty route and refused transaction again after expiry.
+The stopped process alone does not establish that demotion has finished.
+
+**Routed quorum results.** Five cases passed with three Consul servers. Each supervisor used
+its own Consul agent. The two eligible supervisors attempted the same revision. Node 2 acquired
+it and node 3 received HTTP 409 and followed. When the writer lost its path to Consul, PostgreSQL
+stopped and HAProxy showed no writer before the original lease expired. The original pool
+committed on the successor. The same fixture covered a two-member refusal, a planned automatic
+takeover and two manual switchovers with re-joins.
+
+In the last three-case run, failed activation left a closed grant and the target stopped despite
+published serving intent. HAProxy had no writer and a transaction failed before and after expiry.
+An interrupted unlock left the old writer stopped and the lease held. The manager committed through
+the new writer after expiry. The writer isolation case also passed again. See §9.48. The three
+supervisors ran in one JVM. The database tests used watchdog mode off. Process death, VM suspension,
+recovery of interrupted bootstrap and the release topology still require separate verification.
+
+### 9.47 Linux softdog verification, 2026-12-20
+
+The Linux guest owns the device, the actual timeout, the armed state and the nowayout setting.
+Use separate disposable guest boots with software emulation and no host devices, disks or network.
+Load only the guest's software watchdog with reboot disabled. Verify identity, an inactive device
+and the guest marker before allowing the adapter to open the device. Require the adapter to return
+the actual timeout. Send keepalives across more than one timeout and check the kernel for premature
+expiry. After magic close, check the kernel's state and expiry events through a full interval.
+Expect an inactive device with normal close and a still active device with nowayout. Refuse to count
+a missing device, a failed write, an unexpected state, a failed guest shutdown or a missing result.
+A guest with reboot suppressed cannot demonstrate physical reset or exclusion during a VM pause.
+
+**Result.** Two offline QEMU guests ran Linux 6.12.122+deb13-amd64 with `soft_noboot=1`.
+The guest class and the rebuilt `PgDeviceWatchdog.class` had the same SHA-256 digest.
+In both guests the adapter reported six seconds and the kernel remained active through four
+keepalives two seconds apart. With `nowayout=0`, magic close left the device inactive. No expiry
+was observed in the next eight seconds. With `nowayout=1`, disarm completed but the device
+remained active. Linux reported that nowayout prevented stopping the watchdog. Six seconds later
+it reported expiry and suppressed the reboot. Do not rely on a successful close to stop a
+nowayout device. Both guests powered down. No Jenkins host device was used.
+
+The initial probe lacked a Java completion marker after Vert.x shutdown. The repeat required the
+marker after the final device-state check, the guest kernel result and shutdown. See
+`logs/7b3-host-soft2-0-20261220.log` and `logs/7b3-host-soft2-1-20261220.log`.
+The probe, guest scripts, Dockerfile and serial logs are in `logs/7b3-linux-softdog-20261220.tar.gz`.
+These are adapter probes. They do not test a full PostgreSQL deployment with a watchdog armed.
+
+### 9.48 Task 8 verification on the Jenkins host, 2026-12-20
+
+These are distinct cases from successive targeted runs in the isolated checkout based on `f3698281`.
+Each row had zero failures, errors and skips in the listed class results. The sum is 223.
+Reruns of the same methods count once. The earlier `node-routed` and `auto-first` logs include
+failures in a different class, `PgNodeRuntimeIntegrationTest`. The later routed results replace them.
+The empty-body failure in the test proxy was corrected before the two `race-proxy` cases passed.
+The seven-case `interruption` run caught teardown during demotion. The corrected test waits
+for the failed owner's lease to expire and verifies refusal again. The last three-case run includes
+that case, interrupted release and writer isolation. The five-case quorum run already included
+writer isolation. The other cases used the same management and application clients.
+Use `logs/7b3-host-<stage>-20261220.log` for each stage below.
+
+The rebuild used `mvn clean install -DskipTests -pl :peegeeq-pg-failover -am`.
+Core tests ran with `mvn test -pl :peegeeq-pg-failover`. Integration tests added
+`-Pintegration-tests`. The quality checks used `mvn test -pl :peegeeq-test-support '-Dtest=*GuardTest'`.
+
+| Class | Tests run | Scope | Stage |
+| --- | ---: | --- | --- |
+| `PgParameterApplicationTest` | 44 | Class | pp4-first-core |
+| `PgBootstrapRequestTest` | 14 | Class | routed-expiry-core |
+| `PgSupervisorMainTest` | 4 | Class | routed-expiry-core |
+| `PgStandbyLoopTest` | 10 | Class | automatic-core |
+| `PgSupervisorLoopTest` | 11 | Class | automatic-core |
+| `PgApplyParametersIntegrationTest` | 8 | Class | pp4-first-it |
+| `PgSqlConfigurationControlIntegrationTest` | 34 | Class | pp4-first-it |
+| `PgStatusServerIntegrationTest` | 25 | Class | tls-ports-it |
+| `PgSupervisorLoopIntegrationTest` | 7 | Class | node-routed-it |
+| `PgRestartIntegrationTest` | 3 | Selected | readmission-it |
+| `ConsulLeaseCoordinatorIntegrationTest` | 13 | Selected | auto-first-it (2), ownership-it (11) |
+| `PgBootstrapIntegrationTest` | 3 | Selected | ownership-it |
+| `PgTakeoverAfterExpiryIntegrationTest` | 3 | Selected | ownership-it |
+| `PgSqlDurabilityControlIntegrationTest` | 3 | Selected | automatic-policy |
+| `PgSqlMemberSlotIntegrationTest` | 4 | Selected | automatic-policy |
+| `PgNodeRuntimeIntegrationTest` | 7 | Selected | quorum-it (5), closed-grant-it (3, one repeated) |
+| `PgBootstrapServingIntegrationTest` | 3 | Selected | quorum-admission |
+| `PgFailoverMonitorIntegrationTest` | 3 | Selected | quorum-admission |
+| `PgPlannedStopIntegrationTest` | 2 | Selected | quorum-admission |
+| `SchemaInitializerTestInfrastructureGuardTest` | 1 | Class | closed-grant-guards |
+| `RecursiveFutureLoopGuardTest` | 3 | Class | closed-grant-guards |
+| `VertxAsyncForbiddenPatternsGuardTest` | 3 | Class | closed-grant-guards |
+| `OnSuccessExceptionSwallowingGuardTest` | 8 | Class | closed-grant-guards |
+| `DisabledTestsGuardTest` | 2 | Class | closed-grant-guards |
+| `VertxTeardownAfterFailureGuardTest` | 3 | Class | closed-grant-guards |
+| `InvalidDurationLiteralGuardTest` | 2 | Class | closed-grant-guards |
+
+Selected method filters for `-Dtest`
+
+```text
+ConsulLeaseCoordinatorIntegrationTest#twoSuccessorsCannotBothAcquireReleasedRecord+acquisitionWhileOwnedIsRejected
+ConsulLeaseCoordinatorIntegrationTest#restartedElectorCannotReinitialiseExistingHistory+accessDeniedCannotCreateAuthority+expiryRetainsPolicyHistoryAndWithdrawsOwnership+guardedReleaseRetainsHistoryAndEndsOwnership+releaseWithoutQuorumFailsAndRetires+acquisitionAfterExpiryNeedsNoReplyFromFormerOwner+acquisitionMustPreservePolicyHistory+acquisitionWithInvalidOperationIdentityIsRejected+accessDeniedCannotAcquireReleasedRecord+malformedTakeoverReplyCannotGrantOwnership+lostTakeoverReplyRequiresObservation
+PgBootstrapIntegrationTest#aRerunAfterAnInterruptedBootstrapIsRefusedAndStartsNothing+aQuarantinedNodeRefusesBootstrap+anExistingControlRecordOfAnotherOperationRefusesBootstrap
+PgTakeoverAfterExpiryIntegrationTest#aTakeoverAfterTheFormerWritersHostIsLostServesTheNewWriter+aFormerWriterCutOffFromTheCoordinatorIsStoppedBeforeTheSuccessorAcquires+inAutomaticModeACandidateBehindAnotherDoesNotAcquireAndTheOneAheadDoes
+PgSqlDurabilityControlIntegrationTest#installingThePolicyPutsTheQuotedSettingInEffectWithBothPeersInQuorum+aRequiredStandbyThatIsNotConnectedFailsCoverageWithinItsBudgetAndNamesTheStandby+aStandbyThatConnectsDuringTheWaitIsConfirmedCovered
+PgSqlMemberSlotIntegrationTest#aStandbyThatIsNotStreamingHasNoPosition+aStreamingStandbysPositionIsTheTimelineAndFlushedPositionOfItsReceiver+theWritersPositionIsItsTimelineAndItsFlushPosition+malformedOutputNoResultAndNoBudgetFailBothOperations
+PgRestartIntegrationTest#missingStandbyPreventsReadmissionAfterRestart+aServingWriterRestartsUnderItsLeaseAndServesAgain+aGateThatDoesNotOpenAgainRevokesAdmissionAndFails
+PgBootstrapServingIntegrationTest#aFailedPublicationLeavesAPreparedGrantUnopenedAndAdmissionClosed+aGateThatDoesNotOpenClosesTheGrantAndAdmitsNothing+aCoordinatorThatStopsAnsweringBeforePublicationLeavesAPreparedGrantUnopenedAndAdmissionClosed
+PgFailoverMonitorIntegrationTest#activationAfterOwnershipIsRetiredIsRefused+revocationBlocksNewConnectionsEndsExistingOnesAndKeepsPostgresRunning+leaseLossWithdrawsAdmissionStopsTheWriterAndEndsSessions
+PgPlannedStopIntegrationTest#anUnconfirmedStopQuarantinesTheNodeAndKeepsTheLease+aFailedReleaseLeavesPostgreSQLStoppedAndTheLeaseToExpire
+PgNodeRuntimeIntegrationTest#publishedIntentCannotRouteToAFailedAdmission+anInterruptedReleaseLeavesTheRouteClosedUntilExpiry+losingConsulStopsTheWriterBeforeAutomaticTakeover
+```
+
+### 9.49 Phase 8b. First-start peer inspection, 2026-12-21
+
+**Data model.** The initial writer's deployment supplies a `status` object on each remote member
+with `host`, `port`, `tokenFile` and `trustFile`. Use the peer's read-only bearer credential and a
+PEM file for server authentication. Keep tokens outside the JSON and independent of Consul and
+operator credentials. Each supervisor's deployment owns its identity and membership. The local
+store owns grants, quarantine, schedules and receipts. Derive history from directory entries.
+Never store the observation as bootstrap authority.
+
+**Contract.** Inspect every other member on a fresh first start. Require TLS with hostname
+verification, no redirects, and a bounded GET of `/node`. Check the exact cluster, incarnation,
+node and membership set. Require a stopped peer or a running standby. Check local history too.
+Mutual TLS for the operator, the local request and conditional initial acquisition still apply.
+Ordinary takeover must not depend on the old writer's status.
+
+**Failure cases.** Refuse incomplete configuration, missing or invalid credential files, connection
+and trust failures, timeouts, redirects, non-200 responses, null or malformed bodies, identity
+conflicts, partial observations, prior grants, quarantine, restart schedules and action receipts.
+Close each client on success or failure. Require a stopped writer and absent control key after
+refusal. An interrupted bootstrap requires separate reconciliation.
+
+**Deployment.** Set the following field inside each remote entry in `members` on the initial
+writer. Omit it for the local node. Use the remote TLS read port and a name in its certificate.
+Use absolute paths and a different bearer credential for each peer.
+
+```json
+{
+  "status": {
+    "host": "pg-node-2.example.test",
+    "port": 8443,
+    "tokenFile": "/etc/peegeeq/pg-node-2.token",
+    "trustFile": "/etc/peegeeq/status-ca.pem"
+  }
+}
+```
+
+Start the remote supervisors first. The `/node` response includes `memberNodeIds` and
+`hasLocalHistory`. Even an empty receipts directory counts as history. A conflicting observation
+or incomplete peer list returns HTTP 409. A failed status request returns HTTP 503. Inspect
+the actual state before retrying. The checks are observations made before lease acquisition.
+They provide neither an atomic lock across machines nor proof of physical fencing.
+
+**Jenkins.** The full suite, including a resumed full suite, now has a 360-minute pipeline
+timeout in the working tree. Targeted runs keep 150 minutes. The regression stage contract
+failed before the change and all 14 cases passed afterwards. Jenkins validated the pipeline
+definition. Offline Maven validation passed for both UI modules in the Playwright image with
+JDK 25 and JDK 27 mounted. This checked toolchain selection only. The full job and browser
+tests still require verification. See `logs/8b-timeout-lint-20261221.log` and
+`logs/8b-host-jdk-ui-validate-20261221.log`.
+
+**Verification on the Jenkins host.** The new routed refusal case returned 200 before the
+change. It now checks HTTP 409, stopped PostgreSQL and absent Consul control. The reactor
+rebuild passed. All listed tests ran without failures, errors or skips. Logs have prefix
+`logs/8b-host-peer-green-` and suffix `-20261221.log`.
+
+| Scope | Class | Tests run |
+| --- | --- | ---: |
+| core | PgSupervisorMainTest | 4 |
+| core | PgLocalStateStoreTest | 36 |
+| core | PgBootstrapPeersTest | 26 |
+| integration | PgBootstrapPeersIntegrationTest | 1 |
+| integration | PgStatusServerIntegrationTest | 25 |
+| integration | PgNodeRuntimeIntegrationTest | 8 |
+| guards | SchemaInitializerTestInfrastructureGuardTest | 1 |
+| guards | RecursiveFutureLoopGuardTest | 3 |
+| guards | VertxAsyncForbiddenPatternsGuardTest | 3 |
+| guards | OnSuccessExceptionSwallowingGuardTest | 8 |
+| guards | DisabledTestsGuardTest | 2 |
+| guards | VertxTeardownAfterFailureGuardTest | 3 |
+| guards | InvalidDurationLiteralGuardTest | 2 |
+
+**Profile D.** The separate integration run of `HaProxyConnectionFailoverTest` passed all
+6 tests with no errors or skips in the isolated Jenkins host checkout. See
+`logs/8b-host-profile-d-it-20261221.log`. Phase 5 still requires the full job from `beginning`.
+
+### 9.50 Phase 8b. Interrupted first policy confirmation, 2026-12-21
+
+**Data model.** Use the existing local request, action receipts, current process state,
+deployment, peer status, stored cluster settings and Consul control record. Derive eligibility
+at command time. Add no persistent fields. Only the initial writer can resume, under a new
+generation and the unchanged operation ID.
+
+**Contract.** Accept an explicit certificate-authenticated `POST /bootstrap` with the observed
+generation and revision after lease expiry. Require the original withdrawn intent, no confirmed
+policy and the exact original pending policy. Require the settings to exist and equal deployment.
+Verify all peers again. Require stopped PostgreSQL and exactly four receipts per generation
+from first acquisition through the observed generation. The bootstrap receipt holds the original
+request. Primary start, installation of the first policy and subsequent stop after supervisor
+failure must each have completed with the expected result. Check the exact retained revision
+in the acquisition transaction. Renew before starting and repeat coverage and policy checks
+before admitting writes.
+
+**Refusals and failures.** Reject missing, stale or owned control, changed operation or settings,
+unavailable peers, grants, quarantine, restarts, partial writes, missing or foreign receipts
+and uncertain effects. Propagate file, coordinator and monitor failures. Never release another
+owner's lease or recreate missing settings during recovery. A lost response after confirmation
+or after publication remains outside this procedure.
+
+**Verification on the Jenkins host.** In `PgNodeRuntimeIntegrationTest`, the coordinator proxy
+rejected the first policy confirmation. The original retry failed with HTTP 409 after expiry
+(`logs/8b-host-resume-red-it-20261221.log`). After the change, the test observed a stopped
+writer, no HAProxy route, and refusal while owned and on a stale revision. A retry with the
+released revision served generation 2 with the same operation ID. The production manager
+committed a row through HAProxy and read the row count.
+
+The reactor rebuild passed. The following runs had zero failures, errors and skips. Logs have
+prefix `logs/8b-host-resume-green-` and suffix `-20261221.log`.
+
+| Scope | Class or method | Tests run |
+| --- | --- | ---: |
+| core | PgSupervisorLoopTest | 11 |
+| core | PgLocalStateStoreTest | 36 |
+| core | PgBootstrapPeersTest | 26 |
+| core | PgBootstrapRecoveryTest | 15 |
+| integration | PgNodeRuntimeIntegrationTest.interruptedConfirmationResumesOnlyAfterExpiry | 1 |
+| guards | Same seven classes and per-class counts as §9.49 | 22 |
+
+**Regression checks after recovery changes.** In `logs/8b-host-resume-regression-it-20261221.log`,
+`PgBootstrapIntegrationTest` ran 11 tests and `PgPrimaryElectorQueueingIntegrationTest` ran 5.
+`PgNodeRuntimeIntegrationTest` reran 2 methods, `priorPeerHistoryRefusesBootstrapBeforeCreatingControl`
+and `writesSurviveTwoOperatorTakeoversAndRejoins`. All passed without skips. The final guard run
+repeated all 22 checks with the same counts and no failures, errors or skips. See
+`logs/8b-host-resume-final-guards-20261221.log`.
+
+**Limits.** No automatic retry. No recovery from an unknown process effect, a confirmed policy
+without publication, or a published intent without an active grant. This run did not qualify
+independent fencing, whole-VM pause or restored coordination.
+
+### 9.51 Phase 8b. Recover the first confirmed policy before activation
+
+**Data model.** Consul owns the revision, lease, operation and confirmed policy. The local
+request and action receipts still identify each attempted generation. The existing stop
+receipt's reason records failure during publication, before activation can begin. The grant
+file records its mode, generation, operation, policy revision, node and state. A closed grant
+alone cannot distinguish failed publication from a supervisor failure after admitting writes.
+No new persistent field or recovery flag is needed.
+
+**Contract.** Keep §9.50 for an unconfirmed first policy. Also accept an exact first confirmed
+policy with withdrawn intent after loss of the confirmation reply. Require no grant in that
+case. After rejected publication or a lost publication reply, require the specific stop reason
+and a matching closed grant. Accept only withdrawn or serving intent for the original operation.
+All peer, process, settings, receipt, lease expiry and operator revision checks still apply.
+Reacquire withdrawn intent without removing the confirmed policy. Reinstall that policy with
+admission closed. Check replication before installation and after publication. Prepare and
+activate a new generation's grant. Never reuse the old grant.
+
+**Failure cases.** Refuse an unrelated, open, prepared, stale or missing required grant, an
+ambiguous stop, partial storage, mismatched revision or standby set, prior takeover, or any
+uncertain local effect. Propagate storage failures. Reject stale acquisition and lost ownership.
+A failed policy installation, publication, coverage check or activation keeps admission closed.
+Test a rejected update and a committed update whose reply is lost at both coordinator steps.
+Verify a write through the original endpoint only after the new generation serves.
+
+**Operator procedure.** Read `/cluster` and `/node` over TLS. Check the request and local
+receipts on the initial writer. Wait for the old lease to expire. Leave the files and the
+Consul record intact. Use the current generation and revision from the unowned record for
+`POST /bootstrap` on that writer's certificate-authenticated edit port. Use the same deployment
+mode. The following table assumes a stopped process and all other §9.50 checks.
+
+| Retained first policy and phase | Local grant | Completed stop reason | Action |
+| --- | --- | --- | --- |
+| Pending, withdrawn | Absent | Supervisor failed | Repeat installation and confirmation |
+| Confirmed, withdrawn | Absent | Supervisor failed | Reinstall the confirmed policy |
+| Confirmed, withdrawn | Matching and closed | Bootstrap publication failed | Reinstall and retry publication |
+| Confirmed, serving | Matching and closed | Bootstrap publication failed | Withdraw at acquisition, reinstall and republish |
+| Other combinations | Any | Any | Refuse recovery |
+
+A generation with a failed activation cannot use the publication failure reason. Older
+installations that recorded a generic stop alongside a closed grant lack the evidence for
+this retry. A stale revision or conflicting state returns HTTP 409. Inspect storage and
+coordinator failures before issuing another command. Never remove a grant to force recovery.
+
+**Before the change.** The three new fault cases returned HTTP 409 even on a current retry.
+The rejected-confirmation case passed. Five of the 27 recovery tests failed. See
+`logs/8b-host-confirmed-red-it-20261221.log` and `logs/8b-host-confirmed-history-red-core-20261221.log`.
+
+**Run on the Jenkins host, 2026-12-21.** Rebuilt `peegeeq-pg-failover` with its dependencies.
+The four cases in `PgNodeRuntimeIntegrationTest.interruptedBootstrapResumesOnlyAfterExpiry`
+covered rejection before and loss of the successful reply after each of confirmation and
+publication. The proxy returned HTTP 503 in place of the reply after checking that Consul had
+returned 200 in the two lost-reply cases. Every case observed a stopped process and no writer
+route, refused an owned record and a stale revision, then reacquired withdrawn intent at the
+current revision. The test decoded the acquisition transaction and checked the complete intent.
+All four retained the operation and first policy, served under generation 2 and committed a
+row through HAProxy. This was an explicit retry in manual mode. The coordinator used three
+Consul servers. The logs have prefix `logs/8b-host-confirmed-green-` and suffix `-20261221.log`.
+
+| Scope | Class | Tests run |
+| --- | --- | ---: |
+| core | PgSupervisorLoopTest | 11 |
+| core | PgLocalStateStoreTest | 36 |
+| core | PgBootstrapPeersTest | 26 |
+| core | PgBootstrapRecoveryTest | 27 |
+| integration | PgNodeRuntimeIntegrationTest | 4 |
+
+**Regression checks.** The two logs are `logs/8b-host-confirmed-regression-it-20261221.log`
+and `logs/8b-host-confirmed-regression-guards-20261221.log`. Across the final runs all 142
+tests passed with no failures, errors or skips. The regression runs used the integration
+profile in `peegeeq-pg-failover` and `*GuardTest` in `peegeeq-test-support`.
+
+| Scope | Class | Tests run |
+| --- | --- | ---: |
+| integration | PgBootstrapServingIntegrationTest | 5 |
+| integration | PgTakeoverIntegrationTest | 2 |
+| integration | PgPolicyInstallationIntegrationTest | 4 |
+| integration | PgPrimaryElectorQueueingIntegrationTest | 5 |
+| guards | SchemaInitializerTestInfrastructureGuardTest | 1 |
+| guards | RecursiveFutureLoopGuardTest | 3 |
+| guards | VertxAsyncForbiddenPatternsGuardTest | 3 |
+| guards | OnSuccessExceptionSwallowingGuardTest | 8 |
+| guards | DisabledTestsGuardTest | 2 |
+| guards | VertxTeardownAfterFailureGuardTest | 3 |
+| guards | InvalidDurationLiteralGuardTest | 2 |
+
+The integration regression selection was
+
+```text
+PgBootstrapServingIntegrationTest#servingInstallsConfirmsPreparesPublishesAndOpensAdmissionForRevisionOne+aFailedConfirmationLeavesThePolicyPendingAndAdmissionClosed+aFailedPublicationLeavesAPreparedGrantUnopenedAndAdmissionClosed+aGateThatDoesNotOpenClosesTheGrantAndAdmitsNothing+aRerunAfterAFailedPublicationIsRefusedBecauseOwnershipWasRetired
+PgPolicyInstallationIntegrationTest#installationWithoutAPendingPolicyIsRefused+installationWhileTheIntentIsNotWithdrawnIsRefused+aFailedInstallationRecordsAnUnknownReceiptAndLeavesAdmissionClosed+ownershipLostWhileThePolicyIsInstalledFailsTheCallAndKeepsAdmissionClosed
+PgTakeoverIntegrationTest#theCutoverServesTheNewWriterWithOnlyTheSurvivingStandbyRequired+rejoinKeepsAdmissionClosedWhenAPeerIsLostAfterPublication
+PgPrimaryElectorQueueingIntegrationTest
+```
+
+**Limits.** The operator still needs evidence of a completed stop. An interrupted grant
+activation or an unconfirmed process stop requires separate reconciliation. No automatic
+retry, abrupt supervisor death, VM pause, independent fencing or restored coordinator was
+tested in this run.
+
+### 9.52 Phase 8b. Distinguish completed activation from interrupted admission
+
+**Data model.** The current control record, the original bootstrap request, the local action
+receipts and the grant remain authoritative. Derive a completed operation from the running
+supervisor's ownership, an exact serving first policy, the matching open grant, the completed
+start and installation receipts and fresh writer coverage. An active generation has no stop
+receipt. Earlier generations still require confirmed stops. Store no completion flag.
+
+**Contract.** After an uncertain operator response read the current generation and revision
+and repeat the authenticated command on the original node. Check a live result without
+restarting PostgreSQL, changing policy, reacquiring ownership or reopening admission. Reject
+a stale observation, changed request, conflicting history or unverified ownership. A
+post-publication coverage failure precedes any attempt to activate the grant. Distinguish
+that failure in the existing stop reason. Only the serving first policy, a matching closed
+grant and a completed stop for that failure can use this additional retry after expiry.
+
+**Failure cases.** Reject unowned or unrelated observations for a live result, malformed or
+missing evidence, a closed or prepared live grant, a stop in the current live generation,
+quarantine and unverified replication coverage. Propagate failed file and coordinator reads
+and failed coverage checks. If the supervisor attempted to open admission, failed activation
+can no longer prove absence of writes. Keep the stopped writer closed after expiry and refuse
+bootstrap. Inspect control, grant, process state and the actual routed transaction result.
+
+**Operator procedure.** Keep the original request, state directory and control entry.
+Read `/cluster` and `/node` with the TLS bearer credential. Send the original writer's
+`nodeId` and the newly observed `generation` and `revision` to `POST /bootstrap` with the
+operator certificate. Zero values apply only when the control record is absent.
+
+| Evidence | Meaning and next action |
+| --- | --- |
+| Original supervisor holds the exact serving record with an open grant | Verify the request, start and installation receipts, writer role, coverage and lease freshness. A completed response acknowledges the original operation. |
+| Unowned serving record, stopped writer, matching closed grant and completed stop with reason `Bootstrap coverage failed before activation` | Restore the required standby. Recheck peer evidence and retry with the released revision under §§9.50–9.51. |
+| The grant could have opened, or the stop is uncertain | Keep admission closed. Inspect the writer, replicas, receipts and coordinator history under system design §5.7. Bootstrap cannot establish which writes were acknowledged. |
+
+The live check reports completion only for the observed operation. Check the application
+route separately. On a conflict refresh the observation. On a failed read or coverage
+check investigate the failure before retrying. A general supervisor failure alongside a
+closed grant still cannot establish whether admission opened.
+
+**Before the change.** The repeat command on the live writer and the retry after a failed
+coverage check both returned HTTP 409. Four of the 40 recovery tests failed. The first
+gate test resolved the PostgreSQL path before provisioning. It failed during setup and
+provided no gate evidence. The corrected test reads the path after provisioning. See
+`logs/8b-host-admission-red-21-it-20261221.log`,
+`logs/8b-host-admission-history-red-21-core-20261221.log` and
+`logs/8b-host-admission-evidence-red-21-it-20261221.log`.
+
+**Verification on the Jenkins host, 2026-12-21.** The isolated checkout passed
+`mvn clean install -DskipTests -pl :peegeeq-pg-failover -am`. The default test profile ran
+`PgSupervisorLoopTest` (11), `PgLocalStateStoreTest` (36), `PgBootstrapRequestTest` (14)
+and `PgBootstrapRecoveryTest` (40). The `integration-tests` profile ran four methods in
+`PgNodeRuntimeIntegrationTest`. All 105 tests passed with no skips.
+
+| Method | Observed result |
+| --- | --- |
+| `aLostOperatorReplyCanBeVerifiedWithoutRestartingTheWriter` | The client discarded the first reply. Zero generation and revision returned 409. The current observation confirmed completion. The control record and PostgreSQL start time stayed unchanged. A second write committed through HAProxy. |
+| `liveVerificationNeedsOriginalEvidenceAndCurrentCoverage` | A different operation returned 409. An unreadable JSON request and a missing standby each returned 503. Restoring the request and standby allowed confirmation and another write. |
+| `coverageFailureBeforeActivationCanResumeAfterExpiry` | The writer stopped with a closed grant and no route. After lease expiry and standby recovery, generation 2 served the original intent. A repeat command confirmed completion between routed writes. |
+| `aFailedGateOpenCannotBeReplayedAfterExpiry` | Restoring the admission file after expiry left bootstrap blocked with HTTP 409. PostgreSQL stayed stopped, the grant stayed closed, HAProxy had no writer and the unowned control record stayed unchanged. |
+
+The reply test discards a received response. It does not interrupt the transport.
+Logs are `logs/8b-host-admission-green-21-build-20261221.log`,
+`logs/8b-host-admission-green-21-core-20261221.log` and
+`logs/8b-host-admission-green-21-it-20261221.log`.
+
+**Regression checks.** The `integration-tests` profile also passed
+`PgNodeRuntimeIntegrationTest#interruptedBootstrapResumesOnlyAfterExpiry` (4) and
+`PgTakeoverIntegrationTest#rejoinKeepsAdmissionClosedWhenAPeerIsLostAfterPublication` (1).
+The four bootstrap cases covered rejection and lost replies at confirmation and publication.
+Each refused the stale revision and committed a write through HAProxy under generation 2.
+
+The `peegeeq-test-support` selection `*GuardTest` passed 22 tests.
+
+| Class | Tests run |
+| --- | ---: |
+| `SchemaInitializerTestInfrastructureGuardTest` | 1 |
+| `RecursiveFutureLoopGuardTest` | 3 |
+| `VertxAsyncForbiddenPatternsGuardTest` | 3 |
+| `OnSuccessExceptionSwallowingGuardTest` | 8 |
+| `DisabledTestsGuardTest` | 2 |
+| `VertxTeardownAfterFailureGuardTest` | 3 |
+| `InvalidDurationLiteralGuardTest` | 2 |
+
+All 132 tests across the four selections passed with zero failures, errors or skips.
+See `logs/8b-host-admission-regression-21-it-20261221.log` and
+`logs/8b-host-admission-regression-21-guards-20261221.log`.
+These checks exclude abrupt supervisor death, VM pause, hardware watchdog fencing,
+coordinator restore and the full release pipeline.
+
+### 9.53 Phase 8b. Supervisor process loss with the watchdog off
+
+**Data model and contract.** Consul owns the writer lease, generation and intent. The
+standby position belongs to a separate session. The durable grant records local permission
+for one operation. Only a live supervisor with fresh ownership can authorise admission.
+PostgreSQL process state, the HAProxy route and committed writes are independent observations.
+No new production state is stored. Child process ports are temporary fixture data.
+
+**Failure cases.** A failed launch, early child exit, missing or malformed port report,
+timeout, failed termination or failed cleanup must fail the test. A lost standby observer
+must not authorise promotion. The writer must retain its record through expiry of that
+observer's position. For a lost writer supervisor with no watchdog, check the actual
+PostgreSQL process and routed transaction after expiry with takeover disabled. A new
+supervisor must refuse a running PostgreSQL process. After a confirmed external stop,
+open the same state directory, check the closed grant and refuse bootstrap replay.
+Neither a successful write nor a failed write alone proves independent exclusion.
+
+**Interruption during revocation.** Check both sides of the real `pg_ctl stop` command
+during a planned switchover. Terminate the child before sending the command or after
+a successful exit and before delivery of that result. Require a lost HTTP reply, the
+selected child exit code, a closed grant, a pending stop receipt and the original owned
+record before expiry. A failed command, missing receipt, premature release or successful
+operator reply fails the test. Recheck the physical process and route independently.
+A pending stop cannot establish exclusion or authorise bootstrap after expiry.
+
+**Test setup.** `PgSupervisorProcess` runs a single supervisor in a separate JVM.
+Its PostgreSQL instance remains in its own container. `PgSupervisorMain` accepts a
+package-private command runner for this test. The production entry point still creates
+`LocalCommandRunner`. The test forwards commands to that runner. In the two stop cases
+the child exits immediately before sending `pg_ctl stop` (81) or after the process returns
+zero and before reporting the result (82). The test driver checks the exit code separately
+from the failed HTTP request. Neither the deployment file nor the operator API accepts
+a fault setting.
+
+The observer case enables automatic takeover on the surviving eligible standby. The
+writer death and stop cases use manual takeover and leave the record unowned after
+expiry. They test exclusion without introducing a second writer. The HAProxy fixture
+uses a PostgreSQL protocol check. It has no independent lease check.
+
+**Initial checks.** The assertion that PostgreSQL had stopped after writer lease expiry
+failed with `RUNNING` in `logs/8b-host-supervisor-probe-21-it-20261221.log`. The standby
+observer case passed. Before enabling the stop interruptions, both tests failed because
+the switchover returned an HTTP response. See
+`logs/8b-host-revocation-probe-21-it-20261221.log`.
+
+**Results on the Jenkins host, 2026-12-21.** With the watchdog off, the old writer
+committed through HAProxy after its lease expired in two cases. The following results
+cover the unprotected branch of S19 and S54 and restart evidence for S24.
+
+| Fault | Observed result |
+| --- | --- |
+| Standby observer JVM killed | Its published position expired. Its PostgreSQL process remained running. The writer retained the same owned record and committed another write. |
+| Writer supervisor JVM killed | The stored grant was open. After expiry, PostgreSQL was still running and committed another write through HAProxy. |
+| Child exited before sending the stop command | The grant was closed and the stop receipt was pending. After expiry, PostgreSQL was still running and committed another write through HAProxy. |
+| Child exited after successful stop and before recording the result | The grant was closed and the same type of receipt remained pending. PostgreSQL was stopped. HAProxy had no writer. |
+
+In both interrupted stops, the original record remained owned immediately after the lost
+reply. It expired without a voluntary release. Startup refused a running writer. The
+fixture stopped that writer externally before reopening its directory. In all three
+writer cases, restart reported a stopped process and closed grant. Bootstrap returned
+409 with the current unowned revision. Control stayed unchanged and a transaction
+could not start. Both interrupted stop receipts remained pending.
+
+**Operator action.** Treat unexpected supervisor loss with no independent fencing as
+an unprotected writer incident. Prevent a second writer, confirm exclusion of the old
+writer and reconcile transactions before resuming service. Preserve the original
+history. A closed grant and a pending stop receipt alone do not establish exclusion.
+
+**Verification.** The isolated checkout passed
+`mvn clean install -DskipTests -pl :peegeeq-pg-failover -am`. The three test selections
+passed 77 tests with zero failures, errors or skips.
+
+| Selection | Class | Tests run |
+| --- | --- | ---: |
+| Core | `PgSupervisorMainTest` | 4 |
+| Core | `PgLocalStateStoreTest` | 4 |
+| Core | `PgBootstrapRecoveryTest` | 40 |
+| Integration | `PgNodeRuntimeIntegrationTest` | 5 |
+| Integration | `PgCtlProcessControlIntegrationTest` | 2 |
+| Guard | `SchemaInitializerTestInfrastructureGuardTest` | 1 |
+| Guard | `RecursiveFutureLoopGuardTest` | 3 |
+| Guard | `VertxAsyncForbiddenPatternsGuardTest` | 3 |
+| Guard | `OnSuccessExceptionSwallowingGuardTest` | 8 |
+| Guard | `DisabledTestsGuardTest` | 2 |
+| Guard | `VertxTeardownAfterFailureGuardTest` | 3 |
+| Guard | `InvalidDurationLiteralGuardTest` | 2 |
+
+```text
+mvn test -pl :peegeeq-pg-failover -Dtest=PgSupervisorMainTest,PgLocalStateStoreTest#loadedOpenGrantStartsClosedDurably+loadedPreparedGrantStartsClosed+pendingReceiptSurvivesRestartAndStaysPending+quarantineClosesTheGrantAndBlocksAdmissionAcrossRestart,PgBootstrapRecoveryTest
+mvn test -Pintegration-tests -pl :peegeeq-pg-failover -Dtest=PgNodeRuntimeIntegrationTest#standbyObserverDeathDoesNotTransferOwnership+writerDeathWithoutWatchdogLeavesPostgresUnprotected+interruptedRevocationKeepsTheStopPending+standbyInitiatesTakeoverAndPeerFollowsWithoutOperatorCommands,PgCtlProcessControlIntegrationTest#missingControlBinaryFailsEveryOperation+aRunnerThatReturnsNoResultFailsEveryOperation
+mvn test -pl :peegeeq-test-support '-Dtest=*GuardTest'
+```
+
+Logs have prefix `logs/8b-host-supervisor-loss-21-` and suffix `-20261221.log`.
+The four sections are `build`, `core`, `it` and `guards`. The test used a standby observer.
+It did not exercise an independent sidecar, a qualified watchdog, VM pause, concurrent
+takeover from an orphan writer, coordinator restore or the full release pipeline.
+
+### 9.54 Phase 8b. Consul quorum loss and recovery
+
+**Data model and contract.** Consul owns the control record, session, generation and
+revision. Local grants and receipts remain node evidence. PostgreSQL role, process state,
+routing and transaction results are independent observations. The fixture pauses members of
+one three-voter group. Its supervisors use a reachable agent throughout the fault. No
+persistent field is added.
+
+**Failure cases.** One unavailable follower must leave the current writer in service and
+permit a later authorised ownership change under the surviving majority (S17). Without a
+majority, unverified control cannot authorise a takeover. The writer must close its grant
+and stop. Check both standby roles, the status response, the HAProxy route and a real
+transaction. After the original quorum returns, check the next writer and the previously
+committed data (S18). Pause, inspection or resume errors, missing votes, absent status
+evidence and expired test deadlines must fail the test. Attempt cleanup of each paused
+container even when a check or another cleanup fails.
+
+**Fault selection.** Each supervisor keeps its own Consul node identity and uses the
+first server's HTTP endpoint. For S17 the test checks all three voters and the single
+leader in the Raft configuration, then pauses a follower other than that endpoint.
+The standby supervisors run in automatic mode. For S18 the test pauses the other
+two servers and uses manual mode to check explicit takeover refusal and stale revisions.
+Both cases inspect the Docker pause state and run cleanup on success and failure.
+
+**Initial checks.** With only one follower paused, the minority test failed at
+`pg-node-1 still running` and the switchover case passed
+(`logs/8b-host-quorum-probe-21-it-20261221.log`). With two paused servers the writer
+lost renewal and stopped. The first consistent catalog read after resuming the servers
+timed out. That run failed before proving recovery
+(`logs/8b-host-quorum-live-21-it-20261221.log`). The fixture now retries a timed-out
+catalog read within the original 30-second readiness deadline. Each request is bounded by
+five seconds and the remaining budget. Other transport failures propagate immediately.
+
+**Minority result, 2026-12-21.** In manual mode, loss of two voters ended renewal.
+The original PostgreSQL writer stopped with its grant closed. No HAProxy writer was up
+and the pool refused a transaction. `GET /cluster` returned 503 without control evidence.
+Both standbys remained in recovery with no grants. The second node refused an operator
+takeover with HTTP 409. Once the same servers resumed, the test read all three registered
+members consistently and observed the original intent without an owner. The released
+revision was higher. The former revision still returned 409. With the released revision,
+node 2 acquired generation 2 and node 3 followed. A second routed insert committed and
+the table contained two rows. The old writer remained stopped with its grant closed.
+See `logs/8b-host-quorum-return-21-it-20261221.log`.
+
+**Operator procedure.** Treat unavailable cluster status as unknown ownership. Keep
+the existing state and control record. Restore the original quorum, read the current
+generation and revision, and check the writer stop and standby roles. For manual
+takeover use the observed unowned revision and follow the procedure in §9.44.
+If coordinator history is missing or was restored from a snapshot, follow system
+design §5.7 instead. The quorum return test preserved the original Consul data.
+
+**Surviving majority and regression results.** With one follower paused, the writer
+committed a second insert through HAProxy and retained the original owned control record.
+The operator then requested switchover. The old writer stopped with a closed grant. The
+standbys completed takeover and follow automatically while the voter remained paused.
+Generation 2 served with node 3 required for synchronous replication. A third insert
+committed and the table contained three rows.
+
+**Verification on the Jenkins host.** The isolated checkout passed the clean reactor
+build and 29 tests with zero failures, errors or skips. The two runtime selections
+ran one and three cases respectively. The counts exclude the initial fault checks.
+
+| Class | Tests run |
+| --- | ---: |
+| `PgNodeRuntimeIntegrationTest` | 4 |
+| `ConsulLeaseCoordinatorIntegrationTest` | 3 |
+| `SchemaInitializerTestInfrastructureGuardTest` | 1 |
+| `RecursiveFutureLoopGuardTest` | 3 |
+| `VertxAsyncForbiddenPatternsGuardTest` | 3 |
+| `OnSuccessExceptionSwallowingGuardTest` | 8 |
+| `DisabledTestsGuardTest` | 2 |
+| `VertxTeardownAfterFailureGuardTest` | 3 |
+| `InvalidDurationLiteralGuardTest` | 2 |
+
+```text
+mvn clean install -DskipTests -pl :peegeeq-pg-failover -am
+mvn test -Pintegration-tests -pl :peegeeq-pg-failover -Dtest=PgNodeRuntimeIntegrationTest#minorityCannotKeepOrReplaceTheWriter
+mvn test -Pintegration-tests -pl :peegeeq-pg-failover -Dtest=PgNodeRuntimeIntegrationTest#oneLostConsulFollowerPreservesOwnershipAndAllowsSwitchover+losingConsulStopsTheWriterBeforeAutomaticTakeover+writesSurviveTwoOperatorTakeoversAndRejoins,ConsulLeaseCoordinatorIntegrationTest#minorityCannotRenewOrReturnAuthoritativeRead+releaseWithoutQuorumFailsAndRetires+acquisitionAfterExpiryNeedsNoReplyFromFormerOwner
+mvn test -pl :peegeeq-test-support '-Dtest=*GuardTest'
+```
+
+Logs are `logs/8b-host-quorum-return-21-build-20261221.log`,
+`logs/8b-host-quorum-return-21-it-20261221.log`,
+`logs/8b-host-quorum-recheck-21-it-20261221.log` and
+`logs/8b-host-quorum-recheck-21-guards-20261221.log`.
+The automatic connectivity regression isolated the writer from a healthy quorum.
+Automatic recovery after loss of the majority, independent sidecar behavior, hardware
+watchdog operation, restored coordination history and the full release pipeline require
+separate verification.
