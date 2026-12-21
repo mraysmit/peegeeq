@@ -1,0 +1,162 @@
+# Methods that call themselves inside .compose/.transform/.eventually/.flatMap/.andThen, as they stood
+# on 2026-12-17 (RecursiveFutureLoopGuardTest). Each nests one Future per round; the completion of the
+# last round passes back through all of them on one thread, and about 2,700 overflowed a 1 MB event-loop
+# stack (D47). A loop with no bound on its rounds uses dev.mars.peegeeq.api.async.AsyncLoop instead; the
+# backfill, the bitemporal replay, and the native drain were rewritten that way (D49 to D51).
+# Nobody adds a row. A method rewritten with AsyncLoop loses its row in the same change.
+#
+# Production rows, each read on 2026-12-17, with the bound on its rounds:
+#   DatabaseTemplateManager.dropWhenDrained: at most 21 attempts.
+#   BackfillService.processOneBatchWithDeadlockRetry: at most 3 deadlock retries.
+#   OutboxConsumer.resetMessageAfterPersistenceFailure: at most 3 retries.
+#   PgHbaAdmissionGate, PgSqlPromotionControl await*:
+#     one round per 100 ms poll plus one psql command, until the operation's time budget; a budget of
+#     about three minutes or more could reach the depth of D47. No production entry point sets one yet.
+#   PeeGeeQRestClient.executeWithRetry: at most the configured maxRetries.
+#   QueueSubscriptionStore.of: not a loop; it calls its other overload of(QueueFactory, ...), which the
+#     guard cannot tell apart by name and argument count.
+#   ConnectionRouter.routeRequestWithRetry: at most maxRetries (3 by default) and the number of instances.
+#   TestCleanup.runSteps: one round per cleanup step.
+# Test rows were not classified one by one; most are polls with a deadline.
+path,method,count
+peegeeq-benchmarking/src/test/java/dev/mars/peegeeq/bitemporal/BiTemporalPerformanceParityTest.java,appendWithLatency,1
+peegeeq-benchmarking/src/test/java/dev/mars/peegeeq/db/fanout/FanoutPerformanceValidationTest.java,consumeLoop,1
+peegeeq-benchmarking/src/test/java/dev/mars/peegeeq/db/fanout/P2_FanoutScalingTest.java,consumeGroupLoop,1
+peegeeq-benchmarking/src/test/java/dev/mars/peegeeq/db/fanout/P2_FanoutScalingTest.java,publishBatchLoop,1
+peegeeq-benchmarking/src/test/java/dev/mars/peegeeq/db/fanout/P3_MixedTopicsTest.java,consumeLoop,1
+peegeeq-benchmarking/src/test/java/dev/mars/peegeeq/db/fanout/P4_BackfillVsOLTPTest.java,publishMessagesInBatches,1
+peegeeq-benchmarking/src/test/java/dev/mars/peegeeq/examples/outbox/HighFrequencyProducerConsumerTest.java,awaitCount,1
+peegeeq-benchmarking/src/test/java/dev/mars/peegeeq/outbox/OutboxPerformanceTest.java,sendConcurrent,1
+peegeeq-benchmarking/src/test/java/dev/mars/peegeeq/outbox/OutboxPerformanceTest.java,sendPacedLatency,1
+peegeeq-benchmarking/src/test/java/dev/mars/peegeeq/outbox/OutboxPerformanceTest.java,sendThroughputLane,1
+peegeeq-benchmarking/src/test/java/dev/mars/peegeeq/outbox/PerformanceBenchmarkTest.java,sendSequentially,1
+peegeeq-bitemporal/src/test/java/dev/mars/peegeeq/bitemporal/DurableBiTemporalReplayIntegrationTest.java,waitForRenewal,1
+peegeeq-bitemporal/src/test/java/dev/mars/peegeeq/bitemporal/DurableBiTemporalReplayIntegrationTest.java,waitForWriterBarrier,1
+peegeeq-bitemporal/src/test/java/dev/mars/peegeeq/bitemporal/HaProxyNotificationFailoverIntegrationTest.java,publishUntilReceived,1
+peegeeq-bitemporal/src/test/java/dev/mars/peegeeq/bitemporal/HaProxyNotificationFailoverIntegrationTest.java,queryUntilHealthy,1
+peegeeq-bitemporal/src/test/java/dev/mars/peegeeq/bitemporal/ReactiveNotificationHandlerFailurePathTest.java,waitForCondition,1
+peegeeq-bitemporal/src/test/java/dev/mars/peegeeq/bitemporal/VersionFamilyDefensiveTest.java,buildChain,1
+peegeeq-db/src/main/java/dev/mars/peegeeq/db/setup/DatabaseTemplateManager.java,dropWhenDrained,1
+peegeeq-db/src/main/java/dev/mars/peegeeq/db/subscription/BackfillService.java,processOneBatchWithDeadlockRetry,1
+peegeeq-db/src/test/java/dev/mars/peegeeq/db/PeeGeeQManagerTimerGuardTest.java,awaitDepthCacheUnhealthy,1
+peegeeq-db/src/test/java/dev/mars/peegeeq/db/ResourceLeakDetectionTest.java,runManagerIteration,1
+peegeeq-db/src/test/java/dev/mars/peegeeq/db/cleanup/DeadConsumerDetectionJobFailureHealthCoreTest.java,awaitCondition,1
+peegeeq-db/src/test/java/dev/mars/peegeeq/db/connection/PgConnectionManagerDurabilityIntegrationTest.java,waitForCommitWait,1
+peegeeq-db/src/test/java/dev/mars/peegeeq/db/connection/PgConnectionManagerDurabilityIntegrationTest.java,waitForCoverage,1
+peegeeq-db/src/test/java/dev/mars/peegeeq/db/connection/PgConnectionManagerDurabilityIntegrationTest.java,waitForFlush,1
+peegeeq-db/src/test/java/dev/mars/peegeeq/db/consumer/ConsumerGroupRetryJobShutdownCoreTest.java,awaitCondition,1
+peegeeq-db/src/test/java/dev/mars/peegeeq/db/consumer/WatermarkCalculatorIntegrationTest.java,pollUntilRuns,1
+peegeeq-db/src/test/java/dev/mars/peegeeq/db/consumer/WatermarkJobFailureHealthCoreTest.java,awaitCondition,1
+peegeeq-db/src/test/java/dev/mars/peegeeq/db/fanout/DeadConsumerDetectionJobIntegrationTest.java,pollUntilRuns,1
+peegeeq-db/src/test/java/dev/mars/peegeeq/db/fanout/DeadConsumerDetectionJobIntegrationTest.java,waitForDetectionCycles,1
+peegeeq-db/src/test/java/dev/mars/peegeeq/db/health/HealthCheckManagerCoreTest.java,pollForEvent,1
+peegeeq-db/src/test/java/dev/mars/peegeeq/db/health/HealthCheckManagerTest.java,awaitHealthy,1
+peegeeq-db/src/test/java/dev/mars/peegeeq/db/metrics/SaturationSnapshotIntegrationTest.java,pollFor,1
+peegeeq-db/src/test/java/dev/mars/peegeeq/db/resilience/HaProxyConnectionFailoverTest.java,pollNodeIdentity,1
+peegeeq-db/src/test/java/dev/mars/peegeeq/db/subscription/SubscriptionStartBoundResolutionIntegrationTest.java,awaitWaitingInsert,1
+peegeeq-db/src/test/java/dev/mars/peegeeq/db/subscription/SubscriptionStartBoundResolutionIntegrationTest.java,cancelQueryWaitingFor,1
+peegeeq-examples/src/test/java/dev/mars/peegeeq/examples/nativequeue/NativeQueueFeatureTest.java,pollGroupStats,1
+peegeeq-examples/src/test/java/dev/mars/peegeeq/examples/outbox/ConsumerGroupResilienceTest.java,pollUntil,1
+peegeeq-integration-tests/src/test/java/dev/mars/peegeeq/integration/nativequeue/NativeConcurrencySmokeTest.java,pollUntil,1
+peegeeq-integration-tests/src/test/java/dev/mars/peegeeq/integration/resilience/ResilienceSmokeTest.java,pollHealthUntil,1
+peegeeq-integration-tests/src/test/java/dev/mars/peegeeq/integration/resilience/ResilienceSmokeTest.java,triggerCircuitBreakerChecks,1
+peegeeq-native/src/test/java/dev/mars/peegeeq/pgqueue/ConsumerModeFailureTest.java,pollUntil,1
+peegeeq-native/src/test/java/dev/mars/peegeeq/pgqueue/ConsumerModeMetricsTest.java,awaitDepth,1
+peegeeq-native/src/test/java/dev/mars/peegeeq/pgqueue/ListenNotifyOnlyStuckMessageIntegrationTest.java,awaitDelivery,1
+peegeeq-native/src/test/java/dev/mars/peegeeq/pgqueue/NativeConsumerGroupDeliveryOutcomeIntegrationTest.java,pollUntil,1
+peegeeq-native/src/test/java/dev/mars/peegeeq/pgqueue/NativeQueueIntegrationTest.java,awaitNativeMetrics,1
+peegeeq-native/src/test/java/dev/mars/peegeeq/pgqueue/NativeQueueVisibilityExpiryIntegrationTest.java,pollUntil,1
+peegeeq-native/src/test/java/dev/mars/peegeeq/pgqueue/PartitionedNativeConsumerIntegrationTest.java,awaitCondition,1
+peegeeq-native/src/test/java/dev/mars/peegeeq/pgqueue/PartitionedNativeConsumerIntegrationTest.java,waitForNativeQueueDrain,1
+peegeeq-native/src/test/java/dev/mars/peegeeq/pgqueue/PgNativeQueueConsumerClaimIT.java,waitUntilMessagesDeleted,1
+peegeeq-native/src/test/java/dev/mars/peegeeq/pgqueue/PgNativeQueueConsumerCleanupIT.java,waitUntilMessageDeleted,1
+peegeeq-native/src/test/java/dev/mars/peegeeq/pgqueue/PgNativeQueueConsumerListenIT.java,waitUntilMessageDeleted,1
+peegeeq-native/src/test/java/dev/mars/peegeeq/pgqueue/PgNativeQueueFactoryCloseIntegrationTest.java,awaitWaitingClaim,1
+peegeeq-outbox/src/main/java/dev/mars/peegeeq/outbox/OutboxConsumer.java,resetMessageAfterPersistenceFailure,1
+peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/DlqMultiTenantSchemaIsolationTest.java,pollCondition,1
+peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/FilterExceptionFrameworkRetryIntegrationTest.java,pollCondition,1
+peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/MultiTenantSchemaIsolationTest.java,awaitCondition,1
+peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/OutboxConsumerCoverageTest.java,awaitCounter,1
+peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/OutboxConsumerErrorHandlingTest.java,awaitCompletedCount,1
+peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/OutboxConsumerErrorHandlingTest.java,awaitStatus,1
+peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/OutboxConsumerErrorHandlingTest.java,awaitTerminalCounts,1
+peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/OutboxConsumerErrorPathsCoverageTest.java,awaitProcessedMetric,1
+peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/OutboxConsumerFailureHandlingTest.java,awaitCompletedCount,1
+peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/OutboxConsumerFailureHandlingTest.java,awaitStatus,1
+peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/OutboxConsumerGroupClientIdPropagationTest.java,checkMessageCompleted,1
+peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/OutboxConsumerGroupIntegrationTest.java,awaitCondition,1
+peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/OutboxConsumerSurgicalCoverageTest.java,awaitCounter,1
+peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/OutboxEdgeCasesTest.java,awaitDeadLetterState,1
+peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/OutboxErrorHandlingTest.java,awaitStatus,1
+peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/OutboxFutureExceptionTest.java,awaitDeadLetterState,1
+peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/OutboxMetricsTest.java,awaitCondition,1
+peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/OutboxOffsetWatermarkSchemaIsolationTest.java,pollCondition,1
+peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/OutboxRetryConcurrencyTest.java,awaitLatestStatus,1
+peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/OutboxRetryConcurrencyTest.java,awaitObserved,1
+peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/OutboxRetryConcurrencyTest.java,awaitStatusCount,1
+peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/OutboxRetryConcurrencyTest.java,awaitStatusCountAtLeast,1
+peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/OutboxRetryLogicTest.java,awaitTerminalState,1
+peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/OutboxRetryResilienceTest.java,acquireConnections,1
+peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/OutboxRetryResilienceTest.java,awaitTerminalState,1
+peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/OutboxRetryResilienceTest.java,terminateBlockedCompletionUpdate,1
+peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/OutboxRetryResilienceTest.java,terminateBlockedDeadLetterUpdate,1
+peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/OutboxRetryResilienceTest.java,terminateBlockedRetryUpdate,1
+peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/OutboxSchemaIsolationCoverageTest.java,pollCondition,1
+peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/RetryDebugTest.java,awaitDeadLetterState,1
+peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/examples/ConsumerGroupExampleTest.java,awaitCompletedMessages,1
+peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/examples/EnhancedErrorHandlingExampleTest.java,awaitTerminalCounts,1
+peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/examples/IntegrationPatternsExampleTest.java,awaitCompletedCount,1
+peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/examples/RetryAndFailureHandlingExampleTest.java,awaitTerminalState,1
+peegeeq-pg-failover/src/main/java/dev/mars/peegeeq/failover/PgHbaAdmissionGate.java,awaitChange,1
+peegeeq-pg-failover/src/main/java/dev/mars/peegeeq/failover/PgHbaAdmissionGate.java,awaitNoNetworkClients,1
+peegeeq-pg-failover/src/main/java/dev/mars/peegeeq/failover/PgSqlPromotionControl.java,awaitCaughtUp,1
+peegeeq-pg-failover/src/main/java/dev/mars/peegeeq/failover/PgSqlPromotionControl.java,awaitPromoted,1
+peegeeq-pg-failover/src/main/java/dev/mars/peegeeq/failover/PgSqlPromotionControl.java,awaitStreaming,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/LocalCommandRunnerTest.java,interruptWaitingWorker,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgBootstrapIntegrationTest.java,waitForLeader,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgBootstrapServingIntegrationTest.java,awaitCommitWait,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgBootstrapServingIntegrationTest.java,awaitPeerGone,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgBootstrapServingIntegrationTest.java,awaitStale,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgBootstrapServingIntegrationTest.java,waitForLeader,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgCandidacyIntegrationTest.java,awaitRecordGone,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgCandidacyIntegrationTest.java,awaitReplay,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgCandidacyIntegrationTest.java,waitForLeader,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgCtlProcessControlIntegrationTest.java,waitForBackend,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgFollowIntegrationTest.java,waitForLeader,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgHbaAdmissionGateIntegrationTest.java,waitForBackend,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgLeaseCoordinatorContract.java,observeLapse,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgLeaseCoordinatorContract.java,waitForExpiry,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgMemberPositionsContract.java,awaitAbsent,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgMemberPositionsContract.java,keepPublishing,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgPlannedStopIntegrationTest.java,awaitRenewals,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgPlannedStopIntegrationTest.java,waitForLeader,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgPolicyInstallationIntegrationTest.java,waitForLeader,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgPromotionIntegrationTest.java,waitForLeader,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgRenewalLoopIntegrationTest.java,awaitRenewals,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgRenewalLoopIntegrationTest.java,waitForLeader,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgReplicationFixture.java,awaitSlotLost,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgSlotIntegrationTest.java,awaitReplay,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgSlotIntegrationTest.java,awaitSlotInactive,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgSlotIntegrationTest.java,waitForLeader,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgSqlDurabilityControlIntegrationTest.java,awaitCovered,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgSqlDurabilityControlIntegrationTest.java,awaitDisconnected,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgSqlDurabilityControlIntegrationTest.java,awaitPeerNamed,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgSqlMemberSlotIntegrationTest.java,awaitNoStreamingReceiver,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgSqlMemberSlotIntegrationTest.java,awaitReceived,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgTakeoverAfterExpiryIntegrationTest.java,awaitExpiry,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgTakeoverAfterExpiryIntegrationTest.java,awaitRenewals,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgTakeoverAfterExpiryIntegrationTest.java,awaitReplay,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgTakeoverAfterExpiryIntegrationTest.java,waitForLeader,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/consul/ConsulClusterConfigurationIntegrationTest.java,waitForLeader,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/consul/ConsulClusterConfigurationIntegrationTest.java,waitForRegisteredServer,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/consul/ConsulLeaseCoordinatorIntegrationTest.java,waitForLeader,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/consul/ConsulLeaseCoordinatorIntegrationTest.java,waitForRegisteredServers,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/consul/ConsulMemberPositionsIntegrationTest.java,waitForLeader,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/consul/ConsulMemberPositionsIntegrationTest.java,waitForRegisteredServer,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/consul/PgFailoverMonitorIntegrationTest.java,waitForBackend,1
+peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/consul/PgFailoverMonitorIntegrationTest.java,waitForLeader,1
+peegeeq-rest-client/src/main/java/dev/mars/peegeeq/client/PeeGeeQRestClient.java,executeWithRetry,1
+peegeeq-rest/src/main/java/dev/mars/peegeeq/rest/handlers/QueueSubscriptionStore.java,of,1
+peegeeq-rest/src/test/java/dev/mars/peegeeq/rest/handlers/DatabaseTelemetryHandlerIntegrationTest.java,pollForTableInserts,1
+peegeeq-service-manager/src/main/java/dev/mars/peegeeq/servicemanager/routing/ConnectionRouter.java,routeRequestWithRetry,1
+peegeeq-test-support/src/main/java/dev/mars/peegeeq/test/vertx/TestCleanup.java,runSteps,1
