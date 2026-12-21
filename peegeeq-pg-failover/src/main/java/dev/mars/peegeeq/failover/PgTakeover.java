@@ -11,7 +11,8 @@ import java.util.UUID;
 
 /**
  * Takeover steps of the new writer: acquiring the lease after the former one expired or was released
- * (plan §9.29), and the policy cutover after promotion (plan §9.23). Every failure and refusal is logged
+ * (plan §9.29), the policy cutover after promotion (plan §9.23) and restoring coverage after a re-join
+ * (plan §9.40). Every failure and refusal is logged
  * once at ERROR and returned.
  */
 public final class PgTakeover {
@@ -196,5 +197,70 @@ public final class PgTakeover {
         }
         PgDurabilityPolicy next = new PgDurabilityPolicy(highest + 1, remaining);
         return elector.update(held, intent.put("pendingDurabilityPolicy", next.toJson()));
+    }
+
+    /**
+     * Restores synchronous coverage of the former writer after it returns as a standby. Its own
+     * supervisor runs {@link PgFailoverMonitor#rejoin}. This writer keeps the lease and every
+     * confirmed standby. A retry with the matching withdrawn record repeats the live checks
+     * under the same operation and revision. Returns the serving record.
+     */
+    public Future<PgControlRecord> restoreAfterRejoin(PgControlRecord held, PgFailoverMode mode) {
+        return Future.<Void>succeededFuture().compose(ignored -> {
+            Objects.requireNonNull(held, "held");
+            Objects.requireNonNull(mode, "mode");
+            PgDurabilityPolicy next = rejoinPolicy(held);
+            return requireNoQuarantine().compose(clear -> withdrawAndRevoke(held, next));
+        }).compose(pending -> PgPolicyCutover.serve(elector, monitor, pending, mode))
+            .andThen(outcome -> {
+                if (outcome.failed()) {
+                    logger.error("Re-join cutover failed on node {}", config.nodeId(), outcome.cause());
+                }
+            });
+    }
+
+    private PgDurabilityPolicy rejoinPolicy(PgControlRecord held) {
+        JsonObject intent = held.intent();
+        String former = intent.getString("previousWriterNodeId");
+        String phase = intent.getString("phase");
+        if (!elector.holds(held) || !config.nodeId().equals(intent.getString("writerNodeId"))
+                || former == null || former.equals(config.nodeId()) || !intent.containsKey("durabilityPolicy")
+                || !("SERVING".equals(phase) || "WITHDRAWN".equals(phase))) {
+            throw new PgLeaseProtocolException("Re-join requires fresh ownership and a distinct former writer");
+        }
+        PgDurabilityPolicy confirmed = PgDurabilityPolicy.fromJson(intent.getJsonObject("durabilityPolicy"));
+        List<String> covered = confirmed.requiredStandbyNodeIds();
+        if (covered.contains(config.nodeId()) || covered.contains(former)) {
+            throw new PgLeaseProtocolException("The confirmed policy must exclude the writer and the returning node");
+        }
+        List<String> peers = config.memberNodeIds().stream()
+            .filter(node -> node.equals(former) || covered.contains(node)).toList();
+        if (peers.size() != covered.size() + 1 || peers.stream().anyMatch(node -> config.tagsOf(node).noSync())) {
+            throw new PgDurabilityException("Re-join requires the former writer and all covered standbys to allow sync");
+        }
+        var next = new PgDurabilityPolicy(Math.incrementExact(confirmed.revision()), peers);
+        if ("WITHDRAWN".equals(phase) && !next.toJson().equals(intent.getJsonObject("pendingDurabilityPolicy"))) {
+            throw new PgLeaseProtocolException("The withdrawn policy does not match the requested re-join");
+        }
+        return next;
+    }
+
+    /** An uncertain withdrawal or an unconfirmed close cannot leave the previously admitted writer running. */
+    private Future<PgControlRecord> withdrawAndRevoke(PgControlRecord held, PgDurabilityPolicy next) {
+        Future<PgControlRecord> withdrawal = "SERVING".equals(held.intent().getString("phase"))
+            ? elector.withdrawForRejoin(held, next) : Future.succeededFuture(held);
+        return withdrawal.transform(written -> {
+            if (written.failed()) return stopAfterFailure(held, written.cause());
+            PgControlRecord pending = written.result();
+            return monitor.revokeWriter("Restoring synchronous coverage after re-join").transform(closed ->
+                closed.succeeded() ? Future.succeededFuture(pending) : stopAfterFailure(pending, closed.cause()));
+        });
+    }
+
+    private Future<PgControlRecord> stopAfterFailure(PgControlRecord held, Throwable failure) {
+        return monitor.demote(held, "Re-join withdrawal failed").transform(stopped -> {
+            if (stopped.failed()) failure.addSuppressed(stopped.cause());
+            return Future.failedFuture(failure);
+        });
     }
 }
