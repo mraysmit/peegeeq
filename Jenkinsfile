@@ -5,7 +5,7 @@ pipeline {
         choice(
             name: 'TEST_SUITE',
             choices: ['core', 'smoke', 'integration', 'untagged', 'performance', 'partitioned-release', 'all'],
-            description: 'Performance runs retain raw and structured statistics. The all suite is the explicit approximately 90-minute regression gate.'
+            description: 'Performance runs retain raw and structured statistics. The all suite runs the full regression with a 360-minute limit. Other suites have 150 minutes.'
         )
         choice(
             name: 'ALL_TESTS_START_MODULE',
@@ -45,7 +45,7 @@ pipeline {
 
     options {
         skipDefaultCheckout(true)
-        timeout(time: 150, unit: 'MINUTES')
+        timeout(time: (params.TEST_SUITE == 'all' ? 360 : 150), unit: 'MINUTES')
         disableConcurrentBuilds()
         buildDiscarder(logRotator(numToKeepStr: '10', artifactNumToKeepStr: '5'))
     }
@@ -312,6 +312,10 @@ pipeline {
                          "-v /etc/passwd:/etc/passwd:ro " +
                          "-v /var/lib/jenkins/.m2:/var/lib/jenkins/.m2 " +
                          "-v /usr/lib/jvm/temurin-27-jdk-amd64:/usr/lib/jvm/temurin-27-jdk-amd64:ro " +
+                         // The host's ~/.m2/toolchains.xml also lists JDK 25. Maven's toolchain check
+                         // fails on any listed JDK whose directory does not exist in the container, so
+                         // JDK 25 is mounted too, although the build uses JDK 27.
+                         "-v /usr/lib/jvm/temurin-25-jdk-amd64:/usr/lib/jvm/temurin-25-jdk-amd64:ro " +
                          "-v /opt/maven:/opt/maven:ro " +
                          "-v /var/run/docker.sock:/var/run/docker.sock " +
                          "--group-add ${env.DOCKER_SOCKET_GID}"
