@@ -1,5 +1,6 @@
 package dev.mars.peegeeq.failover;
 
+import dev.mars.peegeeq.api.async.AsyncLoop;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.core.json.JsonArray;
@@ -13,6 +14,7 @@ import java.util.List;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
@@ -151,6 +153,12 @@ public final class PgSqlDurabilityControl implements PgDurabilityControl {
 
     @Override
     public Future<PgMemberPosition> position(String nodeId) {
+        return availablePosition(nodeId).map(found -> found.orElseThrow(() -> new PgDurabilityException(
+            "PostgreSQL is in recovery without a streaming WAL receiver; a standby has a position only while it streams")));
+    }
+
+    @Override
+    public Future<Optional<PgMemberPosition>> availablePosition(String nodeId) {
         PgNodeConfig.requireIdentity(nodeId);
         return sql(deadline(), POSITION).map(output -> {
             JsonObject observed = observation(output, () -> new JsonObject(output));
@@ -158,15 +166,12 @@ public final class PgSqlDurabilityControl implements PgDurabilityControl {
                 throw new PgDurabilityException("Malformed durability observation: " + output);
             }
             Object source = observed.getValue(inRecovery ? "receiver" : "writer");
-            if (source == null && inRecovery) {
-                throw new PgDurabilityException("PostgreSQL is in recovery without a streaming WAL receiver; a standby "
-                    + "has a position only while it streams");
-            }
+            if (source == null && inRecovery && observed.containsKey("receiver")) return Optional.empty();
             if (!(source instanceof JsonObject position) || !(position.getValue("timeline") instanceof Number timeline)) {
                 throw new PgDurabilityException("Malformed durability observation: " + output);
             }
-            return observation(output, () -> new PgMemberPosition(nodeId, timeline.longValue(),
-                PgLsn.parse(position.getString("lsn"))));
+            return observation(output, () -> Optional.of(new PgMemberPosition(nodeId, timeline.longValue(),
+                PgLsn.parse(position.getString("lsn")))));
         });
     }
 
@@ -342,21 +347,23 @@ public final class PgSqlDurabilityControl implements PgDurabilityControl {
      * fit in the budget.
      */
     private Future<Void> awaitCovered(long deadline, PgDurabilityPolicy policy, PgLsn boundary) {
-        long started = System.nanoTime();
-        return peers(deadline).compose(peers -> requireNoLostSlot(deadline, policy).map(peers)).compose(peers -> {
-            PgStandbyNotCoveredException uncovered;
-            try {
-                policy.requireCoveredAt(boundary, peers);
-                return Future.<Void>succeededFuture();
-            } catch (PgStandbyNotCoveredException failure) {
-                uncovered = failure;
-            }
-            long observation = System.nanoTime() - started;
-            if (deadline - System.nanoTime() < 2 * observation + TimeUnit.MILLISECONDS.toNanos(POLL_MILLIS)) {
-                return Future.<Void>failedFuture(new PgDurabilityException("Required standbys were not covered at "
-                    + boundary + " within the budget: " + uncovered.getMessage(), uncovered));
-            }
-            return vertx.timer(POLL_MILLIS).compose(ignored -> awaitCovered(deadline, policy, boundary));
+        return AsyncLoop.repeatWhile(() -> {
+            long started = System.nanoTime();
+            return peers(deadline).compose(peers -> requireNoLostSlot(deadline, policy).map(peers)).compose(peers -> {
+                PgStandbyNotCoveredException uncovered;
+                try {
+                    policy.requireCoveredAt(boundary, peers);
+                    return Future.succeededFuture(false);
+                } catch (PgStandbyNotCoveredException failure) {
+                    uncovered = failure;
+                }
+                long observation = System.nanoTime() - started;
+                if (deadline - System.nanoTime() < 2 * observation + TimeUnit.MILLISECONDS.toNanos(POLL_MILLIS)) {
+                    return Future.<Boolean>failedFuture(new PgDurabilityException("Required standbys were not covered at "
+                        + boundary + " within the budget: " + uncovered.getMessage(), uncovered));
+                }
+                return vertx.timer(POLL_MILLIS).map(true);
+            });
         });
     }
 
@@ -399,9 +406,8 @@ public final class PgSqlDurabilityControl implements PgDurabilityControl {
 
     /** A reload is asynchronous. It is confirmed when the configuration load time has changed. */
     private Future<Void> awaitChange(long deadline, String before) {
-        return sql(deadline, LOAD_TIME).compose(current -> current.equals(before)
-            ? vertx.timer(POLL_MILLIS).compose(ignored -> awaitChange(deadline, before))
-            : Future.<Void>succeededFuture());
+        return AsyncLoop.repeatWhile(() -> sql(deadline, LOAD_TIME).compose(current -> current.equals(before)
+            ? vertx.timer(POLL_MILLIS).map(true) : Future.succeededFuture(false)));
     }
 
     /**
@@ -409,20 +415,22 @@ public final class PgSqlDurabilityControl implements PgDurabilityControl {
      * holds. The wait ends with the last observation when another one would not fit in the budget.
      */
     private Future<Void> awaitQuorum(long deadline, PgDurabilityPolicy policy) {
-        long started = System.nanoTime();
-        return peers(deadline).compose(peers -> {
-            List<String> missing = policy.requiredStandbyNodeIds().stream()
-                .filter(standby -> peers.stream().noneMatch(peer -> standby.equals(peer.role())
-                    && standby.equals(peer.applicationName()) && "quorum".equals(peer.syncState())))
-                .toList();
-            if (missing.isEmpty()) return Future.<Void>succeededFuture();
-            long observation = System.nanoTime() - started;
-            if (deadline - System.nanoTime() < 2 * observation + TimeUnit.MILLISECONDS.toNanos(POLL_MILLIS)) {
-                return Future.<Void>failedFuture(new PgDurabilityException(
-                    "Required standbys did not report quorum synchronous state within the budget: " + missing
-                        + "; observed " + peers));
-            }
-            return vertx.timer(POLL_MILLIS).compose(ignored -> awaitQuorum(deadline, policy));
+        return AsyncLoop.repeatWhile(() -> {
+            long started = System.nanoTime();
+            return peers(deadline).compose(peers -> {
+                List<String> missing = policy.requiredStandbyNodeIds().stream()
+                    .filter(standby -> peers.stream().noneMatch(peer -> standby.equals(peer.role())
+                        && standby.equals(peer.applicationName()) && "quorum".equals(peer.syncState())))
+                    .toList();
+                if (missing.isEmpty()) return Future.succeededFuture(false);
+                long observation = System.nanoTime() - started;
+                if (deadline - System.nanoTime() < 2 * observation + TimeUnit.MILLISECONDS.toNanos(POLL_MILLIS)) {
+                    return Future.<Boolean>failedFuture(new PgDurabilityException(
+                        "Required standbys did not report quorum synchronous state within the budget: " + missing
+                            + "; observed " + peers));
+                }
+                return vertx.timer(POLL_MILLIS).map(true);
+            });
         });
     }
 
