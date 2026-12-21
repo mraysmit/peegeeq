@@ -1,5 +1,6 @@
 package dev.mars.peegeeq.failover;
 
+import dev.mars.peegeeq.api.async.AsyncLoop;
 import dev.mars.peegeeq.failover.consul.ConsulClusterConfiguration;
 import dev.mars.peegeeq.failover.consul.ConsulLeaseCoordinator;
 import dev.mars.peegeeq.failover.consul.ConsulMemberPositions;
@@ -27,12 +28,15 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.testcontainers.Testcontainers;
 import org.testcontainers.containers.GenericContainer;
+import org.testcontainers.images.builder.Transferable;
 import org.testcontainers.containers.wait.strategy.Wait;
 import java.net.URI;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -78,6 +82,11 @@ class PgStatusServerIntegrationTest {
     private PgClusterConfiguration clusterConfiguration;
     private PgStatusServer server;
     private WebClient client;
+    private PgOperatorServer remote;
+    private WebClient reader;
+    private WebClient operator;
+    private WebClient stranger;
+    private GenericContainer<?> prometheus;
 
     @BeforeAll static void startContainers() {
         POSTGRES.start();
@@ -111,6 +120,17 @@ class PgStatusServerIntegrationTest {
 
     @AfterEach void tearDown(VertxTestContext context) {
         TestCleanup.run(
+                () -> {
+                    if (stranger != null) stranger.close();
+                    if (operator != null) operator.close();
+                    if (reader != null) reader.close();
+                    return Future.succeededFuture();
+                },
+                () -> remote == null ? Future.succeededFuture() : remote.stop(),
+                () -> prometheus == null ? Future.succeededFuture() : vertx.executeBlocking(() -> {
+                    prometheus.stop();
+                    return null;
+                }),
                 () -> server == null ? Future.succeededFuture() : server.stop(),
                 () -> {
                     client.close();
@@ -492,6 +512,106 @@ class PgStatusServerIntegrationTest {
             })).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
     }
 
+    @Test void prometheusScrapesEveryWriterGauge(VertxTestContext context) {
+        String operation = UUID.randomUUID().toString();
+        JsonObject intent = new JsonObject().put("writerNodeId", NODE).put("phase", "SERVING")
+            .put("operationId", operation);
+        process.startPrimary()
+            .compose(ignored -> sql("alter system set max_connections = 150"))
+            .compose(ignored -> configuration(runner, "psql").reload())
+            .compose(ignored -> store.prepare(PgFailoverMode.MANUAL, 1, operation, 1)).compose(store::activate)
+            .compose(ignored -> started(defaultServer()))
+            .compose(ignored -> startPrometheus())
+            .compose(ignored -> lease.acquireInitial(intent))
+            .compose(held -> awaitWriterScrape(held.generation()))
+            .compose(ignored -> vertx.executeBlocking(() -> prometheus.execInContainer("sh", "-ec",
+                "wget -qO /tmp/metrics http://host.testcontainers.internal:" + server.actualPort()
+                    + "/metrics && promtool check metrics < /tmp/metrics")))
+            .onSuccess(checked -> context.verify(() -> {
+                assertEquals(0, checked.getExitCode(), checked.getStderr() + checked.getStdout());
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    private Future<Void> startPrometheus() {
+        return vertx.executeBlocking(() -> {
+            Testcontainers.exposeHostPorts(server.actualPort());
+            String config = """
+                global:
+                  scrape_interval: 1s
+                  scrape_timeout: 1s
+                scrape_configs:
+                  - job_name: peegeeq
+                    static_configs:
+                      - targets: ['host.testcontainers.internal:%d']
+                """.formatted(server.actualPort());
+            prometheus = new GenericContainer<>(TestContainerImages.PROMETHEUS_IMAGE)
+                .withAccessToHost(true)
+                .withExposedPorts(9090)
+                .withCopyToContainer(Transferable.of(config), "/etc/prometheus/prometheus.yml")
+                .waitingFor(Wait.forHttp("/-/ready").forPort(9090).withStartupTimeout(Duration.ofSeconds(60)));
+            prometheus.start();
+            return null;
+        });
+    }
+
+    private Future<JsonObject> prometheusApi(String path) {
+        return client.get(prometheus.getMappedPort(9090), prometheus.getHost(), path).timeout(5000).send()
+            .map(response -> {
+                assertEquals(200, response.statusCode(), response.bodyAsString());
+                JsonObject body = response.bodyAsJsonObject();
+                assertEquals("success", body.getString("status"), body.encode());
+                return body.getJsonObject("data");
+            });
+    }
+
+    private Future<Void> awaitWriterScrape(long generation) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+        return AsyncLoop.repeatWhile(() -> prometheusApi("/api/v1/targets").compose(data -> {
+            JsonArray targets = data.getJsonArray("activeTargets");
+            assertTrue(targets.size() <= 1, targets.encode());
+            if (targets.isEmpty() || !"up".equals(targets.getJsonObject(0).getString("health"))) {
+                return retryScrape(deadline, targets.encode());
+            }
+            assertEquals("", targets.getJsonObject(0).getString("lastError"));
+            String query = java.net.URLEncoder.encode("{__name__=~\"peegeeq_pg_.+\"}", java.nio.charset.StandardCharsets.UTF_8);
+            return prometheusApi("/api/v1/query?query=" + query)
+                .compose(result -> verifyWriterScrape(result.getJsonArray("result"), generation, deadline));
+        }));
+    }
+
+    private Future<Boolean> verifyWriterScrape(JsonArray samples, long generation, long deadline) {
+        Map<String, String> values = new HashMap<>();
+        for (Object item : samples) {
+            JsonObject sample = (JsonObject) item;
+            JsonObject labels = sample.getJsonObject("metric");
+            assertEquals("peegeeq", labels.getString("job"));
+            assertEquals("status-tests", labels.getString("cluster"));
+            assertEquals(incarnation, labels.getString("incarnation"));
+            assertEquals(NODE, labels.getString("node"));
+            assertNull(values.put(labels.getString("__name__"), sample.getJsonArray("value").getString(1)),
+                "Duplicate series " + labels);
+        }
+        // The first scrape can precede acquisition. Wait for this writer's generation.
+        if (!String.valueOf(generation).equals(values.get("peegeeq_pg_lease_generation"))) {
+            return retryScrape(deadline, samples.encode());
+        }
+        assertTrue(Double.parseDouble(values.remove("peegeeq_pg_postmaster_start_time_seconds")) > 1.7e9);
+        assertTrue(Integer.parseInt(values.remove("peegeeq_pg_server_version")) >= 150000);
+        assertEquals(Map.of("peegeeq_pg_postgres_running", "1", "peegeeq_pg_primary", "1",
+            "peegeeq_pg_standby", "0", "peegeeq_pg_pending_restart", "1", "peegeeq_pg_quarantined", "0",
+            "peegeeq_pg_writer_grant_open", "1", "peegeeq_pg_cluster_unlocked", "0",
+            "peegeeq_pg_lease_generation", String.valueOf(generation)), values);
+        return Future.succeededFuture(false);
+    }
+
+    private Future<Boolean> retryScrape(long deadline, String observed) {
+        if (System.nanoTime() >= deadline) {
+            return Future.failedFuture(new AssertionError("Prometheus did not scrape the writer: " + observed));
+        }
+        return vertx.timer(250).map(true);
+    }
+
     @Test void aStandbyHasStandbyMetrics(VertxTestContext context) {
         process.startInRecovery().compose(ignored -> started(defaultServer())).compose(ignored -> get("/metrics"))
             .onSuccess(response -> context.verify(() -> {
@@ -538,6 +658,151 @@ class PgStatusServerIntegrationTest {
                 return Future.<Void>succeededFuture();
             });
         }).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    @Test
+    @ExpectedErrorLog(
+        logger = "io.vertx.core.net.impl.ConnectionBase",
+        message = "javax.net.ssl.SSLHandshakeException: (certificate_required) Received fatal alert: certificate_required",
+        throwable = ExpectedErrorLog.ThrowablePolicy.NONE,
+        minOccurrences = 2, maxOccurrences = 2)
+    void remoteReadsRequireOneBearerAndEditsRequireAnOperatorCertificate(VertxTestContext context) {
+        var tls = new PgTlsFixture(stateDirectory);
+        var body = new JsonObject().put("kind", "parameters").put("revision", 0)
+            .put("values", new JsonObject().put("work_mem", "8MB"));
+        String host = "127.0.0.1";
+        openRemote(tls, (path, input) -> Future.failedFuture(new AssertionError("Unexpected node operation")))
+            .compose(ignored -> reader.get(remote.readPort(), host, "/cluster").timeout(5000).send())
+            .compose(missing -> {
+                assertEquals(401, missing.statusCode());
+                return reader.get(remote.readPort(), host, "/node").putHeader("Authorization", "Bearer wrong").send();
+            }).compose(wrong -> {
+                assertEquals(401, wrong.statusCode());
+                var duplicate = reader.get(remote.readPort(), host, "/node");
+                duplicate.headers().add("Authorization", "Bearer " + tls.token).add("Authorization", "Bearer wrong");
+                return duplicate.send();
+            }).compose(duplicate -> {
+                assertEquals(401, duplicate.statusCode());
+                return reader.get(remote.readPort(), host, "/cluster").bearerTokenAuthentication(tls.token).send();
+            }).compose(read -> {
+                assertEquals(200, read.statusCode(), read.bodyAsString());
+                assertEquals(incarnation, read.bodyAsJsonObject().getString("incarnation"));
+                return reader.patch(remote.readPort(), host, "/config").bearerTokenAuthentication(tls.token)
+                    .sendJsonObject(body);
+            }).compose(edit -> {
+                assertEquals(404, edit.statusCode());
+                return reader.patch(remote.editPort(), host, "/config").timeout(5000)
+                    .bearerTokenAuthentication(tls.token).sendJsonObject(body).transform(refused -> {
+                        assertTrue(refused.failed(), "A bearer token completed the mutual TLS handshake");
+                        return stranger.patch(remote.editPort(), host, "/config").timeout(5000).sendJsonObject(body)
+                            .transform(untrusted -> {
+                                assertTrue(untrusted.failed(), "An untrusted client completed the mutual TLS handshake");
+                                return clusterConfiguration.readParameters();
+                            });
+                    });
+            }).compose(before -> {
+                assertTrue(before.isEmpty());
+                return patch(body);
+            }).compose(created -> {
+                assertEquals(200, created.statusCode(), created.bodyAsString());
+                long revision = created.bodyAsJsonObject().getLong("revision");
+                assertTrue(revision > 0);
+                return patch(body.copy().put("revision", revision).put("values", new JsonObject().put("work_mem", "16MB")))
+                    .compose(updated -> {
+                        assertEquals(200, updated.statusCode());
+                        assertTrue(updated.bodyAsJsonObject().getLong("revision") > revision);
+                        return patch(body.copy().put("revision", revision));
+                    });
+            }).compose(stale -> {
+                assertEquals(409, stale.statusCode());
+                return clusterConfiguration.readParameters();
+            }).compose(found -> {
+                assertEquals(Map.of("work_mem", "16MB"), found.orElseThrow().parameters().parameters());
+                return patch(new JsonObject().put("kind", "settings").put("revision", 0)
+                    .put("values", config.clusterSettings().toJson()));
+            }).compose(created -> {
+                assertEquals(200, created.statusCode(), created.bodyAsString());
+                return clusterConfiguration.read();
+            }).onSuccess(found -> context.verify(() -> {
+                assertEquals(config.clusterSettings(), found.orElseThrow().settings());
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    @Test void remoteEditsRejectBadInputAndSurfaceFailedCommands(VertxTestContext context) {
+        var tls = new PgTlsFixture(stateDirectory);
+        openRemote(tls, (path, body) -> {
+            assertEquals("/restart", path);
+            return switch (body.getString("mode")) {
+                case "throw" -> throw new IllegalStateException("rejected");
+                case "failed" -> Future.failedFuture(new IllegalStateException("failed"));
+                case "null" -> null;
+                case "empty" -> Future.succeededFuture(null);
+                default -> Future.succeededFuture(new JsonObject().put("scheduled", true));
+            };
+        }).compose(ignored -> patch(new JsonObject().put("kind", "parameters").put("revision", 0)
+            .put("values", new JsonObject().put("port", "5433"))))
+            .compose(invalid -> {
+                assertEquals(400, invalid.statusCode());
+                return patch(new JsonObject().put("excess", "x".repeat(65537)));
+            }).compose(large -> {
+                assertEquals(413, large.statusCode());
+                return operator.patch(remote.editPort(), "127.0.0.1", "/config")
+                    .putHeader("Content-Type", "application/json").sendBuffer(Buffer.buffer("{"));
+            }).compose(malformed -> {
+                assertEquals(400, malformed.statusCode());
+                Future<Void> attempts = Future.succeededFuture();
+                for (String mode : List.of("throw", "failed", "null", "empty", "success")) {
+                    attempts = attempts.compose(ignored -> operator.post(remote.editPort(), "127.0.0.1", "/restart")
+                        .sendJsonObject(new JsonObject().put("mode", mode)).map(reply -> {
+                            if ("success".equals(mode)) {
+                                assertEquals(200, reply.statusCode());
+                                assertTrue(reply.bodyAsJsonObject().getBoolean("scheduled"));
+                            } else assertEquals(503, reply.statusCode(), mode);
+                            return null;
+                        }));
+                }
+                return attempts;
+            }).compose(ignored -> clusterConfiguration.readParameters())
+            .onSuccess(found -> context.verify(() -> {
+                assertTrue(found.isEmpty());
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    @Test void failedEditBindClosesTheReadListener(VertxTestContext context) {
+        var tls = new PgTlsFixture(stateDirectory);
+        String host = "127.0.0.1";
+        tls.create(runner).compose(ignored -> vertx.createNetServer().connectHandler(socket -> socket.close().onFailure(context::failNow)).listen(0, host)).compose(occupied ->
+            vertx.createNetServer().connectHandler(socket -> socket.close().onFailure(context::failNow)).listen(0, host).compose(reserved -> {
+                int available = reserved.actualPort();
+                return reserved.close().compose(ignored -> PgOperatorServer.listen(vertx, host, available,
+                    occupied.actualPort(), tls.identity("server"), tls.trust("operator"), tls.token,
+                    defaultServer(), clusterConfiguration, (path, input) -> Future.failedFuture(new AssertionError()))
+                    .transform(bound -> {
+                        if (bound.succeeded()) remote = bound.result();
+                        assertTrue(bound.failed());
+                        assertInstanceOf(java.net.BindException.class, bound.cause());
+                        return vertx.createNetServer().connectHandler(socket -> socket.close().onFailure(context::failNow)).listen(available, host).compose(server -> server.close());
+                    }));
+            }).transform(TestCleanup.cleanup(occupied::close)))
+            .onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    private Future<HttpResponse<Buffer>> patch(JsonObject body) {
+        return operator.patch(remote.editPort(), "127.0.0.1", "/config").timeout(5000).sendJsonObject(body);
+    }
+
+    private Future<Void> openRemote(PgTlsFixture tls, PgOperatorActions actions) {
+        return tls.create(runner).compose(ignored -> PgOperatorServer.listen(vertx, "127.0.0.1", 0, 0,
+            tls.identity("server"), tls.trust("operator"), tls.token, defaultServer(), clusterConfiguration, actions))
+            .map(opened -> {
+                remote = opened;
+                reader = tls.client(vertx, null);
+                operator = tls.client(vertx, "operator");
+                stranger = tls.client(vertx, "server");
+                return null;
+            });
     }
 
     // ---------------------------------------------------------------- helpers
