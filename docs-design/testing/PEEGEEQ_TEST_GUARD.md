@@ -2,12 +2,12 @@
 
 **Status:** CURRENT
 **Last reconciled:** 2026-11-21 against commit 18c27376
-**Corrected:** 2026-11-21 against `18c27376`: six guards in `quality/`, not five; the `.eventually(` and deprecated `VertxTestContext` rules; two module guards; run commands.
+**Corrected:** 2026-11-21 against `18c27376`: six guards in `quality/`, not five; the `.eventually(` and deprecated `VertxTestContext` rules; two module guards; run commands. 2026-12-17: seventh guard, `RecursiveFutureLoopGuardTest`.
 
-PeeGeeQ enforces its async-test and test-hygiene rules with six guard tests in
+PeeGeeQ enforces its async-test and test-hygiene rules with seven guard tests in
 `peegeeq-test-support/src/test/java/dev/mars/peegeeq/test/quality/`. Each guard
 is `@Tag(TestCategories.CORE)`, uses no database and no Testcontainers, and runs under
-plain `mvn test`. Five are static-analysis guards: a violation fails the build with a
+plain `mvn test`. Six are static-analysis guards: a violation fails the build with a
 `file:line  snippet` report. `VertxTeardownAfterFailureGuardTest` runs fixture tests instead.
 
 | Guard class | What it enforces |
@@ -15,6 +15,7 @@ plain `mvn test`. Five are static-analysis guards: a violation fails the build w
 | `OnSuccessExceptionSwallowingGuardTest` | The nine async-test tiers described in this document, scanning every `peegeeq-*/src/test/java/**/*.java` file. |
 | `VertxAsyncForbiddenPatternsGuardTest` | Ratchets `new VertxTestContext(`, `.toCompletionStage(`, `.toCompletableFuture(`, `CompletableFuture`, `.recover(`, `.otherwise(`, and `Handler<AsyncResult` in production and test sources against `quality/vertx-async-forbidden-baseline.csv`. Two further checks have no baseline and scan test sources only. `testSourcesUseTheCleanupHelperInsteadOfEventually` rejects any `.eventually(` call, because `.eventually` discards a failed cleanup; tests use `TestCleanup`. Production code is not scanned for `.eventually(`. `testSourcesDoNotCallDeprecatedTestContextMethods` rejects the `VertxTestContext` methods that vertx-junit5 5.1 deprecates: `checkpoint(int)`, `laxCheckpoint(int)`, `failing()`, and `completing()`. |
 | `VertxTeardownAfterFailureGuardTest` | Runs fixture tests through `EngineTestKit` and asserts that an asynchronous `@AfterEach` of a failed test runs to completion: when the test body throws, when it failed its context and threw, and when it left a checkpoint open and threw. It protects `VertxTeardownAfterFailureExtension` (`peegeeq-test-support/src/main/java/dev/mars/peegeeq/test/vertx/`), which is registered by service loading. |
+| `RecursiveFutureLoopGuardTest` | Rejects a method that calls itself inside the argument of `.compose(`, `.transform(`, `.eventually(`, `.flatMap(`, or `.andThen(`, in production and test sources. Such a loop nests one Future per round; when the last round finishes, its completion passes back through every nested Future on one thread, and about 2,700 rounds overflowed a 1 MB event-loop stack (defect D47): the Future never completed and nothing was logged. A loop of asynchronous rounds uses `AsyncLoop` (`peegeeq-api`, `dev.mars.peegeeq.api.async`). The count per method is ratcheted against `quality/recursive-future-loop-baseline.csv` (`path,method,count`; 150 rows on 2026-12-17, 16 of them production), whose comments name the bound of each production row. Comments and string literals are masked before the scan. `theDetectorFindsASelfCallInsideACombinatorOnly` checks the detector on two inline sources. |
 | `DisabledTestsGuardTest` | Rejects any `@Disabled` annotation not recorded with a rationale in `quality/disabled-tests-allowlist.csv`, and rejects stale allowlist rows. |
 | `InvalidDurationLiteralGuardTest` | Rejects ISO-8601 duration literals written with a millisecond suffix (`PT`, digits, `MS`) in Java sources, configuration resources, `pom.xml`, and every Markdown file under `docs` and `docs-design`, because `Duration.parse` rejects them and `PeeGeeQConfiguration` would fall back to its default. The literal must not appear in documentation examples. |
 | `SchemaInitializerTestInfrastructureGuardTest` | Rejects hand-built `new PostgreSQLContainer(` and raw `java.sql` imports (named or `java.sql.*`) in the `src/test/java` tree of every top-level module, so a new module is covered without a change to the guard. A `@Container` field of type `PostgreSQLContainer` must come from a test-support factory: `PostgreSQLTestConstants.createStandardContainer()`, `createContainer(...)` or `createHighPerformanceContainer(...)`, `PeeGeeQTestContainerFactory.createContainer(...)`, or `SharedTestContainers.getSharedPostgreSQLContainer()`. No test names a container image: a container constructor (`new GenericContainer<>(`, `new ConsulContainer(` and any other class whose name ends in `Container`) or `DockerImageName.parse(` whose first argument is a string literal is rejected, and so is a test's own `String` constant whose name contains `IMAGE` and is set to a literal. The PostgreSQL image is `PostgreSQLTestConstants.POSTGRES_IMAGE`; the HAProxy, PgBouncer and Consul images are in `TestContainerImages` (`peegeeq-test-support/src/main/java/dev/mars/peegeeq/test/containers/`). `SharedPostgresTestExtension` in `peegeeq-db` keeps raw JDBC by a named exception until Task 9 of `PEEGEEQ_DELIVERY_OUTCOME_REDESIGN_PROPOSAL.md` moves its schema to the Flyway test path; the guard fails when that class no longer imports JDBC, so the exception is removed with the fix. |
@@ -124,10 +125,10 @@ mvn test -pl :peegeeq-test-support -Dtest=OnSuccessExceptionSwallowingGuardTest#
 mvn test -pl :peegeeq-test-support -Dtest=OnSuccessExceptionSwallowingGuardTest#noDiscardedFuturesFromSubscribeInTestSources 2>&1 | Tee-Object -FilePath logs\guard-tier9-20261006.log
 ```
 
-### Run the other five guards
+### Run the other six guards
 
 ```powershell
-mvn test -pl :peegeeq-test-support -Dtest="VertxAsyncForbiddenPatternsGuardTest,DisabledTestsGuardTest,InvalidDurationLiteralGuardTest,SchemaInitializerTestInfrastructureGuardTest,VertxTeardownAfterFailureGuardTest" 2>&1 | Tee-Object -FilePath logs\guard-other-20261121.log
+mvn test -pl :peegeeq-test-support -Dtest="VertxAsyncForbiddenPatternsGuardTest,DisabledTestsGuardTest,InvalidDurationLiteralGuardTest,SchemaInitializerTestInfrastructureGuardTest,VertxTeardownAfterFailureGuardTest,RecursiveFutureLoopGuardTest" 2>&1 | Tee-Object -FilePath logs\guard-other-20261217.log
 ```
 
 ### Run the module guards
