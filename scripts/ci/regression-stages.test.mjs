@@ -72,6 +72,12 @@ test('the command fails for an unknown start module and prints no selection', ()
   assert.equal(result.stdout, '')
   assert.match(result.stderr, /Unknown start module/)
 })
+test('only the full regression suite gets the longer timeout limit', () => {
+  const pipeline = readFileSync(join(root, 'Jenkinsfile'), 'utf8')
+  const limits = pipeline.match(/timeout\(time: \(params\.TEST_SUITE == 'all' \? (\d+) : (\d+)\), unit: 'MINUTES'\)/)
+  assert.ok(limits, 'Expected a suite-specific pipeline timeout')
+  assert.deepEqual(limits.slice(1), ['360', '150'])
+})
 test('every module of the root pom can be chosen as the start module of the all suite', () => {
   const declared = [...readFileSync(join(root, 'pom.xml'), 'utf8').matchAll(/<module>([^<]+)<\/module>/g)]
     .map(match => match[1])
