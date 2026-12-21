@@ -1,5 +1,6 @@
 package dev.mars.peegeeq.failover;
 
+import dev.mars.peegeeq.api.async.AsyncLoop;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
@@ -10,9 +11,11 @@ import io.vertx.core.json.JsonObject;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Function;
+import java.util.stream.LongStream;
 
 /**
  * Durable node-local supervisor storage: the writer grant, node quarantine, action receipts, and the one scheduled
@@ -60,6 +63,62 @@ public final class PgLocalStateStore {
                 : Future.<Void>succeededFuture())
             .compose(ignored -> store.readQuarantine())
             .map(quarantine -> store));
+    }
+
+    /** Even an interrupted first write is evidence against a fresh bootstrap. */
+    Future<Boolean> hasLocalHistory() {
+        return serialized(() -> localHistory().map(entries -> !entries.isEmpty()));
+    }
+
+    private Future<List<String>> localHistory() {
+        return files.readDir(directory.toString()).map(entries -> entries.stream()
+            .map(entry -> Path.of(entry).getFileName().toString())
+            .filter(name -> name.equals(RECEIPTS) || name.equals(GRANT) || name.equals(GRANT + ".tmp")
+                || name.equals(QUARANTINE) || name.equals(QUARANTINE + ".tmp")
+                || name.equals(SCHEDULED_RESTART) || name.equals(SCHEDULED_RESTART + ".tmp")).toList());
+    }
+
+    /** Read one receipt at a time under the store's normal serialization. Reject even one extra file. */
+    Future<Boolean> matchesBootstrapHistory(PgBootstrapRecovery recovery) {
+        return serialized(() -> localHistory().compose(entries -> {
+            if (!nodeId.equals(recovery.request().initialWriterNodeId()) || !entries.contains(RECEIPTS)) {
+                return Future.succeededFuture(false);
+            }
+            if (entries.size() == 1) {
+                if (recovery.observed().leaseHolder() != null
+                        || "SERVING".equals(recovery.observed().intent().getString("phase"))) {
+                    return Future.succeededFuture(false);
+                }
+                return matchesReceipts(recovery, false);
+            }
+            if (!recovery.confirmed() || entries.size() != 2 || !entries.contains(GRANT)) {
+                return Future.succeededFuture(false);
+            }
+            return readGrant().compose(grant -> grant.filter(recovery::matchesGrant).isPresent()
+                ? matchesReceipts(recovery, true) : Future.succeededFuture(false));
+        }));
+    }
+
+    private Future<Boolean> matchesReceipts(PgBootstrapRecovery recovery, boolean hasGrant) {
+        return files.readDir(path(RECEIPTS)).compose(names -> {
+            long last = recovery.observed().generation();
+            // Bound the generation by the file count before multiplying. Only earlier generations need a stop
+            // when the current generation is still serving.
+            if (last > names.size()
+                    || (last - 1) * recovery.expected(1).size() + recovery.expected(last).size() != names.size()) {
+                return Future.succeededFuture(false);
+            }
+            var receipts = LongStream.rangeClosed(1, last).mapToObj(recovery::expected)
+                .flatMap(List::stream).iterator();
+            var matched = new boolean[] {false};
+            return AsyncLoop.repeatWhile(() -> {
+                var expected = receipts.next();
+                return readReceipt(expected).map(actual -> {
+                    matched[0] = actual.filter(receipt -> recovery.matchesReceipt(expected, receipt, hasGrant)).isPresent();
+                    return matched[0] && receipts.hasNext();
+                });
+            }).map(ignored -> matched[0]);
+        });
     }
 
     public Future<Optional<PgWriterGrant>> grant() {
