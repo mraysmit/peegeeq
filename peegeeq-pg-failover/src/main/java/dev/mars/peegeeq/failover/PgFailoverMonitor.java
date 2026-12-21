@@ -143,6 +143,12 @@ public final class PgFailoverMonitor {
             .compose(positions::publish));
     }
 
+    /** A standby can lose its receiver after the control read and before observing its position. */
+    Future<Void> publishAvailablePosition() {
+        return serialized(() -> requireNoQuarantine().compose(ignored -> durability.availablePosition(config.nodeId()))
+            .compose(found -> found.isEmpty() ? Future.succeededFuture() : positions.publish(found.orElseThrow())));
+    }
+
     /**
      * Whether this node is a preferred takeover candidate for the observed record (plan §9.28, P7d). Refused when the
      * record's confirmed policy does not name this node ({@link PgLeaseProtocolException}), and under quarantine. Not
@@ -532,6 +538,11 @@ public final class PgFailoverMonitor {
             });
     }
 
+    /** Applies cluster parameters to a running server. No writer lease or quarantine clearance is needed. */
+    public Future<PgParametersApplied> applyParameters(PgClusterParameters parameters) {
+        return serialized(() -> PgParameterApplication.apply(process::status, configuration, parameters));
+    }
+
     /**
      * Reloads the local configuration files and confirms the reload (plan §9.33, contract 2). Serialized. No lease and no
      * receipt: the load time is the evidence (OD-28, OD-34). Allowed under quarantine (OD-61): a reload changes no role
@@ -751,10 +762,14 @@ public final class PgFailoverMonitor {
         });
     }
 
-    /** Prepares and activates a grant of the same mode and revision, then opens the gate; a failure revokes admission. */
+    /** Recheck the confirmed peers after restart before reopening the grant or the application gate. */
     private Future<Void> readmit(PgControlRecord observed, PgWriterGrant served) {
-        return store.prepare(served.mode(), observed.generation(), served.operationId(), served.policyRevision())
-            .compose(store::activate)
+        return checkCoverage(observed).compose(ignored -> store.prepare(served.mode(), observed.generation(),
+                served.operationId(), served.policyRevision()))
+            .compose(prepared -> {
+                if (!elector.holds(observed)) throw new PgLeaseProtocolException("Ownership was lost during restart");
+                return store.activate(prepared);
+            })
             .compose(open -> gate.open().transform(opened -> {
                 if (opened.succeeded() && elector.holds(observed)) return Future.<Void>succeededFuture();
                 Throwable cause = opened.failed() ? opened.cause()
@@ -860,13 +875,31 @@ public final class PgFailoverMonitor {
             }
             PgDurabilityPolicy policy = PgDurabilityPolicy.fromJson(pending);
             String operation = intent.getString("operationId");
-            return requireNoQuarantine().compose(ignored -> store.closeGrant())
-                .compose(ignored -> gate.close(config.stopTimeout()))
-                .compose(ignored -> durability.confirmCovered(policy))
-                .compose(ignored -> store.begin(held.generation(), operation, INSTALL_POLICY, config.nodeId(),
-                    policy.toJson()))
-                .compose(receipt -> installAndRecord(held.generation(), operation, policy));
+            return installWithAdmissionClosed(held, operation, policy);
         });
+    }
+
+    /** Reapply the original confirmed policy after conditional reacquisition of a stopped bootstrap. */
+    Future<Void> reinstallFirstPolicy(PgControlRecord held) {
+        return serialized(() -> {
+            JsonObject intent = held.intent();
+            JsonObject confirmed = intent.getJsonObject("durabilityPolicy");
+            if (!elector.holds(held) || !"WITHDRAWN".equals(intent.getString("phase"))
+                    || intent.containsKey("previousWriterNodeId") || intent.containsKey("pendingDurabilityPolicy")
+                    || confirmed == null || confirmed.getLong("revision") != 1L) {
+                throw new PgLeaseProtocolException("Reinstallation requires the held withdrawn first policy");
+            }
+            return installWithAdmissionClosed(held, intent.getString("operationId"), PgDurabilityPolicy.fromJson(confirmed));
+        });
+    }
+
+    private Future<Void> installWithAdmissionClosed(PgControlRecord held, String operation, PgDurabilityPolicy policy) {
+        return requireNoQuarantine().compose(ignored -> store.closeGrant())
+            .compose(ignored -> gate.close(config.stopTimeout()))
+            .compose(ignored -> durability.confirmCovered(policy))
+            .compose(ignored -> store.begin(held.generation(), operation, INSTALL_POLICY, config.nodeId(),
+                policy.toJson()))
+            .compose(receipt -> installAndRecord(held.generation(), operation, policy));
     }
 
     private Future<Void> requireNoQuarantine() {
@@ -920,6 +953,22 @@ public final class PgFailoverMonitor {
                     return prepared;
                 });
         });
+    }
+
+    /**
+     * Checks the writer role and every confirmed standby at a new flush boundary. A peer
+     * can disappear between installation and publication. The grant stays prepared.
+     */
+    Future<Void> confirmServingCoverage(PgControlRecord serving) {
+        return serialized(() -> checkCoverage(serving));
+    }
+
+    private Future<Void> checkCoverage(PgControlRecord serving) {
+        if (!elector.holds(serving) || !"SERVING".equals(serving.intent().getString("phase"))) {
+            throw new PgLeaseProtocolException("Coverage at activation requires fresh ownership of serving intent");
+        }
+        PgDurabilityPolicy policy = PgDurabilityPolicy.fromJson(serving.intent().getJsonObject("durabilityPolicy"));
+        return requireNoQuarantine().compose(ignored -> durability.confirmCovered(policy));
     }
 
     /**
