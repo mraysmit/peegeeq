@@ -38,6 +38,7 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -531,6 +532,41 @@ public class BackfillServiceIntegrationTest extends BaseIntegrationTest {
                 })
                 .transform(TestCleanup.cleanup(() -> removeTrackingInsertFailure(failingTrigger)))
                 .onSuccess(v -> testContext.completeNow())
+                .onFailure(testContext::failNow);
+    }
+
+    /**
+     * A backfill of thousands of batches completes (D49).
+     *
+     * <p>The batch loop returned each batch's Future from the one before it, two nested Futures per
+     * batch. When the last batch finished, the completion passed back through all of them in one call
+     * on one thread; about 2,700 nested Futures overflowed a 1 MB event-loop stack (D47), and the
+     * backfill's Future then never completed, with nothing logged. Five thousand batches of one
+     * message would nest 10,000.</p>
+     */
+    @Test
+    @io.vertx.junit5.Timeout(value = 5, timeUnit = TimeUnit.MINUTES)
+    @org.junit.jupiter.api.Timeout(value = 5, unit = TimeUnit.MINUTES)
+    void aBackfillOfFiveThousandBatchesCompletes(VertxTestContext testContext) {
+        String topic = "test-backfill-deep-" + UUID.randomUUID().toString().substring(0, 8);
+        String groupName = "backfill-deep-group";
+        int messageCount = 5_000;
+
+        topicConfigService.createTopic(TopicConfig.builder()
+                        .topic(topic)
+                        .semantics(TopicSemantics.PUB_SUB)
+                        .messageRetentionHours(24)
+                        .build())
+                .compose(v -> subscriptionManager.subscribe(topic, "initial-group", SubscriptionStore.OUTBOX, SubscriptionOptions.defaults()))
+                .compose(v -> insertMessagesBulk(topic, messageCount))
+                .compose(v -> subscriptionManager.subscribe(topic, groupName, SubscriptionStore.OUTBOX, SubscriptionOptions.fromBeginning()))
+                .compose(v -> backfillService.startBackfill(topic, groupName, 1, 0))
+                .onSuccess(result -> testContext.verify(() -> {
+                    assertEquals(BackfillResult.Status.COMPLETED, result.status());
+                    assertEquals(messageCount, result.processedMessages(),
+                            "Every message must be backfilled, one batch each");
+                    testContext.completeNow();
+                }))
                 .onFailure(testContext::failNow);
     }
 
