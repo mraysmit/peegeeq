@@ -35,6 +35,9 @@ public final class TestContainerImages {
     /** The Consul server that the service-discovery and failover-coordination tests run against. */
     public static final String CONSUL_IMAGE = "hashicorp/consul:1.22.1";
 
+    /** The Prometheus server that scrapes the failover status endpoint. */
+    public static final String PROMETHEUS_IMAGE = "prom/prometheus:v3.5.0";
+
     private TestContainerImages() {
         throw new UnsupportedOperationException("This is a constants class and cannot be instantiated");
     }
