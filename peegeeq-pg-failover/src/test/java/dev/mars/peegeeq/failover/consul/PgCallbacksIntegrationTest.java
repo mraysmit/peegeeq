@@ -1,5 +1,6 @@
 package dev.mars.peegeeq.failover.consul;
 
+import dev.mars.peegeeq.api.async.AsyncLoop;
 import dev.mars.peegeeq.failover.LocalCommandRunner;
 import dev.mars.peegeeq.failover.PgAdmissionGate;
 import dev.mars.peegeeq.failover.PgCallbacks;
@@ -16,11 +17,13 @@ import dev.mars.peegeeq.failover.PgNodeConfig;
 import dev.mars.peegeeq.failover.PgPrimaryElector;
 import dev.mars.peegeeq.failover.PgProcessControl;
 import dev.mars.peegeeq.failover.PgProcessControlException;
+import dev.mars.peegeeq.failover.PgProcessState;
 import dev.mars.peegeeq.failover.PgRestartRequest;
 import dev.mars.peegeeq.failover.PgSqlConfigurationControl;
 import dev.mars.peegeeq.failover.PgSqlDurabilityControl;
 import dev.mars.peegeeq.failover.PgSqlPromotionControl;
 import dev.mars.peegeeq.failover.PgSupervisedContainer;
+import dev.mars.peegeeq.failover.PgWatchdogException;
 import dev.mars.peegeeq.failover.PgWatchdogMode;
 import dev.mars.peegeeq.test.categories.TestCategories;
 import dev.mars.peegeeq.test.containers.TestContainerImages;
@@ -135,11 +138,10 @@ class PgCallbacksIntegrationTest {
             }).compose(ignored -> PgLocalStateStore.open(vertx, stateDirectory, config.nodeId()))
             .onSuccess(opened -> context.verify(() -> {
                 store = opened;
-                process = new PgCtlProcessControl(runner, POSTGRES.prefix(), PgSupervisedContainer.PG_CTL, dataDirectory,
-                    POSTGRES.logFile(dataDirectory), COMMAND_TIMEOUT);
+                process = control(PgSupervisedContainer.PG_CTL);
                 gate = new PgHbaAdmissionGate(vertx, runner, POSTGRES.prefix(), PgSupervisedContainer.PG_CTL, "psql",
                     dataDirectory, POSTGRES.openHba(dataDirectory), POSTGRES.closedHba(dataDirectory), COMMAND_TIMEOUT);
-                monitor = monitorWith(callbacks);
+                monitor = monitorWith(callbacks, process);
                 context.completeNow();
             })).onFailure(context::failNow);
     }
@@ -179,6 +181,113 @@ class PgCallbacksIntegrationTest {
                 .compose(ignored -> monitor.demote(held, "test demotion")))
             .compose(ignored -> callbacks.drained())
             .onSuccess(ignored -> context.verify(() -> {
+                assertEquals(List.of("on_start primary callback-tests", "on_stop stopped callback-tests"), lines());
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    @Test
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgPrimaryElector",
+        message = "Coordinator operation failed",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgLeaseProtocolException.class)
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgFailoverMonitor",
+        message = "Demoting local PostgreSQL on node pg-node-1: Lease renewal failed",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgLeaseProtocolException.class)
+    void aFailedRenewalFiresOnStopAfterAConfirmedStop(VertxTestContext context) {
+        loseLease(monitor).compose(failure -> {
+            assertEquals(0, failure.getSuppressed().length, "Demotion failed");
+            return process.status();
+        }).compose(status -> {
+            assertEquals(PgProcessState.STOPPED, status);
+            return callbacks.drained();
+        }).onSuccess(ignored -> context.verify(() -> {
+            assertEquals(List.of("on_start primary callback-tests", "on_stop stopped callback-tests"), lines());
+            context.completeNow();
+        })).onFailure(context::failNow);
+    }
+
+    @Test
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgPrimaryElector",
+        message = "Coordinator operation failed",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgLeaseProtocolException.class)
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgFailoverMonitor",
+        message = "Demoting local PostgreSQL on node pg-node-1: Lease renewal failed",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgLeaseProtocolException.class)
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgFailoverMonitor",
+        message = "Local writer stop is unconfirmed on node pg-node-1",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgProcessControlException.class)
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgFailoverMonitor",
+        message = "Local supervision operation failed on node pg-node-1",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgProcessControlException.class)
+    void aFailedRenewalFiresNoOnStopWhenTheWriterKeepsRunning(VertxTestContext context) {
+        var broken = monitorWith(callbacks, control("/nonexistent/pg_ctl"));
+        loseLease(broken).compose(failure -> {
+            assertEquals(1, failure.getSuppressed().length);
+            assertInstanceOf(PgProcessControlException.class, failure.getSuppressed()[0]);
+            return process.status();
+        }).compose(status -> {
+            assertEquals(PgProcessState.RUNNING, status);
+            return callbacks.drained();
+        }).onSuccess(ignored -> context.verify(() -> {
+            assertEquals(List.of("on_start primary callback-tests"), lines());
+            context.completeNow();
+        })).onFailure(context::failNow);
+    }
+
+    @Test
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgDeviceWatchdog",
+        message = "Watchdog operation failed: keepalive",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgWatchdogException.class)
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgFailoverMonitor",
+        message = "Demoting local PostgreSQL on node pg-node-1: Watchdog keepalive failed",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgWatchdogException.class)
+    void aFailedKeepaliveFiresOnStopAfterAConfirmedStop(VertxTestContext context) throws IOException {
+        // The adapter writes to a regular file so this test never arms the host's watchdog.
+        Path device = Files.createFile(stateDirectory.resolve("watchdog"));
+        Path timeout = Files.writeString(stateDirectory.resolve("timeout"), "15\n");
+        var watchdog = new PgDeviceWatchdog(vertx, device, timeout);
+        var required = new PgNodeConfig(config.clusterId(), config.incarnation(), config.nodeId(), MEMBERS,
+            config.leaseTtl(), config.loopInterval(), config.requestTimeout(), config.stopTimeout(), PgWatchdogMode.REQUIRED);
+        var owner = new PgPrimaryElector(required,
+            new ConsulLeaseCoordinator(vertx, required, endpoint(), "consul-1", TOKEN));
+        var supervised = monitorWith(callbacks, process, required, owner, watchdog);
+        owner.createInitialIntent(initialIntent()).compose(supervised::startPrimary)
+            .compose(ignored -> supervised.renew())
+            .compose(renewed -> {
+                assertTrue(owner.holds(renewed));
+                // Leave Consul available. Only the watchdog loses its active channel.
+                return watchdog.disarm();
+            })
+            .compose(ignored -> supervised.renew().transform(renewal -> {
+                assertTrue(renewal.failed(), "The monitor accepted a failed keepalive");
+                assertInstanceOf(PgWatchdogException.class, renewal.cause());
+                assertEquals(0, renewal.cause().getSuppressed().length, "Demotion failed");
+                assertFalse(owner.hasFreshOwnership());
+                return process.status();
+            }))
+            .compose(status -> {
+                assertEquals(PgProcessState.STOPPED, status);
+                return callbacks.drained();
+            })
+            .transform(TestCleanup.cleanup(watchdog::disarm, owner::close))
+            .onSuccess(ignored -> context.verify(() -> {
+                assertArrayEquals(new byte[] {0, 'V'}, Files.readAllBytes(device));
                 assertEquals(List.of("on_start primary callback-tests", "on_stop stopped callback-tests"), lines());
                 context.completeNow();
             })).onFailure(context::failNow);
@@ -277,7 +386,7 @@ class PgCallbacksIntegrationTest {
         // The on_start command blocks until the runner kills it at its 5-second timeout. The start completes first.
         callbacks = new PgCallbacks(runner, Map.of(PgCallbacks.Event.ON_START, List.of(JAVA, block.toString())),
             Duration.ofSeconds(5), config.clusterId());
-        var hanging = monitorWith(callbacks);
+        var hanging = monitorWith(callbacks, process);
         hanging.startStandby().compose(ignored -> {
             assertFalse(callbacks.drained().isComplete(), "The start waited for its callback");
             // The test ends after the callback's timeout, so that its ERROR line falls inside this test.
@@ -311,10 +420,36 @@ class PgCallbacksIntegrationTest {
             .transform(TestCleanup.cleanup(history::close));
     }
 
-    private PgFailoverMonitor monitorWith(PgCallbacks commands) {
+    /** Renew once with the monitor that will attempt the stop, then remove its control record in Consul. */
+    private Future<PgLeaseProtocolException> loseLease(PgFailoverMonitor renewing) {
+        return elector.createInitialIntent(initialIntent()).compose(held -> monitor.startPrimary(held))
+            .compose(ignored -> renewing.renew())
+            .compose(renewed -> admin.deleteAbs(endpoint() + "/v1/kv/" + config.controlName()).timeout(2000).send())
+            .compose(response -> {
+                assertEquals(200, response.statusCode());
+                assertEquals("true", response.bodyAsString());
+                return renewing.renew().transform(renewal -> {
+                    assertTrue(renewal.failed(), "Renewal succeeded after the record was removed");
+                    assertFalse(elector.hasFreshOwnership());
+                    return Future.succeededFuture(assertInstanceOf(PgLeaseProtocolException.class, renewal.cause()));
+                });
+            });
+    }
+
+    private PgProcessControl control(String pgCtl) {
+        return new PgCtlProcessControl(runner, POSTGRES.prefix(), pgCtl, dataDirectory,
+            POSTGRES.logFile(dataDirectory), COMMAND_TIMEOUT);
+    }
+
+    private PgFailoverMonitor monitorWith(PgCallbacks commands, PgProcessControl control) {
         var watchdog = new PgDeviceWatchdog(vertx, stateDirectory.resolve("no-watchdog"),
             stateDirectory.resolve("no-watchdog-timeout"));
-        return PgFailoverMonitor.builder().config(config).elector(elector).store(store).process(process).gate(gate)
+        return monitorWith(commands, control, config, elector, watchdog);
+    }
+
+    private PgFailoverMonitor monitorWith(PgCallbacks commands, PgProcessControl control, PgNodeConfig node,
+                                          PgPrimaryElector owner, PgDeviceWatchdog watchdog) {
+        return PgFailoverMonitor.builder().config(node).elector(owner).store(store).process(control).gate(gate)
             .watchdog(watchdog)
             .durability(new PgSqlDurabilityControl(vertx, runner, POSTGRES.prefix(), PgSupervisedContainer.PG_CTL, "psql",
                 dataDirectory, COMMAND_TIMEOUT))
@@ -349,10 +484,13 @@ class PgCallbacksIntegrationTest {
     }
 
     private Future<Void> waitForLeader(long deadline) {
-        return admin.getAbs(endpoint() + "/v1/status/leader").timeout(1000).send().compose(response -> {
-            if (response.statusCode() == 200 && response.bodyAsString().length() > 2) return Future.succeededFuture();
-            if (System.nanoTime() >= deadline) return Future.failedFuture(new AssertionError("Consul has no leader"));
-            return vertx.timer(100).compose(ignored -> waitForLeader(deadline));
-        });
+        return AsyncLoop.repeatWhile(() -> admin.getAbs(endpoint() + "/v1/status/leader").timeout(1000).send()
+            .compose(response -> {
+                if (response.statusCode() == 200 && response.bodyAsString().length() > 2) {
+                    return Future.succeededFuture(false);
+                }
+                if (System.nanoTime() >= deadline) return Future.failedFuture(new AssertionError("Consul has no leader"));
+                return vertx.timer(100).map(true);
+            }));
     }
 }
