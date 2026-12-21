@@ -9,6 +9,7 @@ import dev.mars.peegeeq.test.categories.TestCategories;
 import io.vertx.core.Future;
 import io.vertx.core.json.JsonObject;
 import io.vertx.junit5.VertxTestContext;
+import io.vertx.pgclient.PgException;
 import io.vertx.sqlclient.Tuple;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -34,7 +35,7 @@ import static org.junit.jupiter.api.Assertions.*;
  * Integration tests for {@link PartitionedFetcher}.
  *
  * <p>Tests message fetching per-partition in offset order, batch limiting,
- * generation fencing, SKIP LOCKED concurrent safety, pending offset tracking,
+ * generation fencing, ordered delivery under contention, pending offset tracking,
  * and crash recovery semantics against a real PostgreSQL instance.</p>
  *
  * @author Mark Andrew Ray-Smith Cityline Ltd
@@ -80,13 +81,7 @@ public class PartitionedFetcherIntegrationTest extends BaseIntegrationTest {
         fetcher = new PartitionedFetcher(connectionManager, "peegeeq-main");
         offsetManager = new PartitionedOffsetManager(connectionManager, "peegeeq-main");
 
-        // Clean up test data from prior runs
-        cleanupTestData()
-                .onSuccess(v -> {
-                    logger.info("PartitionedFetcher test setup complete");
-                    testContext.completeNow();
-                })
-                .onFailure(testContext::failNow);
+        testContext.completeNow();
     }
 
     @AfterEach
@@ -304,7 +299,7 @@ public class PartitionedFetcherIntegrationTest extends BaseIntegrationTest {
                 .compose(lastFetchedId -> offsetManager.getOffset(topic, groupName, partition)
                         .map(opt -> {
                             assertTrue(opt.isPresent(), "Offset row must exist");
-                            PartitionOffset offset = opt.get();
+                            PartitionOffset offset = opt.orElseThrow();
                             assertNotNull(offset.pendingOffset(), "pending_offset must be set");
                             assertEquals(lastFetchedId, offset.pendingOffset(),
                                     "pending_offset must equal last fetched id");
@@ -349,75 +344,64 @@ public class PartitionedFetcherIntegrationTest extends BaseIntegrationTest {
     }
 
     // ========================================================================
-    // Test 3.8: SKIP LOCKED Prevents Double Delivery
-    // Manually lock some rows in one transaction, then fetch in another 
-    // fetcher skips the locked rows.
+    // A skip in the middle of a batch must not allow a commit past the lock.
     // ========================================================================
 
     @Test
-    public void testFetch_skipLockedPreventsDoubleDelivery(VertxTestContext testContext) {
-        logger.info("=== TEST: testFetch_skipLockedPreventsDoubleDelivery STARTED ===");
+    void lockedFirstRowDefersTheBatch(VertxTestContext testContext) {
+        verifyLockedRow(testContext, "part-A", 0);
+    }
 
-        String topic = "test-skiplock-" + UUID.randomUUID().toString().substring(0, 8);
-        String groupName = "group1";
-        String partition = "part-A";
-        int generation = 1;
+    @Test
+    void lockedMiddleRowAllowsOnlyTheEarlierDefaultPartitionRows(VertxTestContext testContext) {
+        verifyLockedRow(testContext, "__default__", 2);
+    }
 
+    private void verifyLockedRow(VertxTestContext testContext, String partition, int lockedIndex) {
+        String topic = "test-lock-" + UUID.randomUUID();
+        String group = "billing";
         createTopic(topic)
-                .compose(v -> createSubscription(topic, groupName))
-                .compose(v -> insertMessages(topic, partition, 10))
-                .compose(ids -> offsetManager.initializeOffset(topic, groupName, partition, generation)
-                        .map(o -> ids))
-                .compose(ids -> {
-                    // Manually open a transaction and lock the first 5 rows
-                    // (simulating another consumer's in-flight fetch)
-                    return connectionManager.withTransaction("peegeeq-main", lockConn -> {
-                        String lockSql = """
-                            SELECT o.id FROM outbox o
-                            WHERE o.topic = $1
-                              AND o.status IN ('PENDING', 'PROCESSING')
-                              AND o.message_group = $2
-                            ORDER BY o.id ASC
-                            LIMIT 5
-                            FOR UPDATE SKIP LOCKED
-                            """;
-                        return lockConn.preparedQuery(lockSql)
-                                .execute(Tuple.of(topic, partition))
-                                .compose(lockedRows -> {
-                                    Set<Long> lockedIds = new HashSet<>();
-                                    for (var row : lockedRows) {
-                                        lockedIds.add(row.getLong("id"));
+                .compose(v -> createSubscription(topic, group))
+                .compose(v -> offsetManager.initializeOffset(topic, group, partition, 1))
+                .compose(v -> "__default__".equals(partition)
+                        ? insertMessagesNullGroup(topic, 5) : insertMessages(topic, partition, 5))
+                .compose(ids -> connectionManager.withTransaction("peegeeq-main", conn ->
+                        conn.preparedQuery("SELECT id FROM outbox WHERE topic = $1 AND id = $2 FOR UPDATE")
+                                .execute(Tuple.of(topic, ids.get(lockedIndex)))
+                                .compose(rows -> {
+                                    assertEquals(1, rows.size());
+                                    return fetcher.fetch(topic, group, partition, 5, 1);
+                                })
+                                .compose(batch -> {
+                                    assertEquals(ids.subList(0, lockedIndex), messageIds(batch));
+                                    return offsetManager.getOffset(topic, group, partition);
+                                })
+                                .compose(state -> {
+                                    PartitionOffset offset = state.orElseThrow();
+                                    assertEquals(0L, offset.committedOffset());
+                                    if (lockedIndex == 0) {
+                                        assertNull(offset.pendingOffset());
+                                        return Future.succeededFuture(ids);
                                     }
-                                    assertEquals(5, lockedIds.size(), "Must have locked 5 rows");
-
-                                    // Now fetch via the fetcher it runs in its OWN transaction.
-                                    // BUT we're inside lockConn's transaction which holds the locks.
-                                    // The fetcher will open a new connection/transaction and
-                                    // SKIP the locked rows.
-                                    return fetcher.fetch(topic, groupName, partition, 10, generation)
-                                            .map(messages -> {
-                                                // Fetcher should get the OTHER 5 rows (not the locked ones)
-                                                assertEquals(5, messages.size(),
-                                                        "Fetcher must get exactly 5 unlocked messages");
-
-                                                Set<Long> fetchedIds = messages.stream()
-                                                        .map(OutboxMessage::getId)
-                                                        .collect(Collectors.toSet());
-
-                                                // No overlap between locked and fetched
-                                                Set<Long> intersection = new HashSet<>(lockedIds);
-                                                intersection.retainAll(fetchedIds);
-                                                assertTrue(intersection.isEmpty(),
-                                                        "Fetched messages must not overlap with locked rows: " + intersection);
-
-                                                return (Void) null;
+                                    long last = ids.get(lockedIndex - 1);
+                                    assertEquals(last, offset.pendingOffset());
+                                    return offsetManager.commitOffset(topic, group, partition, last, 1)
+                                            .map(committed -> {
+                                                assertTrue(committed);
+                                                return ids;
                                             });
-                                });
-                    });
-                })
+                                })))
+                .compose(ids -> fetcher.fetch(topic, group, partition, 5, 1)
+                        .map(batch -> {
+                            assertEquals(ids.subList(lockedIndex, ids.size()), messageIds(batch));
+                            return (Void) null;
+                        }))
                 .onSuccess(v -> testContext.completeNow())
                 .onFailure(testContext::failNow);
-        logger.info("=== TEST: testFetch_skipLockedPreventsDoubleDelivery COMPLETED ===");
+    }
+
+    private List<Long> messageIds(List<OutboxMessage> messages) {
+        return messages.stream().map(OutboxMessage::getId).toList();
     }
 
     // ========================================================================
@@ -575,7 +559,7 @@ public class PartitionedFetcherIntegrationTest extends BaseIntegrationTest {
                 .compose(ids -> offsetManager.bumpGeneration(topic, groupName, partition))
                 .compose(newGenOpt -> {
                     assertTrue(newGenOpt.isPresent(), "Generation must bump");
-                    int gen2 = newGenOpt.get();
+                    int gen2 = newGenOpt.orElseThrow();
                     // Consumer B fetches with new generation
                     return fetcher.fetch(topic, groupName, partition, 10, gen2);
                 })
@@ -620,7 +604,7 @@ public class PartitionedFetcherIntegrationTest extends BaseIntegrationTest {
                 .compose(lastIdA -> offsetManager.bumpGeneration(topic, groupName, partition)
                         .map(newGenOpt -> {
                             assertTrue(newGenOpt.isPresent(), "Generation must bump");
-                            return new long[]{lastIdA, newGenOpt.get()};
+                            return new long[]{lastIdA, newGenOpt.orElseThrow()};
                         }))
                 .compose(pair -> {
                     long lastIdA = pair[0];
@@ -716,74 +700,119 @@ public class PartitionedFetcherIntegrationTest extends BaseIntegrationTest {
     }
 
     // ========================================================================
-    // Test 3.15: Concurrent Fetch on Same Partition No Overlap
-    // Rows locked by held-open transaction are skipped by fetcher.
-    // Combined fetched sets cover the full range with zero intersection.
+    // An earlier sequence value may still belong to an uncommitted transaction.
     // ========================================================================
 
     @Test
-    public void testConcurrentFetchOnSamePartition_noOverlap(VertxTestContext testContext) {
-        logger.info("=== TEST: testConcurrentFetchOnSamePartition_noOverlap STARTED ===");
+    void lateCommitIsDeliveredInOrderToBothGroups(VertxTestContext testContext) {
+        verifyConcurrentInserts(testContext, "part-A", false);
+    }
 
-        String topic = "test-nooverlap-" + UUID.randomUUID().toString().substring(0, 8);
-        String groupName = "group1";
-        String partition = "part-A";
-        int generation = 1;
+    @Test
+    void rollbackLeavesAGapThatDoesNotBlockTheDefaultPartition(VertxTestContext testContext) {
+        verifyConcurrentInserts(testContext, "__default__", true);
+    }
 
+    private void verifyConcurrentInserts(VertxTestContext testContext, String partition, boolean rollback) {
+        String topic = "test-commit-" + UUID.randomUUID();
+        String key = "__default__".equals(partition) ? null : partition;
+        String first = "billing";
+        String second = "shipping";
+        String insert = """
+                INSERT INTO outbox (topic, payload, message_group)
+                VALUES ($1, '{}'::jsonb, $2) RETURNING id
+                """;
         createTopic(topic)
-                .compose(v -> createSubscription(topic, groupName))
-                .compose(v -> insertMessages(topic, partition, 20))
-                .compose(ids -> offsetManager.initializeOffset(topic, groupName, partition, generation)
-                        .map(o -> ids))
-                .compose(ids -> {
-                    // Hold 10 rows locked in a transaction
-                    return connectionManager.withTransaction("peegeeq-main", lockConn -> {
-                        String lockSql = """
-                            SELECT o.id FROM outbox o
-                            WHERE o.topic = $1
-                              AND o.status IN ('PENDING', 'PROCESSING')
-                              AND o.message_group = $2
-                            ORDER BY o.id ASC
-                            LIMIT 10
-                            FOR UPDATE SKIP LOCKED
-                            """;
-                        return lockConn.preparedQuery(lockSql)
-                                .execute(Tuple.of(topic, partition))
-                                .compose(lockedRows -> {
-                                    Set<Long> lockedIds = new HashSet<>();
-                                    for (var row : lockedRows) {
-                                        lockedIds.add(row.getLong("id"));
-                                    }
-                                    assertEquals(10, lockedIds.size(), "Must lock 10 rows");
-
-                                    // Fetcher sees remaining 10 unlocked rows
-                                    return fetcher.fetch(topic, groupName, partition, 20, generation)
-                                            .map(messages -> {
-                                                assertEquals(10, messages.size(),
-                                                        "Fetcher must skip locked rows, getting other 10");
-                                                Set<Long> fetchedIds = messages.stream()
-                                                        .map(OutboxMessage::getId)
-                                                        .collect(Collectors.toSet());
-
-                                                // Zero intersection
-                                                Set<Long> overlap = new HashSet<>(lockedIds);
-                                                overlap.retainAll(fetchedIds);
-                                                assertTrue(overlap.isEmpty(),
-                                                        "Zero overlap between locked and fetched: " + overlap);
-
-                                                // Combined covers all 20
-                                                Set<Long> combined = new HashSet<>(lockedIds);
-                                                combined.addAll(fetchedIds);
-                                                assertEquals(20, combined.size(),
-                                                        "Combined must cover all 20 messages");
-                                                return (Void) null;
-                                            });
-                                });
-                    });
-                })
+                .compose(v -> createSubscription(topic, first))
+                .compose(v -> createSubscription(topic, second))
+                .compose(v -> offsetManager.initializeOffset(topic, first, partition, 1))
+                .compose(v -> offsetManager.initializeOffset(topic, second, partition, 1))
+                .compose(v -> connectionManager.withTransaction("peegeeq-main", writer ->
+                        writer.query("SAVEPOINT before_insert").execute()
+                                .compose(x -> writer.preparedQuery(insert).execute(Tuple.of(topic, key)))
+                                .compose(rows -> {
+                                    long earlier = rows.iterator().next().getLong("id");
+                                    return insertOutboxMessage(topic, key).map(later -> List.of(earlier, later));
+                                })
+                                .compose(ids -> fetcher.fetch(topic, first, partition, 10, 1)
+                                        .compose(batch -> {
+                                            assertTrue(batch.isEmpty(), "Cannot commit past the earlier insert");
+                                            return fetcher.fetch(topic, first, partition, 10, 1);
+                                        })
+                                        .compose(batch -> {
+                                            assertTrue(batch.isEmpty(), "A second poll must still respect the writer");
+                                            return offsetManager.getOffset(topic, first, partition);
+                                        })
+                                        .compose(state -> {
+                                            assertEquals(0L, state.orElseThrow().committedOffset());
+                                            assertNull(state.orElseThrow().pendingOffset());
+                                            return rollback
+                                                    ? writer.query("ROLLBACK TO SAVEPOINT before_insert").execute()
+                                                            .map(List.of(ids.get(1)))
+                                                    : Future.succeededFuture(ids);
+                                        }))))
+                // A newer writer must not starve delivery of the previous range.
+                .compose(ids -> connectionManager.withTransaction("peegeeq-main", writer ->
+                        writer.preparedQuery(insert).execute(Tuple.of(topic, key))
+                                .compose(rows -> {
+                                    assertTrue(rows.iterator().next().getLong("id") > ids.get(ids.size() - 1));
+                                    return fetcher.fetch(topic, first, partition, 10, 1);
+                                })
+                                .compose(batch -> {
+                                    assertEquals(ids, messageIds(batch));
+                                    return offsetManager.commitOffset(topic, first, partition, ids.get(ids.size() - 1), 1);
+                                })
+                                .compose(committed -> {
+                                    assertTrue(committed);
+                                    return fetcher.fetch(topic, second, partition, 10, 1);
+                                })
+                                .map(batch -> {
+                                    assertEquals(ids, messageIds(batch), "Both groups can read the settled range");
+                                    return ids;
+                                })))
+                .compose(ids -> fetcher.fetch(topic, second, partition, 10, 1)
+                        .compose(batch -> {
+                            assertEquals(ids.size() + 1, batch.size());
+                            assertEquals(ids, messageIds(batch).subList(0, ids.size()));
+                            long last = batch.get(batch.size() - 1).getId();
+                            return fetcher.fetch(topic, first, partition, 10, 1).map(rest -> {
+                                assertEquals(List.of(last), messageIds(rest));
+                                return (Void) null;
+                            });
+                        }))
                 .onSuccess(v -> testContext.completeNow())
                 .onFailure(testContext::failNow);
-        logger.info("=== TEST: testConcurrentFetchOnSamePartition_noOverlap COMPLETED ===");
+    }
+
+    @Test
+    void rejectedBatchQueryLeavesBothOffsetsUnchanged(VertxTestContext testContext) {
+        String topic = "test-rejected-" + UUID.randomUUID();
+        createTopic(topic)
+                .compose(v -> createSubscription(topic, "billing"))
+                .compose(v -> offsetManager.initializeOffset(topic, "billing", "A", 1))
+                .compose(v -> insertOutboxMessage(topic, "A"))
+                .compose(id -> fetcher.fetch(topic, "billing", "A", -1, 1)
+                        .transform(result -> {
+                            PgException error = assertInstanceOf(PgException.class, result.cause());
+                            assertEquals("2201W", error.getSqlState());
+                            return offsetManager.getOffset(topic, "billing", "A");
+                        }))
+                .onSuccess(state -> testContext.verify(() -> {
+                    assertEquals(0L, state.orElseThrow().committedOffset());
+                    assertNull(state.orElseThrow().pendingOffset());
+                    testContext.completeNow();
+                }))
+                .onFailure(testContext::failNow);
+    }
+
+    @Test
+    void missingPoolFailsTheFetch(VertxTestContext testContext) {
+        new PartitionedFetcher(connectionManager, "missing-pool").fetch("topic", "group", "A", 5, 1)
+                .onSuccess(batch -> testContext.failNow("Expected the missing pool to fail the fetch"))
+                .onFailure(error -> testContext.verify(() -> {
+                    assertInstanceOf(IllegalStateException.class, error);
+                    testContext.completeNow();
+                }));
     }
 
     // ========================================================================
@@ -822,7 +851,7 @@ public class PartitionedFetcherIntegrationTest extends BaseIntegrationTest {
                 .compose(ids -> offsetManager.getOffset(topic, groupName, partition)
                         .map(opt -> {
                             assertTrue(opt.isPresent());
-                            assertNotNull(opt.get().pendingOffset(),
+                            assertNotNull(opt.orElseThrow().pendingOffset(),
                                     "pending_offset must be set after A's fetch");
                             return ids;
                         }))
@@ -830,7 +859,7 @@ public class PartitionedFetcherIntegrationTest extends BaseIntegrationTest {
                 .compose(ids -> offsetManager.bumpGeneration(topic, groupName, partition)
                         .map(newGenOpt -> {
                             assertTrue(newGenOpt.isPresent());
-                            return new Object[]{ids, newGenOpt.get()};
+                            return new Object[]{ids, newGenOpt.orElseThrow()};
                         }))
                 .compose(pair -> {
                     @SuppressWarnings("unchecked")
@@ -841,9 +870,9 @@ public class PartitionedFetcherIntegrationTest extends BaseIntegrationTest {
                     return offsetManager.getOffset(topic, groupName, partition)
                             .compose(opt -> {
                                 assertTrue(opt.isPresent());
-                                assertNull(opt.get().pendingOffset(),
+                                assertNull(opt.orElseThrow().pendingOffset(),
                                         "pending_offset must be cleared by bumpGeneration");
-                                assertEquals(ids.get(4).longValue(), opt.get().committedOffset(),
+                                assertEquals(ids.get(4).longValue(), opt.orElseThrow().committedOffset(),
                                         "committed_offset must remain at 5th message id");
 
                                 // Consumer B fetches with gen=2 must start from committed offset
@@ -908,7 +937,7 @@ public class PartitionedFetcherIntegrationTest extends BaseIntegrationTest {
             """;
         JsonObject payload = new JsonObject().put("test", "data");
         OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
-        return connectionManager.withConnection("peegeeq-main", connection ->
+        return connectionManager.withTransaction("peegeeq-main", connection ->
                 connection.preparedQuery(sql)
                         .execute(Tuple.of(topic, payload, messageGroup, now))
                         .map(rows -> rows.iterator().next().getLong("id"))
@@ -927,7 +956,7 @@ public class PartitionedFetcherIntegrationTest extends BaseIntegrationTest {
             """;
         JsonObject payload = new JsonObject().put("test", "null-group");
         OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
-        return connectionManager.withConnection("peegeeq-main", connection ->
+        return connectionManager.withTransaction("peegeeq-main", connection ->
                 connection.preparedQuery(sql)
                         .execute(Tuple.of(topic, payload, now))
                         .map(rows -> rows.iterator().next().getLong("id"))
@@ -946,23 +975,10 @@ public class PartitionedFetcherIntegrationTest extends BaseIntegrationTest {
             """;
         JsonObject payload = new JsonObject().put("test", "data");
         OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
-        return connectionManager.withConnection("peegeeq-main", connection ->
+        return connectionManager.withTransaction("peegeeq-main", connection ->
                 connection.preparedQuery(sql)
                         .execute(Tuple.of(topic, payload, status, messageGroup, now))
                         .map(rows -> rows.iterator().next().getLong("id"))
-        );
-    }
-
-    // ========================================================================
-    // Helper: Clean up test data
-    // ========================================================================
-
-    private Future<Void> cleanupTestData() {
-        return connectionManager.withConnection("peegeeq-main", connection ->
-                connection.preparedQuery("DELETE FROM outbox_partition_assignments WHERE topic LIKE 'test-%'")
-                        .execute()
-                        .compose(v -> connection.preparedQuery("DELETE FROM outbox_partition_offsets WHERE topic LIKE 'test-%'").execute())
-                        .map(rows -> (Void) null)
         );
     }
 
@@ -976,7 +992,7 @@ public class PartitionedFetcherIntegrationTest extends BaseIntegrationTest {
             VALUES ($1, 'PUB_SUB', 'OFFSET_WATERMARK')
             ON CONFLICT (topic) DO NOTHING
             """;
-        return connectionManager.withConnection("peegeeq-main", connection ->
+        return connectionManager.withTransaction("peegeeq-main", connection ->
                 connection.preparedQuery(sql)
                         .execute(Tuple.of(topic))
                         .map(rows -> (Void) null)
@@ -993,19 +1009,11 @@ public class PartitionedFetcherIntegrationTest extends BaseIntegrationTest {
             VALUES ($1, $2, 'ACTIVE')
             ON CONFLICT (topic, group_name) DO NOTHING
             """;
-        return connectionManager.withConnection("peegeeq-main", connection ->
+        return connectionManager.withTransaction("peegeeq-main", connection ->
                 connection.preparedQuery(sql)
                         .execute(Tuple.of(topic, groupName))
                         .map(rows -> (Void) null)
         );
     }
 
-    // ========================================================================
-    // Helper: Get pending offset from offsets table
-    // ========================================================================
-
-    private Future<Optional<Long>> getPendingOffset(String topic, String groupName, String partitionKey) {
-        return offsetManager.getOffset(topic, groupName, partitionKey)
-                .map(opt -> opt.map(PartitionOffset::pendingOffset));
-    }
 }
