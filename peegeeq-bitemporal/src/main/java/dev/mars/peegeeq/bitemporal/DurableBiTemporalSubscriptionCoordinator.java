@@ -3,6 +3,7 @@ package dev.mars.peegeeq.bitemporal;
 import dev.mars.peegeeq.api.BiTemporalEvent;
 import dev.mars.peegeeq.api.EventStore;
 import dev.mars.peegeeq.api.EventStoreFactory;
+import dev.mars.peegeeq.api.async.AsyncLoop;
 import dev.mars.peegeeq.api.messaging.MessageHandler;
 import dev.mars.peegeeq.api.messaging.SimpleMessage;
 import dev.mars.peegeeq.api.messaging.SubscriptionOptions;
@@ -215,7 +216,7 @@ public final class DurableBiTemporalSubscriptionCoordinator implements BiTempora
             MessageHandler<BiTemporalEvent<T>> handler, int batchSize) {
         return find(pool, key, false).compose(info -> info.isActive()
             ? withLease(key, lease -> pool.withTransaction(connection -> stableMaximumId(connection, key))
-                .compose(boundary -> replayPage(key, events, handler, batchSize, boundary, lease)))
+                .compose(boundary -> replayPages(key, events, handler, batchSize, boundary, lease)))
                 .transform(result -> result.cause() instanceof LeaseOwnedException ? Future.succeededFuture()
                     : result.failed() ? Future.failedFuture(result.cause()) : Future.succeededFuture())
             : Future.succeededFuture());
@@ -233,7 +234,7 @@ public final class DurableBiTemporalSubscriptionCoordinator implements BiTempora
             }
             EventStore<T> events = eventStoreFactory.createEventStore(payloadType, table);
             return withLease(key, lease -> pool.withTransaction(connection -> stableMaximumId(connection, key))
-                .compose(boundary -> replayPage(key, events, handler, batchSize, boundary, lease)))
+                .compose(boundary -> replayPages(key, events, handler, batchSize, boundary, lease)))
                 .transform(result -> events.close().transform(closed -> {
                     if (result.failed()) {
                         if (closed.failed()) result.cause().addSuppressed(closed.cause());
@@ -244,7 +245,22 @@ public final class DurableBiTemporalSubscriptionCoordinator implements BiTempora
         });
     }
 
-    private <T> Future<Void> replayPage(SubscriptionKey key, EventStore<T> events,
+    /**
+     * Replays every page up to the boundary. The number of pages is the backlog divided by the batch
+     * size and has no bound, so the pages run through {@link AsyncLoop}, which completes one Future for
+     * the whole replay. A replay that returned each page's Future from the one before it nested three
+     * Futures per page; when the last page finished, the completion passed back through all of them
+     * in one call on one thread. About 2,700 nested Futures overflowed a 1 MB event-loop stack (D47,
+     * D50): the replay's Future then never completed, its lease was never released, and nothing was
+     * logged.
+     */
+    private <T> Future<Void> replayPages(SubscriptionKey key, EventStore<T> events,
+            MessageHandler<BiTemporalEvent<T>> handler, int batchSize, long boundary, Lease lease) {
+        return AsyncLoop.repeatWhile(() -> replayPage(key, events, handler, batchSize, boundary, lease));
+    }
+
+    /** Replays one page; the Future answers whether the page was full, so that another may follow. */
+    private <T> Future<Boolean> replayPage(SubscriptionKey key, EventStore<T> events,
             MessageHandler<BiTemporalEvent<T>> handler, int batchSize, long boundary, Lease lease) {
         return find(pool, key, false).compose(info -> {
             if (!info.isActive()) return Future.failedFuture(new IllegalStateException("Subscription is not active"));
@@ -269,8 +285,7 @@ public final class DurableBiTemporalSubscriptionCoordinator implements BiTempora
                                 writeCursor(connection, key, row.getLong("id"), false, lease)));
                         });
                     }
-                    return batch.compose(v -> rows.size() == batchSize
-                        ? replayPage(key, events, handler, batchSize, boundary, lease) : Future.succeededFuture());
+                    return batch.map(v -> rows.size() == batchSize);
                 });
         });
     }
