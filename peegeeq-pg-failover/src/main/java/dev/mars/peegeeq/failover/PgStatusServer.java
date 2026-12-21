@@ -96,7 +96,8 @@ public final class PgStatusServer {
         return server.actualPort();
     }
 
-    private void handle(HttpServerRequest request) {
+    /** Shared by the local listener and the authenticated read listener. */
+    void handle(HttpServerRequest request) {
         String path = request.path();
         if (!ROUTES.contains(path)) {
             respond(request, 404, new JsonObject().put("error", "No such status endpoint: " + path));
@@ -214,19 +215,23 @@ public final class PgStatusServer {
         Future<Optional<PgWriterGrant>> grant = store.grant();
         Future<Optional<PgQuarantine>> quarantine = store.quarantine();
         Future<Optional<PgScheduledRestart>> scheduled = store.scheduledRestart();
-        return Future.join(state, settings, grant, quarantine, scheduled).transform(ignored -> {
+        Future<Boolean> history = store.hasLocalHistory();
+        return Future.join(state, settings, grant, quarantine, scheduled, history).transform(ignored -> {
             JsonArray failed = new JsonArray();
             addFailure(failed, "process", state);
             addFailure(failed, "settings", settings);
             addFailure(failed, "grant", grant);
             addFailure(failed, "quarantine", quarantine);
             addFailure(failed, "scheduledRestart", scheduled);
+            addFailure(failed, "hasLocalHistory", history);
             if (!failed.isEmpty()) return Future.failedFuture(new Unavailable(failed));
             PgMemberTags tags = config.tagsOf(config.nodeId());
             JsonObject node = new JsonObject()
                 .put("clusterId", config.clusterId())
                 .put("incarnation", config.incarnation())
                 .put("nodeId", config.nodeId())
+                .put("memberNodeIds", new JsonArray(config.memberNodeIds()))
+                .put("hasLocalHistory", history.result())
                 .put("state", state.result() == PgProcessState.RUNNING ? "running" : "stopped")
                 .put("watchdogMode", config.watchdogMode().name())
                 .put("tags", tagsJson(tags))
