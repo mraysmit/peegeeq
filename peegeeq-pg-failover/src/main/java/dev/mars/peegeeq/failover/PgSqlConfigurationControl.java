@@ -1,5 +1,6 @@
 package dev.mars.peegeeq.failover;
 
+import dev.mars.peegeeq.api.async.AsyncLoop;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.core.json.JsonArray;
@@ -122,7 +123,7 @@ public final class PgSqlConfigurationControl implements PgConfigurationControl {
                 // An invalid value cannot be told apart from a pending restart before the reload (check 8).
                 List<Object> refused = before.wholeFile();
                 if (!refused.isEmpty()) {
-                    throw new PgConfigurationException("The configuration files hold errors that PostgreSQL would "
+                    throw PgConfigurationException.rejected("The configuration files hold errors that PostgreSQL would "
                         + "reject, so no reload was sent: " + refused);
                 }
                 return null;
@@ -141,6 +142,19 @@ public final class PgSqlConfigurationControl implements PgConfigurationControl {
                         + "invalid values, which a restart would not start with: " + after.invalid());
                 }
                 return null;
+            });
+    }
+
+    @Override
+    public Future<String> verifiedManagedPath() {
+        return sql(deadline(), "select pg_has_role(current_user, 'pg_read_all_settings', 'USAGE') "
+            + "and has_table_privilege('pg_catalog.pg_file_settings', 'SELECT') "
+            + "and current_setting('data_directory') = '" + dataDirectory + "'").map(allowed -> {
+                if (!"t".equals(allowed)) {
+                    throw new PgConfigurationException("Applying parameters requires pg_read_all_settings, access to "
+                        + "pg_file_settings and the configured data directory");
+                }
+                return managedPath;
             });
     }
 
@@ -257,15 +271,17 @@ public final class PgSqlConfigurationControl implements PgConfigurationControl {
      * failure when another observation would not fit in the budget.
      */
     private Future<Void> awaitChange(long deadline, String before) {
-        long started = System.nanoTime();
-        return sql(deadline, LOAD_TIME).compose(current -> {
-            if (!current.equals(before)) return Future.<Void>succeededFuture();
-            long observation = System.nanoTime() - started;
-            if (deadline - System.nanoTime() < 2 * observation + TimeUnit.MILLISECONDS.toNanos(POLL_MILLIS)) {
-                return Future.<Void>failedFuture(new PgConfigurationException(
-                    "The configuration load time did not change within the budget after pg_ctl reload"));
-            }
-            return vertx.timer(POLL_MILLIS).compose(ignored -> awaitChange(deadline, before));
+        return AsyncLoop.repeatWhile(() -> {
+            long started = System.nanoTime();
+            return sql(deadline, LOAD_TIME).compose(current -> {
+                if (!current.equals(before)) return Future.succeededFuture(false);
+                long observation = System.nanoTime() - started;
+                if (deadline - System.nanoTime() < 2 * observation + TimeUnit.MILLISECONDS.toNanos(POLL_MILLIS)) {
+                    return Future.failedFuture(new PgConfigurationException(
+                        "The configuration load time did not change within the budget after pg_ctl reload"));
+                }
+                return vertx.timer(POLL_MILLIS).map(true);
+            });
         });
     }
 
