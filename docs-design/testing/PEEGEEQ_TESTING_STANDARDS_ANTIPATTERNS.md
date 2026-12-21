@@ -4,7 +4,7 @@
 
 **Last reconciled:** 2026-11-21 against commit 18c27376
 
-**Corrected:** 2026-11-21 against `18c27376`: six guard tests in `quality/`, not five; the `.eventually(` and deprecated `VertxTestContext` checks of `VertxAsyncForbiddenPatternsGuardTest`; two module guards.
+**Corrected:** 2026-11-21 against `18c27376`: six guard tests in `quality/`, not five; the `.eventually(` and deprecated `VertxTestContext` checks of `VertxAsyncForbiddenPatternsGuardTest`; two module guards. 2026-12-17: Form 4 of the timing rule polls through `AsyncLoop`, not a method that calls itself (defect D47); seventh guard, `RecursiveFutureLoopGuardTest`.
 
 > **This is a mandatory standards document.**
 > Every pattern listed here must be absent from all test code. There are no exceptions.
@@ -75,10 +75,10 @@ handler's closing brace and reports the next `completeNow()` in an `else` branch
 
 ## Enforcement: guard tests
 
-Six guard tests in
+Seven guard tests in
 `peegeeq-test-support/src/test/java/dev/mars/peegeeq/test/quality/` run under
 `@Tag(TestCategories.CORE)` on every `mvn test`. They need no database and no Testcontainers.
-Five scan source files. `VertxTeardownAfterFailureGuardTest` runs fixture tests instead.
+Six scan source files. `VertxTeardownAfterFailureGuardTest` runs fixture tests instead.
 
 | Guard class | What it rejects |
 |---|---|
@@ -88,6 +88,7 @@ Five scan source files. `VertxTeardownAfterFailureGuardTest` runs fixture tests 
 | `InvalidDurationLiteralGuardTest` | Millisecond-suffixed ISO-8601 duration literals that `Duration.parse` rejects, in Java sources, configuration resources, and documentation examples. |
 | `SchemaInitializerTestInfrastructureGuardTest` | Tests in any module that regress to hand-built PostgreSQL containers, raw JDBC, or a container image named in the test instead of `PostgreSQLTestConstants.POSTGRES_IMAGE` or `TestContainerImages`. It scans the `src/test/java` tree of every top-level module. |
 | `VertxTeardownAfterFailureGuardTest` | A regression in which an asynchronous `@AfterEach` of a failed test is cancelled or not awaited. It runs fixture tests through `EngineTestKit` and protects `VertxTeardownAfterFailureExtension`. |
+| `RecursiveFutureLoopGuardTest` | A method that calls itself inside `.compose(`, `.transform(`, `.eventually(`, `.flatMap(`, or `.andThen(`, in production and test sources, ratcheted against `quality/recursive-future-loop-baseline.csv` (150 rows on 2026-12-17). A loop of asynchronous rounds uses `AsyncLoop`; see "HIGH: Fixed delays and timers in tests", Form 4. |
 
 Two module guards sit outside `quality/`:
 
@@ -804,29 +805,34 @@ while (System.currentTimeMillis() < deadline) {
     LockSupport.parkNanos(200_000_000L);
 }
 
-// CORRECT: bounded recursive vertx.timer poll; fails on its deadline
-pollHealth(vertx, healthCheckManager, System.currentTimeMillis() + 10_000)
-    .onSuccess(status -> testContext.verify(() -> {
-        assertTrue(status.isHealthy());
-        testContext.completeNow();
-    }))
+// CORRECT: a vertx.timer poll through AsyncLoop; fails on its deadline
+long deadline = System.currentTimeMillis() + 10_000;
+AsyncLoop.repeatWhile(() -> {
+        HealthStatus status = healthCheckManager.getOverallHealth();
+        if (status != null && status.isHealthy()) {
+            return Future.succeededFuture(false);
+        }
+        if (System.currentTimeMillis() >= deadline) {
+            return Future.failedFuture(new AssertionError("Health check did not become healthy within 10 s"));
+        }
+        return vertx.timer(200).map(true);
+    })
+    .onSuccess(v -> testContext.completeNow())
     .onFailure(testContext::failNow);
-
-private Future<HealthStatus> pollHealth(Vertx vertx, HealthCheckManager hcm, long deadline) {
-    HealthStatus status = hcm.getOverallHealth();
-    if (status != null && status.isHealthy()) {
-        return Future.succeededFuture(status);
-    }
-    if (System.currentTimeMillis() >= deadline) {
-        return Future.failedFuture(new AssertionError("Health check did not become healthy within 10 s"));
-    }
-    return vertx.timer(200).compose(t -> pollHealth(vertx, hcm, deadline));
-}
 ```
 
-Each retry is a Future continuation on the event loop. The deadline is carried in the chain.
-The test thread never blocks. If the polled method itself returns a `Future`, chain it
-inside the helper; the recursive shape is the same.
+Each retry is a Future continuation on the event loop. The deadline is carried in the loop.
+The test thread never blocks. If the polled method itself returns a `Future`, compose it inside
+the round.
+
+Do not write the poll as a method that calls itself, `vertx.timer(200).compose(t -> poll(...))`.
+That form nests one Future per round, and when the last round finishes, its completion passes back
+through every nested Future on one thread. About 2,700 nested Futures overflowed a 1 MB
+event-loop stack (defect D47): the test's Future never completed and the test timed out with
+nothing logged. `AsyncLoop` (`peegeeq-api`, `api.async`) completes one Future for the whole loop;
+the coding principles, §3 "A loop of asynchronous rounds", give the rule.
+`RecursiveFutureLoopGuardTest` lists the polls written in the old form before 2026-12-17 and
+rejects a new one.
 
 ### Form 5: Production timing assumptions
 
