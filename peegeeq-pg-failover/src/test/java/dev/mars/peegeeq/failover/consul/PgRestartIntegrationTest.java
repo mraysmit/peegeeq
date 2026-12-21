@@ -1,6 +1,9 @@
 package dev.mars.peegeeq.failover.consul;
 
+import dev.mars.peegeeq.api.async.AsyncLoop;
 import dev.mars.peegeeq.failover.LocalCommandRunner;
+import dev.mars.peegeeq.failover.PgDurabilityException;
+import dev.mars.peegeeq.failover.PgReplicationFixture;
 import dev.mars.peegeeq.failover.PgActionResult;
 import dev.mars.peegeeq.failover.PgAdmissionGate;
 import dev.mars.peegeeq.failover.PgCommandRunner;
@@ -86,7 +89,8 @@ class PgRestartIntegrationTest {
         .withExposedPorts(8500)
         .withCommand("agent", "-dev", "-client=0.0.0.0", "-node=consul-1", "-log-level=warn")
         .waitingFor(Wait.forHttp("/v1/status/leader").forPort(8500).withStartupTimeout(Duration.ofSeconds(60)));
-    private static final PgSupervisedContainer POSTGRES = new PgSupervisedContainer();
+    private static final PgReplicationFixture NODES = new PgReplicationFixture();
+    private static final PgSupervisedContainer POSTGRES = NODES.node(PgReplicationFixture.WRITER);
     @TempDir Path stateDirectory;
     private Vertx vertx;
     private WebClient admin;
@@ -102,11 +106,11 @@ class PgRestartIntegrationTest {
 
     @BeforeAll static void startContainers() {
         CONSUL.start();
-        POSTGRES.start();
+        NODES.start();
     }
 
     @AfterAll static void stopContainers() {
-        POSTGRES.close();
+        NODES.close();
         CONSUL.stop();
     }
 
@@ -138,7 +142,8 @@ class PgRestartIntegrationTest {
 
     @AfterEach void tearDown(VertxTestContext context) {
         TestCleanup.run(
-                () -> POSTGRES.forceStop(runner, dataDirectory),
+                () -> dataDirectory != null && dataDirectory.equals(NODES.dataDirectory())
+                    ? NODES.forceStopAll(runner) : POSTGRES.forceStop(runner, dataDirectory),
                 () -> elector.close(),
                 () -> positions.close(),
                 () -> {
@@ -175,6 +180,26 @@ class PgRestartIntegrationTest {
             assertTrue(elector.hasFreshOwnership(), "A restart ended ownership");
             context.completeNow();
         })).onFailure(context::failNow);
+    }
+
+    @Test
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgFailoverMonitor",
+        message = "Local supervision operation failed on node pg-node-1",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgDurabilityException.class)
+    void missingStandbyPreventsReadmissionAfterRestart(VertxTestContext context) {
+        servingWriter().compose(serving -> NODES.control(runner, "pg-node-3").stop(COMMAND_TIMEOUT)
+            .compose(ignored -> monitor.restart(serving, PgRestartRequest.now())).transform(result -> {
+                failedWith(result, PgDurabilityException.class);
+                return store.grant();
+            })).compose(grant -> {
+                assertEquals(PgGrantState.CLOSED, grant.orElseThrow().state());
+                return POSTGRES.applicationSql(runner, "select 1");
+            }).onSuccess(application -> context.verify(() -> {
+                assertNotEquals(0, application.exitCode());
+                context.completeNow();
+            })).onFailure(context::failNow);
     }
 
     @Test void aWriterWithClosedAdmissionRestartsAndKeepsAdmissionClosed(VertxTestContext context) {
@@ -342,8 +367,8 @@ class PgRestartIntegrationTest {
         throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
         throwableType = PgProcessControlException.class)
     void aGateThatDoesNotOpenAgainRevokesAdmissionAndFails(VertxTestContext context) {
-        var brokenOpen = monitorOf(process, gate(dataDirectory + "/absent.conf"));
-        servingWriter().compose(serving -> brokenOpen.restart(serving, PgRestartRequest.now())).transform(restart -> {
+        servingWriter().compose(serving -> monitorOf(process, gate(dataDirectory + "/absent.conf"))
+            .restart(serving, PgRestartRequest.now())).transform(restart -> {
             failedWith(restart, PgProcessControlException.class);
             return store.grant();
         }).compose(grant -> {
@@ -677,10 +702,13 @@ class PgRestartIntegrationTest {
             })).onFailure(context::failNow);
     }
 
+    @FunctionalInterface
+    private interface Restart { Future<PgRestartResult> execute(); }
+
     /** The restart fails with the given type, PostgreSQL keeps running, and its postmaster did not start again. */
-    private Future<Void> unchangedAfter(java.util.function.Supplier<Future<PgRestartResult>> restart,
+    private Future<Void> unchangedAfter(Restart restart,
                                         Class<? extends Throwable> type) {
-        return startTime().compose(before -> restart.get().transform(outcome -> {
+        return startTime().compose(before -> restart.execute().transform(outcome -> {
             failedWith(outcome, type);
             return process.status();
         }).compose(status -> {
@@ -699,8 +727,17 @@ class PgRestartIntegrationTest {
 
     /** A writer under this node's lease, serving with an open grant for policy revision 1. */
     private Future<PgControlRecord> servingWriter() {
-        return elector.createInitialIntent(initialIntent("pg-node-1")).compose(held -> monitor.startPrimary(held)
-            .compose(ignored -> elector.update(held, servingIntent(held))))
+        return NODES.provision(runner).compose(ignored -> {
+            dataDirectory = NODES.dataDirectory();
+            process = NODES.control(runner, config.nodeId());
+            gate = gate(POSTGRES.openHba(dataDirectory));
+            monitor = monitorOf(process, gate);
+            return NODES.control(runner, "pg-node-2").startInRecovery();
+        }).compose(ignored -> NODES.control(runner, "pg-node-3").startInRecovery())
+            .compose(ignored -> elector.createInitialIntent(initialIntent("pg-node-1")))
+            .compose(held -> monitor.startPrimary(held)
+                .compose(ignored -> monitor.installPendingPolicy(held))
+                .compose(ignored -> elector.update(held, servingIntent(held))))
             .compose(serving -> monitor.prepareWriter(serving, PgFailoverMode.MANUAL)
                 .compose(prepared -> monitor.activateWriter(serving, prepared)).map(open -> serving));
     }
@@ -769,11 +806,14 @@ class PgRestartIntegrationTest {
     }
 
     private Future<Void> waitForLeader(long deadline) {
-        return admin.getAbs(endpoint() + "/v1/status/leader").timeout(1000).send().compose(response -> {
-            if (response.statusCode() == 200 && response.bodyAsString().length() > 2) return Future.succeededFuture();
-            if (System.nanoTime() >= deadline) return Future.failedFuture(new AssertionError("Consul has no leader"));
-            return vertx.timer(100).compose(ignored -> waitForLeader(deadline));
-        });
+        return AsyncLoop.repeatWhile(() -> admin.getAbs(endpoint() + "/v1/status/leader").timeout(1000).send()
+            .compose(response -> {
+                if (response.statusCode() == 200 && response.bodyAsString().length() > 2) {
+                    return Future.succeededFuture(false);
+                }
+                if (System.nanoTime() >= deadline) return Future.failedFuture(new AssertionError("Consul has no leader"));
+                return vertx.timer(100).map(true);
+            }));
     }
 
     /**
