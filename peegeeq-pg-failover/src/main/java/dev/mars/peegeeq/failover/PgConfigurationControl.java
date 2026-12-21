@@ -28,6 +28,9 @@ public interface PgConfigurationControl {
     /** The content of the managed file, byte for byte, or empty when the file does not exist. Needs no running server. */
     Future<Optional<String>> managedFile();
 
+    /** The absolute managed path after confirming that the local role can inspect setting sources. */
+    Future<String> verifiedManagedPath();
+
     /**
      * Replaces the managed file with {@code content} as a whole, then reads it back; the call fails unless the file then
      * holds exactly {@code content}. The file is written beside its final name and moved into place, so a reader sees
