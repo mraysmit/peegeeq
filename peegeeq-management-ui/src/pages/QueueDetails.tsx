@@ -1,5 +1,5 @@
-import { useState, useEffect } from 'react'
-import { useParams, useNavigate } from 'react-router-dom'
+import { useState, useEffect, useReducer, useRef } from 'react'
+import { Link, useParams, useNavigate } from 'react-router-dom'
 import axios from 'axios'
 import { getVersionedApiUrl } from '../services/configService'
 import {
@@ -28,7 +28,6 @@ import {
     SendOutlined,
     UserOutlined,
     DeleteOutlined,
-    ExclamationCircleOutlined,
     DownloadOutlined,
     ReloadOutlined
 } from '@ant-design/icons'
@@ -76,7 +75,32 @@ interface Message {
 }
 
 const QueueDetails = () => {
-    const { queueName } = useParams<{ queueName: string }>()
+    const { queueName: identifier = '' } = useParams<{ queueName: string }>()
+    const parts = identifier.split('-')
+    // A second separator could belong to either coordinate. Never guess a target.
+    if (parts.length !== 2 || parts.some(part => !part.trim() || part === '.' || part === '..' || /[/\\]/.test(part))) {
+        return (
+            <Alert
+                type="error"
+                message="Invalid queue link"
+                description="Choose the queue from the list to open it with a separate setup and queue name."
+                action={<Link to="/queues">Back to Queues</Link>}
+                showIcon
+            />
+        )
+    }
+
+    const [setupId, queueName] = parts
+    return <LegacyQueue key={identifier} setupId={setupId} queueName={queueName} />
+}
+
+const LegacyQueue = ({ setupId, queueName }: { setupId: string; queueName: string }) => {
+    const path = `queues/${encodeURIComponent(setupId)}/${encodeURIComponent(queueName)}`
+    const [queueUrl] = useState(() => getVersionedApiUrl(path))
+    const [revision, refresh] = useReducer((value: number) => value + 1, 0)
+    const activeLoad = useRef<AbortController | null>(null)
+    const [confirmPurge, setConfirmPurge] = useState(false)
+    const [purging, setPurging] = useState(false)
     const navigate = useNavigate()
     const [loading, setLoading] = useState(true)
     const [queueDetails, setQueueDetails] = useState<QueueDetailsData | null>(null)
@@ -91,96 +115,69 @@ const QueueDetails = () => {
     const [publishForm] = Form.useForm()
     const [getMessagesForm] = Form.useForm()
 
-    // Fetch queue details
-    const fetchQueueDetails = async () => {
-        if (!queueName) return
-
-        setLoading(true)
-        try {
-            // Parse queue name to get setup and queue name (format: "setup-queueName")
-            const parts = queueName.split('-', 2)
-            if (parts.length !== 2) {
-                message.error('Invalid queue identifier format')
-                return
-            }
-
-            const [setupId, actualQueueName] = parts
-
-            // Fetch queue details from backend
-            const response = await axios.get(getVersionedApiUrl(`queues/${setupId}/${actualQueueName}`))
-
-            if (response.data) {
-                setQueueDetails(response.data)
-            }
-        } catch (error) {
-            console.error('Failed to fetch queue details:', error)
-            message.error('Failed to load queue details')
-        } finally {
-            setLoading(false)
-        }
-    }
-
-    // Fetch consumers
-    const fetchConsumers = async () => {
-        if (!queueName) return
-
-        try {
-            const parts = queueName.split('-', 2)
-            if (parts.length !== 2) return
-
-            const [setupId, actualQueueName] = parts
-            const response = await axios.get(getVersionedApiUrl(`queues/${setupId}/${actualQueueName}/consumers`))
-
-            if (response.data && response.data.consumers) {
-                setConsumers(response.data.consumers)
-            }
-        } catch (error) {
-            console.error('Failed to fetch consumers:', error)
-        }
-    }
-
-    // Fetch bindings
-    const fetchBindings = async () => {
-        if (!queueName) return
-
-        try {
-            const parts = queueName.split('-', 2)
-            if (parts.length !== 2) return
-
-            const [setupId, actualQueueName] = parts
-            const response = await axios.get(getVersionedApiUrl(`queues/${setupId}/${actualQueueName}/bindings`))
-
-            if (response.data && response.data.bindings) {
-                setBindings(response.data.bindings)
-            }
-        } catch (error) {
-            console.error('Failed to fetch bindings:', error)
-        }
-    }
+    useEffect(() => {
+        const interval = setInterval(refresh, 30000)
+        return () => clearInterval(interval)
+    }, [])
 
     useEffect(() => {
-        fetchQueueDetails()
-        fetchConsumers()
-        fetchBindings()
+        const controller = new AbortController()
+        activeLoad.current = controller
+        const { signal } = controller
+        setLoading(true)
+        setQueueDetails(null)
+        setConfirmPurge(false)
 
-        // Refresh every 30 seconds
-        const interval = setInterval(() => {
-            fetchQueueDetails()
-            fetchConsumers()
-            fetchBindings()
-        }, 30000)
+        const load = async () => {
+            const { data } = await axios.get<QueueDetailsData>(queueUrl, { signal })
+            if (data?.name !== queueName || data.setup !== setupId) {
+                throw new Error('Queue details do not match the requested setup and queue')
+            }
+            if (!signal.aborted) setQueueDetails(data)
+        }
 
-        return () => clearInterval(interval)
-    }, [queueName])
+        const loadConsumers = async () => {
+            const { data } = await axios.get(queueUrl + '/consumers', { signal })
+            if (!signal.aborted) setConsumers(data.consumers ?? [])
+        }
+
+        const loadBindings = async () => {
+            const { data } = await axios.get(queueUrl + '/bindings', { signal })
+            if (!signal.aborted) setBindings(data.bindings ?? [])
+        }
+
+        const report = (label: string) => (error: unknown) => {
+            if (signal.aborted && axios.isCancel(error)) return
+            if (!signal.aborted) message.error(label)
+        }
+
+        load().catch(report('Failed to load queue details')).finally(() => {
+            if (!signal.aborted) setLoading(false)
+        })
+        loadConsumers().catch(report('Failed to load consumers'))
+        loadBindings().catch(report('Failed to load bindings'))
+
+        return () => controller.abort()
+    }, [queueName, queueUrl, revision, setupId])
+
+    const canAct = () => {
+        if (!queueDetails || activeLoad.current?.signal.aborted !== false) return false
+        if (getVersionedApiUrl(path) !== queueUrl) {
+            setQueueDetails(null)
+            setConfirmPurge(false)
+            message.error('Backend changed. Reopen the queue before continuing.')
+            return false
+        }
+        return true
+    }
 
     // Handle get messages
     const handleGetMessages = async () => {
         try {
             const values = await getMessagesForm.validateFields()
-            const parts = queueName!.split('-', 2)
-            const [setupId, actualQueueName] = parts
+            if (!canAct()) return
 
-            const response = await axios.get(getVersionedApiUrl(`queues/${setupId}/${actualQueueName}/messages`), {
+            const response = await axios.get(queueUrl + '/messages', {
                 params: {
                     count: values.count,
                     ackMode: values.ackMode
@@ -193,8 +190,7 @@ const QueueDetails = () => {
                 setGetMessagesModalVisible(false)
                 setActiveTab('messages')
             }
-        } catch (error) {
-            console.error('Failed to get messages:', error)
+        } catch {
             message.error('Failed to retrieve messages')
         }
     }
@@ -203,18 +199,17 @@ const QueueDetails = () => {
     const handlePublishMessage = async () => {
         try {
             const values = await publishForm.validateFields()
-            const parts = queueName!.split('-', 2)
-            const [setupId, actualQueueName] = parts
+            if (!canAct()) return
 
             // Parse payload if it's JSON string
             let payload = values.payload
             try {
                 payload = JSON.parse(values.payload)
             } catch {
-                // Keep as string if not valid JSON
+                message.warning('Payload is not valid JSON. Sending it as plain text.')
             }
 
-            const response = await axios.post(getVersionedApiUrl(`queues/${setupId}/${actualQueueName}/publish`), {
+            const response = await axios.post(queueUrl + '/publish', {
                 payload,
                 headers: values.headers ? JSON.parse(values.headers) : {},
                 priority: values.priority,
@@ -225,36 +220,29 @@ const QueueDetails = () => {
                 message.success(`Message published successfully. ID: ${response.data.messageId}`)
                 setPublishModalVisible(false)
                 publishForm.resetFields()
-                fetchQueueDetails() // Refresh stats
+                refresh()
             }
-        } catch (error) {
-            console.error('Failed to publish message:', error)
+        } catch {
             message.error('Failed to publish message')
         }
     }
 
-    // Handle purge queue
-    const handlePurgeQueue = () => {
-        Modal.confirm({
-            title: 'Purge Queue',
-            icon: <ExclamationCircleOutlined />,
-            content: `Are you sure you want to delete ALL messages from queue "${queueDetails?.name}"? This action cannot be undone.`,
-            okText: 'Purge',
-            okType: 'danger',
-            onOk: async () => {
-                try {
-                    const parts = queueName!.split('-', 2)
-                    const [setupId, actualQueueName] = parts
-
-                    await axios.post(getVersionedApiUrl(`queues/${setupId}/${actualQueueName}/purge`))
-                    message.success('Queue purged successfully')
-                    fetchQueueDetails() // Refresh stats
-                } catch (error) {
-                    console.error('Failed to purge queue:', error)
-                    message.error('Failed to purge queue')
-                }
+    const handlePurgeQueue = async () => {
+        if (!confirmPurge || purging || !canAct()) return
+        setPurging(true)
+        try {
+            const { data } = await axios.post(queueUrl + '/purge')
+            if (data?.setupId !== setupId || data.queueName !== queueName) {
+                throw new Error('The server did not confirm the requested purge target')
             }
-        })
+            message.success('Queue purged successfully')
+            refresh()
+        } catch {
+            message.error('Failed to purge queue')
+        } finally {
+            setPurging(false)
+            setConfirmPurge(false)
+        }
     }
 
     // Consumer table columns
@@ -565,7 +553,7 @@ const QueueDetails = () => {
                                                 <Button
                                                     danger
                                                     icon={<DeleteOutlined />}
-                                                    onClick={handlePurgeQueue}
+                                                    onClick={() => setConfirmPurge(true)}
                                                 >
                                                     Purge Queue
                                                 </Button>
@@ -577,6 +565,19 @@ const QueueDetails = () => {
                         ]}
                     />
                 </Card>
+
+                <Modal
+                    title="Purge Queue"
+                    open={confirmPurge}
+                    onOk={handlePurgeQueue}
+                    okText="Purge"
+                    okButtonProps={{ danger: true }}
+                    confirmLoading={purging}
+                    onCancel={() => setConfirmPurge(false)}
+                >
+                    Are you sure you want to delete ALL messages from queue "{setupId}/{queueName}"?
+                    This action cannot be undone.
+                </Modal>
 
                 {/* Publish Message Modal */}
                 <Modal
