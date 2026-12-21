@@ -15,6 +15,7 @@
  */
 package dev.mars.peegeeq.pgqueue;
 
+import dev.mars.peegeeq.api.async.AsyncLoop;
 import dev.mars.peegeeq.api.messaging.DeliveryOutcome;
 import dev.mars.peegeeq.api.messaging.Message;
 import dev.mars.peegeeq.api.messaging.MessageHandler;
@@ -36,6 +37,8 @@ import io.vertx.pgclient.PgConnection;
 import io.vertx.pgclient.PgException;
 import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.Row;
+import io.vertx.sqlclient.RowSet;
+import io.vertx.sqlclient.SqlConnection;
 
 import io.vertx.sqlclient.Tuple;
 
@@ -53,6 +56,7 @@ import java.util.Set;
 
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
 /**
@@ -511,14 +515,40 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
         });
     }
 
-    private void processAvailableMessages() {
+    final void processAvailableMessages() {
         processAvailableMessagesAndAwait()
                 .onFailure(error -> logger.error(
                         "Message processing pipeline failed for topic {}: {}",
                         topic, error.getMessage(), error));
     }
 
+    /**
+     * Requests received at capacity set one flag for another drain. Even an empty claim
+     * occupies capacity until its transaction ends. It has no message settlement to
+     * trigger another claim, so the pending request must survive it.
+     *
+     * <p>Use one loop Future for an unbounded sequence of drains (D51). The caller waits
+     * for all rounds and receives the first drain's result. Each later failure is logged
+     * before the next round starts.</p>
+     */
     private Future<Void> processAvailableMessagesAndAwait() {
+        AtomicReference<Drain> first = new AtomicReference<>();
+        return AsyncLoop.repeatWhile(() -> drainOnce(first.get() == null).map(drain -> {
+                    first.compareAndSet(null, drain);
+                    return drain.runAgain();
+                }))
+                .compose(done -> {
+                    Throwable failure = first.get().failure();
+                    return failure == null ? Future.succeededFuture() : Future.failedFuture(failure);
+                });
+    }
+
+    /** One drain's outcome: its failure, if any, and whether another drain was requested while it ran. */
+    private record Drain(Throwable failure, boolean runAgain) {
+    }
+
+    /** Runs one drain. Its Future never fails: a failure is carried in the outcome. */
+    private Future<Drain> drainOnce(boolean first) {
         logger.debug("processAvailableMessages() called for topic: {}", topic);
         Future<Void> processing;
         synchronized (lifecycleLock) {
@@ -526,7 +556,7 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
                 logger.debug(
                         "Skipping message processing - subscribed: {}, dispatcher: {}, closed: {} for topic {}",
                         subscribed.get(), dispatcher != null, closed.get(), topic);
-                return Future.succeededFuture();
+                return Future.succeededFuture(new Drain(null, false));
             }
             int maxThreads = consumerConfig != null && consumerConfig.getConsumerThreads() > 0
                     ? consumerConfig.getConsumerThreads()
@@ -536,34 +566,39 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
                 logger.debug(
                         "Deferring message drain for topic {} while {} processing slots are occupied",
                         topic, processingInFlight.get());
-                return Future.succeededFuture();
+                return Future.succeededFuture(new Drain(null, false));
             }
             try {
-                processing = processAvailableMessagesInternal();
+                processing = processAvailableMessagesInternal(first);
                 inFlightProcessing.add(processing);
             } catch (Exception error) {
-                logger.error("Failed to start message processing for topic {}: {}",
-                        topic, error.getMessage(), error);
-                return Future.failedFuture(error);
+                logDrainFailure(first, error);
+                return Future.succeededFuture(new Drain(error, false));
             }
         }
 
-        return processing.eventually(() -> {
-                    boolean runDeferredDrain;
-                    synchronized (lifecycleLock) {
-                        inFlightProcessing.remove(processing);
-                        runDeferredDrain = drainRequested.compareAndSet(true, false)
-                                && subscribed.get()
-                                && dispatcher != null
-                                && !closed.get();
-                    }
-                    return runDeferredDrain
-                            ? processAvailableMessagesAndAwait()
-                            : Future.<Void>succeededFuture();
-                });
+        return processing.transform(outcome -> {
+            boolean runDeferredDrain;
+            synchronized (lifecycleLock) {
+                inFlightProcessing.remove(processing);
+                runDeferredDrain = drainRequested.compareAndSet(true, false)
+                        && subscribed.get()
+                        && dispatcher != null
+                        && !closed.get();
+            }
+            return Future.succeededFuture(new Drain(outcome.failed() ? outcome.cause() : null, runDeferredDrain));
+        });
     }
 
-    private Future<Void> processAvailableMessagesInternal() {
+    private void logDrainFailure(boolean first, Throwable error) {
+        if (first) {
+            logger.error("Error processing messages for topic {}: {}", topic, error.getMessage(), error);
+        } else {
+            logger.error("A requested message drain failed for topic {}: {}", topic, error.getMessage(), error);
+        }
+    }
+
+    private Future<Void> processAvailableMessagesInternal(boolean first) {
         int reservedCapacity = 0;
         try {
             final Pool pool = poolAdapter.getPoolOrThrow();
@@ -663,13 +698,11 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
                 vertx = Vertx.currentContext().owner();
             }
             if (vertx == null) {
-                releaseProcessingCapacity(admittedCapacity);
-                return Future.failedFuture(
-                        new IllegalStateException("No Vert.x instance available for topic " + topic));
+                throw new IllegalStateException("No Vert.x instance available for topic " + topic);
             }
             Vertx operationVertx = vertx;
             return executeOnVertxContext(operationVertx, () -> withRetry(operationVertx,
-                    () -> pool.withTransaction(conn -> conn.preparedQuery(sql).execute(params)),
+                    () -> pool.withTransaction(conn -> claimMessages(conn, sql, params)),
                     3, 50))
                     .transform(claimResult -> {
                         if (claimResult.failed()) {
@@ -700,17 +733,23 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
                         }
                         return Future.join(messagePipelines).map(ignored -> (Void) null);
                     })
-                    .onFailure(error -> logger.error(
-                            "Error processing messages for topic {}: {}",
-                            topic, error.getMessage(), error));
+                    .andThen(outcome -> {
+                        if (outcome.failed()) {
+                            logDrainFailure(first, outcome.cause());
+                        }
+                    });
         } catch (Exception error) {
             if (reservedCapacity > 0) {
                 releaseProcessingCapacity(reservedCapacity);
             }
-            logger.error("Error starting message processing for topic {}: {}",
-                    topic, error.getMessage(), error);
+            logDrainFailure(first, error);
             return Future.failedFuture(error);
         }
+    }
+
+    /** The claim transaction holds its capacity reservation until the query and commit finish. */
+    Future<RowSet<Row>> claimMessages(SqlConnection connection, String sql, Tuple params) {
+        return connection.preparedQuery(sql).execute(params);
     }
 
     private int reserveProcessingCapacity(int maxThreads, int batchSize) {
