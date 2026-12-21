@@ -3,6 +3,7 @@ package dev.mars.peegeeq.failover;
 import io.vertx.core.Future;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -59,6 +60,11 @@ public interface PgDurabilityControl {
      * streaming has no position, and the call fails.
      */
     Future<PgMemberPosition> position(String nodeId);
+
+    /** For periodic publication. An observed gap in streaming has no publishable position. */
+    default Future<Optional<PgMemberPosition>> availablePosition(String nodeId) {
+        return position(nodeId).map(Optional::of);
+    }
 
     /**
      * This standby's position as a takeover candidate (plan §9.28, P7d): the larger of its received and replayed WAL
