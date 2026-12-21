@@ -44,6 +44,14 @@ public final class PgPrimaryElector {
 
     /** Conditional initial intent only. The caller must verify authenticated provisioning first. */
     public Future<PgControlRecord> createInitialIntent(JsonObject intent) {
+        return acquireInitial(intent, null);
+    }
+
+    Future<PgControlRecord> resumeInitialIntent(PgBootstrapRecovery recovery) {
+        return acquireInitial(recovery.withdrawnIntent(), recovery);
+    }
+
+    private Future<PgControlRecord> acquireInitial(JsonObject intent, PgBootstrapRecovery recovery) {
         final long current;
         synchronized (this) {
             if (closed || retired || attempted || busy) return refused("Initial acquisition is unavailable");
@@ -56,6 +64,12 @@ public final class PgPrimaryElector {
             JsonObject value = validateIntent(intent);
             requireNewPoliciesExcludeWriter(value, null);
             requireNewPoliciesExcludeNoSync(value, null);
+            if (recovery != null) {
+                if (!recovery.matchesControl(config) || !value.equals(recovery.withdrawnIntent())) {
+                    throw protocol("Bootstrap recovery requires the same unowned first-policy intent");
+                }
+                return acquireRetained(recovery.observed(), value);
+            }
             if (!config.nodeId().equals(value.getString("writerNodeId"))
                     || !"WITHDRAWN".equals(value.getString("phase"))
                     || value.containsKey("previousWriterNodeId") || value.containsKey("durabilityPolicy")
@@ -95,13 +109,17 @@ public final class PgPrimaryElector {
                         value.getJsonObject("pendingDurabilityPolicy"))) {
                 throw protocol("Acquisition after release requires withdrawn intent that preserves history");
             }
-            return coordinator.acquireAfterRelease(released, value).map(record -> {
-                acquired(record, value);
-                if (record.generation() <= released.generation()) {
-                    throw protocol("Acquisition after release did not advance the generation");
-                }
-                return record;
-            });
+            return acquireRetained(released, value);
+        });
+    }
+
+    private Future<PgControlRecord> acquireRetained(PgControlRecord released, JsonObject value) {
+        return coordinator.acquireAfterRelease(released, value).map(record -> {
+            acquired(record, value);
+            if (record.generation() <= released.generation()) {
+                throw protocol("Acquisition after release did not advance the generation");
+            }
+            return record;
         });
     }
 
@@ -157,10 +175,22 @@ public final class PgPrimaryElector {
 
     /** Replaces the intent. An operation already in flight finishes first; the update is then checked against the record held at that time. */
     public Future<PgControlRecord> update(PgControlRecord expected, JsonObject intent) {
-        return queued(() -> updateNow(expected, intent));
+        return queued(() -> updateNow(expected, intent, false));
     }
 
-    private Future<PgControlRecord> updateNow(PgControlRecord expected, JsonObject intent) {
+    /** Withdraw the serving writer for a new policy installation in the same lease generation. */
+    Future<PgControlRecord> withdrawForRejoin(PgControlRecord expected, PgDurabilityPolicy next) {
+        return queued(() -> {
+            JsonObject intent = expected.intent();
+            if (!"SERVING".equals(intent.getString("phase"))) {
+                return refused("A re-join must start from serving intent");
+            }
+            return updateNow(expected, intent.put("phase", "WITHDRAWN")
+                .put("pendingDurabilityPolicy", next.toJson()), true);
+        });
+    }
+
+    private Future<PgControlRecord> updateNow(PgControlRecord expected, JsonObject intent, boolean beginRejoin) {
         final long current;
         final long deadline;
         synchronized (this) {
@@ -180,6 +210,8 @@ public final class PgPrimaryElector {
                     || !expected.intent().getString("operationId").equals(value.getString("operationId"))) {
                 throw protocol("Update cannot replace writer or operation identity");
             }
+            // The earlier installation receipt has immutable parameters. Only a new re-join starts a new operation.
+            if (beginRejoin) value.put("operationId", UUID.randomUUID().toString());
             return coordinator.update(expected, value).map(record -> {
                 observed(record);
                 if (!expected.leaseHolder().equals(record.leaseHolder())
