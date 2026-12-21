@@ -1,6 +1,7 @@
 package dev.mars.peegeeq.bitemporal;
 
 import dev.mars.peegeeq.api.EventStore;
+import dev.mars.peegeeq.api.async.AsyncLoop;
 import dev.mars.peegeeq.api.messaging.SubscriptionOptions;
 import dev.mars.peegeeq.db.PeeGeeQManager;
 import dev.mars.peegeeq.db.config.PeeGeeQConfiguration;
@@ -26,6 +27,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -409,6 +412,51 @@ class DurableBiTemporalReplayIntegrationTest {
                 return service.catchUp(TABLE, "orders", "billing", String.class, message ->
                     Future.failedFuture(new AssertionError("Acknowledged event redelivered")), 2);
             })).onComplete(context.succeeding(v -> context.completeNow()));
+    }
+
+    /**
+     * A catch-up of thousands of pages completes (D50).
+     *
+     * <p>The replay returned each page's Future from the one before it, three nested Futures per page.
+     * When the last page finished, the completion passed back through all of them in one call on one
+     * thread; about 2,700 nested Futures overflowed a 1 MB event-loop stack (D47). The catch-up's
+     * Future then never completed and its lease was never released, with nothing logged. Three
+     * thousand events in pages of one would nest about 9,000.</p>
+     *
+     * <p>The service runs on the manager's own Vert.x, which also runs the pool, and the catch-up
+     * starts on it. A Future completed on another Vert.x hands its listeners to its own event loop
+     * instead of calling them at once, which breaks the nesting; the service of {@code setUp} runs on
+     * the test's Vert.x, so it would not show the fault.</p>
+     */
+    @Test
+    @io.vertx.junit5.Timeout(value = 5, timeUnit = java.util.concurrent.TimeUnit.MINUTES)
+    @org.junit.jupiter.api.Timeout(value = 5, unit = java.util.concurrent.TimeUnit.MINUTES)
+    void aCatchUpOfThreeThousandPagesCompletes(VertxTestContext context) {
+        int events = 3_000;
+        AtomicInteger appended = new AtomicInteger();
+        AtomicLong last = new AtomicLong();
+        AtomicInteger delivered = new AtomicInteger();
+        competitor = new BiTemporalEventStoreFactory(manager.getVertx(), manager).createBiTemporalSubscriptionService();
+        register(null, null)
+            .compose(v -> AsyncLoop.repeatWhile(() -> append("order.created", "event", "a").map(id -> {
+                last.set(id);
+                return appended.incrementAndGet() < events;
+            })))
+            .compose(v -> {
+                Promise<Void> caughtUp = Promise.promise();
+                manager.getVertx().runOnContext(ignored -> competitor.catchUp(TABLE, "orders", "billing",
+                    String.class, message -> {
+                        delivered.incrementAndGet();
+                        return Future.succeededFuture();
+                    }, 1).onComplete(caughtUp));
+                return caughtUp.future();
+            })
+            .compose(v -> competitor.getCurrentCursor(key()))
+            .map(cursor -> {
+                assertEquals(last.get(), cursor);
+                assertEquals(events, delivered.get(), "Every event must be delivered, one page each");
+                return cursor;
+            }).onComplete(context.succeeding(v -> context.completeNow()));
     }
 
     @Test
