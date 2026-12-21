@@ -12,6 +12,15 @@
     <name>PeeGeeQ PostgreSQL Failover</name>
     <description>Node-local PostgreSQL writer ownership and supervision.</description>
     <dependencies>
+        <!-- The supervisor uses AsyncLoop and CloseSteps. Keep database clients and the logging backend test-only. -->
+        <dependency>
+            <groupId>dev.mars</groupId><artifactId>peegeeq-api</artifactId>
+            <exclusions>
+                <exclusion><groupId>io.vertx</groupId><artifactId>vertx-pg-client</artifactId></exclusion>
+                <exclusion><groupId>io.vertx</groupId><artifactId>vertx-sql-client</artifactId></exclusion>
+                <exclusion><groupId>ch.qos.logback</groupId><artifactId>logback-classic</artifactId></exclusion>
+            </exclusions>
+        </dependency>
         <dependency><groupId>io.vertx</groupId><artifactId>vertx-core</artifactId></dependency>
         <dependency><groupId>io.vertx</groupId><artifactId>vertx-web-client</artifactId></dependency>
         <dependency><groupId>org.slf4j</groupId><artifactId>slf4j-api</artifactId></dependency>
