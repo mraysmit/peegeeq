@@ -1,5 +1,6 @@
 package dev.mars.peegeeq.failover;
 
+import dev.mars.peegeeq.api.async.AsyncLoop;
 import dev.mars.peegeeq.failover.consul.ConsulLeaseCoordinator;
 import dev.mars.peegeeq.failover.consul.ConsulMemberPositions;
 import dev.mars.peegeeq.test.categories.TestCategories;
@@ -22,6 +23,8 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
 import java.net.URI;
@@ -408,6 +411,326 @@ class PgTakeoverIntegrationTest {
         })).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
     }
 
+    @Test
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgFailoverMonitor",
+        message = "Local supervision operation failed on node pg-node-2",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgDurabilityException.class)
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgTakeover",
+        message = "Re-join cutover failed on node pg-node-2",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgDurabilityException.class)
+    void rejoinWaitsForTheFormerWriterAndRestoresBothSynchronousPeers(VertxTestContext context) {
+        var bounded = takeoverOf(monitorOf(config, elector, store, NEW_WRITER,
+            durabilityOf(NEW_WRITER, Duration.ofSeconds(5))));
+        var next = new PgDurabilityPolicy(3, List.of(WRITER, FOLLOWER));
+        var writer = NODES.node(NEW_WRITER);
+        servingAfterTakeover().compose(serving -> bounded.restoreAfterRejoin(serving, PgFailoverMode.MANUAL)
+            .transform(first -> {
+                assertTrue(first.failed(), "Admission opened before the former writer returned");
+                assertInstanceOf(PgDurabilityException.class, first.cause());
+                return observer().read();
+            }).compose(read -> {
+                var pending = read.orElseThrow();
+                assertEquals("WITHDRAWN", pending.intent().getString("phase"));
+                assertEquals(serving.generation(), pending.generation());
+                assertEquals(serving.leaseHolder(), pending.leaseHolder());
+                assertNotEquals(operationId(serving), operationId(pending));
+                assertEquals(serving.intent().getJsonObject("durabilityPolicy"), pending.intent().getJsonObject("durabilityPolicy"));
+                assertEquals(next.toJson(), pending.intent().getJsonObject("pendingDurabilityPolicy"));
+                return assertNoInstallationAndAdmissionClosed(pending)
+                    .compose(ignored -> writer.sql(runner, "show synchronous_standby_names"))
+                    .compose(setting -> {
+                        assertEquals(CUT_OVER, setting.output().strip());
+                        return rejoinFormerWriter(pending);
+                    })
+                    .compose(ignored -> takeoverOf(monitor).restoreAfterRejoin(pending, PgFailoverMode.MANUAL))
+                    .compose(restored -> {
+                        assertEquals("SERVING", restored.intent().getString("phase"));
+                        assertEquals(NEW_WRITER, restored.intent().getString("writerNodeId"));
+                        assertEquals(WRITER, restored.intent().getString("previousWriterNodeId"));
+                        assertEquals(operationId(pending), operationId(restored));
+                        assertEquals(next.toJson(), restored.intent().getJsonObject("durabilityPolicy"));
+                        assertFalse(restored.intent().containsKey("pendingDurabilityPolicy"));
+                        return observer().read().compose(confirmed -> {
+                            assertEquals(restored, confirmed.orElseThrow());
+                            return store.receipt(restored.generation(), operationId(restored),
+                                PgFailoverMonitor.INSTALL_POLICY, NEW_WRITER);
+                        });
+                    }).compose(receipt -> {
+                        assertEquals(PgActionResult.COMPLETED, receipt.orElseThrow().result());
+                        assertEquals(next.toJson(), receipt.orElseThrow().parameters());
+                        return store.grant();
+                    }).compose(grant -> {
+                        assertEquals(PgGrantState.OPEN, grant.orElseThrow().state());
+                        assertEquals(operationId(pending), grant.orElseThrow().operationId());
+                        assertEquals(3L, grant.orElseThrow().policyRevision());
+                        return writer.sql(runner, "show synchronous_standby_names");
+                    });
+            })).compose(setting -> {
+                assertEquals("ANY 2 (\"pg-node-1\", \"pg-node-3\")", setting.output().strip());
+                return writer.applicationSql(runner, "create table served_after_rejoin (id int)");
+            }).compose(write -> {
+                assertEquals(0, write.exitCode(), write.output());
+                return writer.sql(runner, "select string_agg(application_name, ',' order by application_name) "
+                    + "from pg_stat_replication where sync_state = 'quorum' and state = 'streaming'");
+            }).onSuccess(peers -> context.verify(() -> {
+                assertEquals(WRITER + "," + FOLLOWER, peers.output().strip());
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    @ParameterizedTest @ValueSource(strings = {"throw", "missingFuture"})
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgPrimaryElector",
+        message = "Coordinator request rejected",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgLeaseProtocolException.class)
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgTakeover",
+        message = "Re-join cutover failed on node pg-node-2",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgLeaseProtocolException.class)
+    void rejoinStopsWhenTheCoordinatorRejectsWithdrawal(String fault, VertxTestContext context) {
+        assertStoppedAfterWithdrawalFailure(fault).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    @ParameterizedTest @ValueSource(strings = {"failure", "missingRecord", "lostReply"})
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgPrimaryElector",
+        message = "Coordinator operation failed",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgLeaseProtocolException.class)
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgTakeover",
+        message = "Re-join cutover failed on node pg-node-2",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgLeaseProtocolException.class)
+    void rejoinStopsWhenWithdrawalIsUncertain(String fault, VertxTestContext context) {
+        assertStoppedAfterWithdrawalFailure(fault).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    private Future<Void> assertStoppedAfterWithdrawalFailure(String fault) {
+        return servingAfterTakeover().compose(serving -> {
+            coordinator.onUpdate((held, intent) -> switch (fault) {
+                case "throw" -> throw new IllegalStateException("Withdrawal rejected");
+                case "missingFuture" -> null;
+                case "failure" -> Future.failedFuture(new PgLeaseProtocolException("Withdrawal failed"));
+                case "missingRecord" -> Future.succeededFuture(null);
+                case "lostReply" -> coordinator.realUpdate(held, intent)
+                    .compose(written -> Future.failedFuture(new PgLeaseProtocolException("Withdrawal reply lost")));
+                default -> throw new AssertionError(fault);
+            });
+            return takeoverOf(monitor).restoreAfterRejoin(serving, PgFailoverMode.MANUAL).transform(result -> {
+                coordinator.clearHooks();
+                assertTrue(result.failed());
+                assertInstanceOf(PgLeaseProtocolException.class, result.cause());
+                assertEquals(0, result.cause().getSuppressed().length);
+                assertFalse(elector.hasFreshOwnership());
+                return observer().read();
+            }).compose(read -> {
+                var observed = read.orElseThrow();
+                if ("lostReply".equals(fault)) {
+                    assertEquals("WITHDRAWN", observed.intent().getString("phase"));
+                    assertEquals(serving.intent().getJsonObject("durabilityPolicy"), observed.intent().getJsonObject("durabilityPolicy"));
+                    assertTrue(observed.intent().containsKey("pendingDurabilityPolicy"));
+                } else {
+                    assertEquals(serving, observed);
+                }
+                return assertWriterStopped();
+            });
+        });
+    }
+
+    @Test
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgFailoverMonitor",
+        message = "Local supervision step failed on node pg-node-2",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgProcessControlException.class)
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgFailoverMonitor",
+        message = "Local supervision operation failed on node pg-node-2",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgProcessControlException.class)
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgTakeover",
+        message = "Re-join cutover failed on node pg-node-2",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgProcessControlException.class)
+    void rejoinStopsWhenClosingAdmissionCannotBeConfirmed(VertxTestContext context) {
+        servingAfterTakeover().compose(serving -> NODES.node(NEW_WRITER).exec(runner, "sh", "-c",
+            "printf 'no_such_parameter = 1\\n' >> " + NODES.dataDirectory() + "/postgresql.conf").compose(result -> {
+                assertEquals(0, result.exitCode(), result.output());
+                return takeoverOf(monitor).restoreAfterRejoin(serving, PgFailoverMode.MANUAL).transform(failed -> {
+                    assertTrue(failed.failed());
+                    assertInstanceOf(PgProcessControlException.class, failed.cause());
+                    assertFalse(elector.hasFreshOwnership());
+                    return assertWriterStopped();
+                });
+            })).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    @Test
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgPrimaryElector",
+        message = "Coordinator operation failed",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgLeaseProtocolException.class)
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgFailoverMonitor",
+        message = "Local writer stop is unconfirmed on node pg-node-2",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgProcessControlException.class)
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgFailoverMonitor",
+        message = "Local supervision operation failed on node pg-node-2",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgProcessControlException.class)
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgTakeover",
+        message = "Re-join cutover failed on node pg-node-2",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgLeaseProtocolException.class)
+    void rejoinReportsAnUnconfirmedStopAlongsideTheWithdrawalFailure(VertxTestContext context) {
+        var writer = NODES.node(NEW_WRITER);
+        var broken = new PgCtlProcessControl(runner, writer.prefix(), "/nonexistent/pg_ctl", NODES.dataDirectory(),
+            writer.logFile(NODES.dataDirectory()), COMMAND_TIMEOUT);
+        var supervised = monitorOf(config, elector, store, NEW_WRITER, durabilityOf(NEW_WRITER, COMMAND_TIMEOUT), broken);
+        servingAfterTakeover().compose(serving -> {
+            coordinator.onUpdate((held, intent) -> Future.failedFuture(new PgLeaseProtocolException("Withdrawal failed")));
+            return takeoverOf(supervised).restoreAfterRejoin(serving, PgFailoverMode.MANUAL).transform(failed -> {
+                coordinator.clearHooks();
+                assertTrue(failed.failed());
+                assertInstanceOf(PgLeaseProtocolException.class, failed.cause());
+                assertEquals(1, failed.cause().getSuppressed().length);
+                assertInstanceOf(PgProcessControlException.class, failed.cause().getSuppressed()[0]);
+                assertFalse(elector.hasFreshOwnership());
+                return store.quarantine();
+            });
+        }).compose(quarantine -> {
+            assertTrue(quarantine.isPresent());
+            return NODES.control(runner, NEW_WRITER).status();
+        }).compose(status -> {
+            assertEquals(PgProcessState.RUNNING, status);
+            return writer.applicationSql(runner, "select 1");
+        }).onSuccess(application -> context.verify(() -> {
+            assertNotEquals(0, application.exitCode(), "An application connection reached the quarantined writer");
+            context.completeNow();
+        })).onFailure(context::failNow);
+    }
+
+    @Test
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgFailoverMonitor",
+        message = "Local supervision operation failed on node pg-node-2",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgDurabilityException.class)
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgTakeover",
+        message = "Re-join cutover failed on node pg-node-2",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgDurabilityException.class)
+    void rejoinKeepsAdmissionClosedWhenAPeerIsLostAfterPublication(VertxTestContext context) {
+        var bounded = takeoverOf(monitorOf(config, elector, store, NEW_WRITER,
+            durabilityOf(NEW_WRITER, Duration.ofSeconds(5))));
+        servingAfterTakeover().compose(serving -> rejoinFormerWriter(serving).compose(ignored -> {
+            coordinator.onUpdate((held, intent) -> coordinator.realUpdate(held, intent).compose(written ->
+                "SERVING".equals(intent.getString("phase"))
+                    ? NODES.node(WRITER).forceStop(runner, NODES.dataDirectory()).map(written)
+                    : Future.succeededFuture(written)));
+            return bounded.restoreAfterRejoin(serving, PgFailoverMode.MANUAL).transform(result -> {
+                coordinator.clearHooks();
+                assertTrue(result.failed(), "Admission opened after a required standby stopped");
+                assertInstanceOf(PgDurabilityException.class, result.cause());
+                return observer().read();
+            });
+        })).compose(read -> {
+            var published = read.orElseThrow();
+            assertTrue(elector.holds(published));
+            assertEquals("SERVING", published.intent().getString("phase"));
+            assertEquals(new PgDurabilityPolicy(3, List.of(WRITER, FOLLOWER)).toJson(),
+                published.intent().getJsonObject("durabilityPolicy"));
+            return store.grant();
+        }).compose(grant -> {
+            assertEquals(PgGrantState.PREPARED, grant.orElseThrow().state());
+            assertEquals(3L, grant.orElseThrow().policyRevision());
+            return NODES.node(NEW_WRITER).applicationSql(runner, "select 1");
+        }).onSuccess(application -> context.verify(() -> {
+            assertNotEquals(0, application.exitCode(), "A client connected without coverage");
+            context.completeNow();
+        })).onFailure(context::failNow);
+    }
+
+    private Future<Void> rejoinFormerWriter(PgControlRecord observed) {
+        return memberStore(WRITER).compose(former -> monitorOf(nodeConfig(WRITER, config.incarnation()),
+            historyElector, former, WRITER, durabilityOf(WRITER, COMMAND_TIMEOUT))
+            .rejoin(observed, NODES.endpoint(NEW_WRITER, WRITER), Duration.ofSeconds(60)));
+    }
+
+    private Future<Void> assertWriterStopped() {
+        return store.grant().compose(grant -> {
+            assertEquals(PgGrantState.CLOSED, grant.orElseThrow().state());
+            return NODES.control(runner, NEW_WRITER).status();
+        }).map(state -> {
+            assertEquals(PgProcessState.STOPPED, state);
+            return null;
+        });
+    }
+
+    @Test
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgTakeover",
+        message = "Re-join cutover failed on node pg-node-2",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgLeaseProtocolException.class)
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgTakeover",
+        message = "Re-join cutover failed on node pg-node-2",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgDurabilityException.class)
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgTakeover",
+        message = "Re-join cutover failed on node pg-node-2",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgLocalStateException.class)
+    void rejoinRefusesStaleOwnershipNosyncAndQuarantineBeforeWithdrawal(VertxTestContext context) {
+        var tagged = config.withMemberTags(java.util.Map.of(WRITER, new PgMemberTags(false, true, false, null)));
+        servingAfterTakeover().compose(serving -> {
+            var stale = new PgControlRecord(serving.controlName(), serving.generation(), serving.revision(),
+                UUID.randomUUID().toString(), serving.intent());
+            return takeoverOf(monitor).restoreAfterRejoin(stale, PgFailoverMode.MANUAL).transform(result -> {
+                assertTrue(result.failed());
+                assertInstanceOf(PgLeaseProtocolException.class, result.cause());
+                return new PgTakeover(tagged, elector, store, monitor).restoreAfterRejoin(serving, PgFailoverMode.MANUAL)
+                    .transform(refused -> {
+                        assertTrue(refused.failed());
+                        assertInstanceOf(PgDurabilityException.class, refused.cause());
+                        return store.grant();
+                    });
+            }).compose(grant -> {
+                assertEquals(PgGrantState.OPEN, grant.orElseThrow().state());
+                return store.quarantine("awaiting reconciliation");
+            }).compose(ignored -> takeoverOf(monitor).restoreAfterRejoin(serving, PgFailoverMode.MANUAL)
+                .transform(result -> {
+                    assertTrue(result.failed());
+                    assertInstanceOf(PgLocalStateException.class, result.cause());
+                    return observer().read();
+                })).map(read -> {
+                    assertEquals(serving, read.orElseThrow());
+                    assertTrue(elector.holds(serving));
+                    return null;
+                });
+        }).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    private Future<PgControlRecord> servingAfterTakeover() {
+        return takeover(STANDBYS, null).compose(this::promoted).compose(held -> follow(held)
+            .compose(ignored -> takeoverOf(monitor).cutover(held, PgFailoverMode.MANUAL)));
+    }
+
     // ---------------------------------------------------------------- a standby stopped before the takeover (plan §9.27)
 
     @Test
@@ -493,17 +816,14 @@ class PgTakeoverIntegrationTest {
     }
 
     private Future<Void> awaitReplay(String nodeId, PgLsn target) {
-        return awaitReplay(nodeId, target, System.nanoTime() + TimeUnit.SECONDS.toNanos(60));
-    }
-
-    private Future<Void> awaitReplay(String nodeId, PgLsn target, long deadline) {
-        return NODES.node(nodeId).sql(runner, "select pg_last_wal_replay_lsn()").compose(observed -> {
-            if (PgLsn.parse(observed.output().strip()).reached(target)) return Future.<Void>succeededFuture();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+        return AsyncLoop.repeatWhile(() -> NODES.node(nodeId).sql(runner, "select pg_last_wal_replay_lsn()").compose(observed -> {
+            if (PgLsn.parse(observed.output().strip()).reached(target)) return Future.succeededFuture(false);
             if (System.nanoTime() >= deadline) {
-                return Future.<Void>failedFuture(new AssertionError(nodeId + " did not replay to " + target));
+                return Future.failedFuture(new AssertionError(nodeId + " did not replay to " + target));
             }
-            return vertx.timer(100).compose(ignored -> awaitReplay(nodeId, target, deadline));
-        });
+            return vertx.timer(100).map(true);
+        }));
     }
 
     // ---------------------------------------------------------------- wrapper over the real durability control
@@ -531,6 +851,7 @@ class PgTakeoverIntegrationTest {
         @Override public Future<List<PgReplicationPeer>> peers() { return real.peers(); }
 
         @Override public Future<Void> confirmCovered(PgDurabilityPolicy policy) {
+            if (followStarted) return real.confirmCovered(policy);
             Future<Void> covered = real.confirmCovered(policy);
             followStarted = true;
             return Future.join(covered, follow.start()).mapEmpty();
@@ -621,6 +942,11 @@ class PgTakeoverIntegrationTest {
 
     private PgFailoverMonitor monitorOf(PgNodeConfig nodeConfig, PgPrimaryElector owner, PgLocalStateStore nodeStore,
                                         String nodeId, PgDurabilityControl durability) {
+        return monitorOf(nodeConfig, owner, nodeStore, nodeId, durability, NODES.control(runner, nodeId));
+    }
+
+    private PgFailoverMonitor monitorOf(PgNodeConfig nodeConfig, PgPrimaryElector owner, PgLocalStateStore nodeStore,
+                                        String nodeId, PgDurabilityControl durability, PgProcessControl process) {
         var node = NODES.node(nodeId);
         String directory = NODES.dataDirectory();
         var gate = new PgHbaAdmissionGate(vertx, runner, node.prefix(), PgSupervisedContainer.PG_CTL, "psql",
@@ -631,7 +957,7 @@ class PgTakeoverIntegrationTest {
         var watchdog = new PgDeviceWatchdog(vertx, stateDirectory.resolve("no-watchdog"),
             stateDirectory.resolve("no-watchdog-timeout"));
         return PgFailoverMonitor.builder().config(nodeConfig).elector(owner).store(nodeStore)
-            .process(NODES.control(runner, nodeId)).gate(gate).watchdog(watchdog).durability(durability)
+            .process(process).gate(gate).watchdog(watchdog).durability(durability)
             .promotion(promotion).positions(positionsOf(nodeId))
             .configuration(new PgSqlConfigurationControl(vertx, runner, node.prefix(), PgSupervisedContainer.PG_CTL, "psql",
                 directory, COMMAND_TIMEOUT)).build();
@@ -663,10 +989,13 @@ class PgTakeoverIntegrationTest {
     }
 
     private Future<Void> waitForLeader(long deadline) {
-        return admin.getAbs(endpoint() + "/v1/status/leader").timeout(1000).send().compose(response -> {
-            if (response.statusCode() == 200 && response.bodyAsString().length() > 2) return Future.succeededFuture();
-            if (System.nanoTime() >= deadline) return Future.failedFuture(new AssertionError("Consul has no leader"));
-            return vertx.timer(100).compose(ignored -> waitForLeader(deadline));
-        });
+        return AsyncLoop.repeatWhile(() -> admin.getAbs(endpoint() + "/v1/status/leader").timeout(1000).send()
+            .compose(response -> {
+                if (response.statusCode() == 200 && response.bodyAsString().length() > 2) {
+                    return Future.succeededFuture(false);
+                }
+                if (System.nanoTime() >= deadline) return Future.failedFuture(new AssertionError("Consul has no leader"));
+                return vertx.timer(100).map(true);
+            }));
     }
 }
