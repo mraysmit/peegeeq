@@ -1,5 +1,6 @@
 package dev.mars.peegeeq.failover;
 
+import dev.mars.peegeeq.api.async.AsyncLoop;
 import dev.mars.peegeeq.failover.consul.ConsulLeaseCoordinator;
 import dev.mars.peegeeq.test.categories.TestCategories;
 import dev.mars.peegeeq.test.containers.TestContainerImages;
@@ -188,6 +189,25 @@ class PgPrimaryElectorQueueingIntegrationTest {
         })).onFailure(context::failNow);
     }
 
+    @Test
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgPrimaryElector",
+        message = "Coordinator request rejected",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgLeaseProtocolException.class)
+    void anOrdinaryUpdateStillCannotReplaceTheOperationId(VertxTestContext context) {
+        elector.createInitialIntent(initialIntent()).compose(held -> elector.update(held,
+            held.intent().put("operationId", UUID.randomUUID().toString())).transform(result -> {
+                assertTrue(result.failed(), "An ordinary update replaced the operation identity");
+                assertInstanceOf(PgLeaseProtocolException.class, result.cause());
+                assertFalse(elector.hasFreshOwnership());
+                return elector.read();
+            }).map(read -> {
+                assertEquals(held, read.orElseThrow());
+                return null;
+            })).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
     /** Serving intent: the pending policy becomes the confirmed policy. */
     private static JsonObject servingIntent(PgControlRecord held) {
         JsonObject intent = held.intent();
@@ -207,10 +227,13 @@ class PgPrimaryElectorQueueingIntegrationTest {
     }
 
     private Future<Void> waitForLeader(long deadline) {
-        return admin.getAbs(endpoint() + "/v1/status/leader").timeout(1000).send().compose(response -> {
-            if (response.statusCode() == 200 && response.bodyAsString().length() > 2) return Future.succeededFuture();
-            if (System.nanoTime() >= deadline) return Future.failedFuture(new AssertionError("Consul has no leader"));
-            return vertx.timer(100).compose(ignored -> waitForLeader(deadline));
-        });
+        return AsyncLoop.repeatWhile(() -> admin.getAbs(endpoint() + "/v1/status/leader").timeout(1000).send()
+            .compose(response -> {
+                if (response.statusCode() == 200 && response.bodyAsString().length() > 2) {
+                    return Future.succeededFuture(false);
+                }
+                if (System.nanoTime() >= deadline) return Future.failedFuture(new AssertionError("Consul has no leader"));
+                return vertx.timer(100).map(true);
+            }));
     }
 }
