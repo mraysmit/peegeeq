@@ -18,8 +18,8 @@ import java.util.Objects;
  *
  * <p>{@link #start} ends there. Policy installation, policy confirmation, and writer activation
  * are {@link #serve}. Bootstrap completion is derived from the confirmed policy, the serving
- * intent, and the open grant; the bootstrap receipt has no result. A rerun after an interruption
- * is refused: resuming the same operation needs the takeover path. Other members are not inspected.
+ * intent and the open grant. The bootstrap receipt has no result. The runtime inspects peers
+ * before either first startup or explicit recovery of an interrupted first policy confirmation or publication.
  */
 public final class PgBootstrap {
     public static final String BOOTSTRAP = "bootstrap";
@@ -31,6 +31,7 @@ public final class PgBootstrap {
     private final PgLocalStateStore store;
     private final PgFailoverMonitor monitor;
     private final PgRenewalLoop loop;
+    private final PgPolicyCutover cutover;
 
     public PgBootstrap(Vertx vertx, PgNodeConfig config, PgPrimaryElector elector, PgClusterConfiguration settings,
                        PgLocalStateStore store, PgFailoverMonitor monitor, PgRenewalLoop loop) {
@@ -41,6 +42,7 @@ public final class PgBootstrap {
         this.store = Objects.requireNonNull(store, "store");
         this.monitor = Objects.requireNonNull(monitor, "monitor");
         this.loop = Objects.requireNonNull(loop, "loop");
+        cutover = new PgPolicyCutover(elector, monitor);
     }
 
     /**
@@ -67,6 +69,20 @@ public final class PgBootstrap {
             });
     }
 
+    /** Reacquire only after a confirmed stop before activation of the original policy. */
+    Future<PgControlRecord> resume(Path requestFile, PgControlRecord observed, PgFailoverMode mode) {
+        return PgBootstrapRequest.load(vertx, requestFile, config).compose(request -> {
+            var recovery = new PgBootstrapRecovery(request, observed, mode);
+            return settings.read().compose(found -> {
+                if (!recovery.matches(config, found)) throw new PgOperatorServer.Conflict();
+                return store.matchesBootstrapHistory(recovery);
+            }).compose(matches -> {
+                if (!matches) throw new PgOperatorServer.Conflict();
+                return elector.resumeInitialIntent(recovery);
+            }).compose(held -> startUnderOwnership(request, held));
+        });
+    }
+
     /**
      * Completes first-start bootstrap on the writer that {@link #start} left running with admission
      * closed and withdrawn intent. In order: ensure a replication slot for every other member, install the
@@ -81,12 +97,27 @@ public final class PgBootstrap {
     public Future<PgControlRecord> serve(PgControlRecord held, PgFailoverMode mode) {
         Objects.requireNonNull(held, "held");
         Objects.requireNonNull(mode, "mode");
-        return PgPolicyCutover.serve(elector, monitor, held, mode)
-            .andThen(outcome -> {
-                if (outcome.failed()) {
-                    logger.error("Bootstrap admission failed on node {}", config.nodeId(), outcome.cause());
-                }
-            });
+        return reportAdmission(cutover.serve(held, mode));
+    }
+
+    Future<PgControlRecord> resumeConfirmed(PgControlRecord held, PgFailoverMode mode) {
+        return reportAdmission(cutover.resumeConfirmed(held, mode));
+    }
+
+    String stopReason() {
+        return switch (cutover.failure()) {
+            case PUBLICATION -> PgSupervisorLoop.PUBLICATION_FAILURE;
+            case COVERAGE -> PgSupervisorLoop.COVERAGE_FAILURE;
+            case OTHER -> PgSupervisorLoop.FAILURE_REASON;
+        };
+    }
+
+    private Future<PgControlRecord> reportAdmission(Future<PgControlRecord> admission) {
+        return admission.andThen(outcome -> {
+            if (outcome.failed()) {
+                logger.error("Bootstrap admission failed on node {}", config.nodeId(), outcome.cause());
+            }
+        });
     }
 
     private Future<PgControlRecord> startUnderOwnership(PgBootstrapRequest request, PgControlRecord held) {
