@@ -2,6 +2,7 @@ package dev.mars.peegeeq.pgqueue;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import dev.mars.peegeeq.api.messaging.MessageHandler;
 import dev.mars.peegeeq.test.PostgreSQLTestConstants;
 import dev.mars.peegeeq.db.PeeGeeQManager;
 import dev.mars.peegeeq.db.config.PeeGeeQConfiguration;
@@ -39,8 +40,10 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Properties;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
@@ -831,99 +834,78 @@ class PartitionedNativeConsumerIntegrationTest {
     }
 
     // ========================================================================
-    // Test 6.11: Rebalance under load 2 consumers, 1000 messages, third joins.
-    // All messages eventually committed, duplicates bounded.
+    // Test 6.11: Rebalance while messages are in flight. Consistent hashing
+    // can assign all four partitions to one instance even after a second joins.
     // ========================================================================
 
     @Test
-    void testRebalanceUnderLoad_noMessageLoss_noInfiniteRedelivery(VertxTestContext testContext) throws Exception {
-        logger.info("=== TEST 6.11: testRebalanceUnderLoad_noMessageLoss_noInfiniteRedelivery STARTED ===");
-
+    void testRebalanceUnderLoad_noMessageLoss_noInfiniteRedelivery(VertxTestContext testContext) {
         String topic = "test-p6-load-" + System.nanoTime();
         String groupName = "group-6-11";
+        Set<String> inserted = new HashSet<>();
+        List<String> deliveries = Collections.synchronizedList(new ArrayList<>());
+        Promise<Void> release = Promise.promise();
+        MessageHandler<String> handler = msg -> {
+            deliveries.add(msg.getId());
+            return release.future();
+        };
 
-        // Insert messages across 4 partitions
+        PgNativeConsumerGroup<String> group1 = new PgNativeConsumerGroup<>(
+                groupName, topic, String.class, adapter, mapper, null, configuration,
+                databaseService, connectionManager, SERVICE_ID);
+        PgNativeConsumerGroup<String> group2 = new PgNativeConsumerGroup<>(
+                groupName, topic, String.class, adapter, mapper, null, configuration,
+                databaseService, connectionManager, SERVICE_ID);
+        PgNativeConsumerGroup<String> group3 = new PgNativeConsumerGroup<>(
+                groupName, topic, String.class, adapter, mapper, null, configuration,
+                databaseService, connectionManager, SERVICE_ID);
+        group1.setMessageHandler(handler);
+        group2.setMessageHandler(handler);
+        group3.setMessageHandler(handler);
+
         createTopic(topic, "OFFSET_WATERMARK")
                 .compose(v -> createSubscription(topic, groupName))
                 .compose(v -> {
-                    // Insert 100 messages across 4 partitions (25 each)
-                    Future<Long> chain = Future.succeededFuture(0L);
+                    Future<Void> chain = Future.succeededFuture();
                     for (int i = 0; i < 100; i++) {
                         String part = "part-" + (i % 4);
                         String payload = "msg-" + i;
-                        int idx = i;
-                        chain = chain.compose(prev -> insertOutboxMessage(topic, part, payload));
+                        chain = chain.compose(prev -> insertOutboxMessage(topic, part, payload)
+                                .map(id -> {
+                                    inserted.add(id.toString());
+                                    return (Void) null;
+                                }));
                     }
                     return chain;
                 })
-                .compose(v -> {
-                    // Start 2 consumer groups processing messages
-                    PgNativeConsumerGroup<String> group1 = new PgNativeConsumerGroup<>(
-                            groupName, topic, String.class,
-                            adapter, mapper, null, configuration, databaseService,
-                            connectionManager, SERVICE_ID
-                    );
-                    group1.setMessageHandler(msg -> Future.succeededFuture());
-
-                    return group1.start()
-                            .compose(started1 -> awaitCondition(
-                                    () -> countAssignedInstances(topic, groupName).map(count -> count >= 1),
-                                    "the first instance's partition assignments"))
-                            .compose(d1 -> {
-                                PgNativeConsumerGroup<String> group2 = new PgNativeConsumerGroup<>(
-                                        groupName, topic, String.class,
-                                        adapter, mapper, null, configuration, databaseService,
-                                        connectionManager, SERVICE_ID
-                                );
-                                group2.setMessageHandler(msg -> Future.succeededFuture());
-
-                                // Once both instances hold partitions, add a third (rebalance under load)
-                                return group2.start()
-                                        .compose(started2 -> awaitCondition(
-                                                () -> countAssignedInstances(topic, groupName).map(count -> count >= 2),
-                                                "partition assignments for two instances"))
-                                        .compose(d2 -> {
-                                            PgNativeConsumerGroup<String> group3 = new PgNativeConsumerGroup<>(
-                                                    groupName, topic, String.class,
-                                                    adapter, mapper, null, configuration, databaseService,
-                                                    connectionManager, SERVICE_ID
-                                            );
-                                            group3.setMessageHandler(msg -> Future.succeededFuture());
-
-                                            // Every message must be committed: no message is lost in the rebalances
-                                            return group3.start()
-                                                    .compose(started3 -> awaitCondition(
-                                                            () -> allMessagesCommitted(topic, groupName),
-                                                            "the commit of all 100 messages"))
-                                                    .compose(d3 -> {
-                                                        // Run watermark sweep
-                                                        WatermarkCalculator calc = new WatermarkCalculator(connectionManager, SERVICE_ID);
-                                                        return calc.calculateAndSweep(topic);
-                                                    })
-                                                    .compose(swept -> {
-                                                        // Check committed offsets across all partitions
-                                                        return connectionManager.withConnection(SERVICE_ID, conn ->
-                                                                conn.preparedQuery(
-                                                                        "SELECT SUM(committed_offset) AS total FROM outbox_partition_offsets " +
-                                                                        "WHERE topic = $1 AND group_name = $2"
-                                                                ).execute(Tuple.of(topic, groupName))
-                                                                .map(rows -> {
-                                                                    long totalOffset = rows.iterator().next().getLong("total");
-                                                                    assertTrue(totalOffset > 0,
-                                                                            "Total committed offsets should be > 0: " + totalOffset);
-                                                                    logger.info("TEST 6.11 PASSED: total committed offset sum={}, swept={}",
-                                                                            totalOffset, swept);
-                                                                    return (Void) null;
-                                                                })
-                                                        );
-                                                    })
-                                                    .transform(TestCleanup.cleanup(group3::stopGracefully));
-                                        })
-                                        .transform(TestCleanup.cleanup(group2::stopGracefully));
-                            })
-                            .transform(TestCleanup.cleanup(group1::stopGracefully));
-                })
-                .onSuccess(v -> testContext.completeNow())
+                .compose(v -> group1.start())
+                .compose(started -> awaitCondition(
+                        () -> Future.succeededFuture(!deliveries.isEmpty()), "a delivery before the rebalance"))
+                .compose(v -> verifyAssignments(topic, groupName, 1))
+                .compose(v -> group2.start())
+                .compose(v -> verifyAssignments(topic, groupName, 2))
+                .compose(v -> group3.start())
+                .compose(v -> verifyAssignments(topic, groupName, 3))
+                // A failed join or assertion must also release handlers before shutdown.
+                .transform(TestCleanup.cleanup(() -> {
+                    release.tryComplete();
+                    return Future.succeededFuture();
+                }))
+                .compose(v -> awaitCondition(() -> allMessagesCommitted(topic, groupName),
+                        "the commit of all 100 messages"))
+                .compose(v -> new WatermarkCalculator(connectionManager, SERVICE_ID).calculateAndSweep(topic))
+                .transform(TestCleanup.cleanup(group3::stopGracefully))
+                .transform(TestCleanup.cleanup(group2::stopGracefully))
+                .transform(TestCleanup.cleanup(group1::stopGracefully))
+                .onSuccess(swept -> testContext.verify(() -> {
+                    assertEquals(100, inserted.size());
+                    assertEquals(inserted, new HashSet<>(deliveries));
+                    assertTrue(deliveries.size() <= 3 * inserted.size(),
+                            "Each generation can deliver each message at most once");
+                    logger.info("TEST 6.11 PASSED: {} deliveries, {} distinct IDs, swept={}",
+                            deliveries.size(), inserted.size(), swept);
+                    testContext.completeNow();
+                }))
                 .onFailure(testContext::failNow);
     }
 
@@ -1303,13 +1285,19 @@ class PartitionedNativeConsumerIntegrationTest {
         );
     }
 
-    private Future<Integer> countAssignedInstances(String topic, String groupName) {
+    private Future<Void> verifyAssignments(String topic, String groupName, int generation) {
         return connectionManager.withConnection(SERVICE_ID, conn ->
                 conn.preparedQuery(
-                        "SELECT COUNT(DISTINCT assigned_instance_id) AS cnt FROM outbox_partition_assignments " +
-                        "WHERE topic = $1 AND group_name = $2"
-                ).execute(Tuple.of(topic, groupName))
-                .map(rows -> rows.iterator().next().getInteger("cnt"))
+                        "SELECT COUNT(DISTINCT partition_key) AS cnt, COUNT(DISTINCT assigned_instance_id) AS owners " +
+                        "FROM outbox_partition_assignments WHERE topic = $1 AND group_name = $2 AND generation = $3"
+                ).execute(Tuple.of(topic, groupName, generation))
+                .map(rows -> {
+                    var row = rows.iterator().next();
+                    assertEquals(4, row.getInteger("cnt"), "Missing partition in generation " + generation);
+                    assertTrue(row.getInteger("owners") > 0);
+                    logger.info("TEST 6.11: generation={}, owners={}", generation, row.getInteger("owners"));
+                    return (Void) null;
+                })
         );
     }
 
