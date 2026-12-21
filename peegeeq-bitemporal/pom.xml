@@ -189,6 +189,9 @@
                     <!-- System properties for test configuration -->
                     <systemPropertyVariables>
                         <logback.configurationFile>src/test/resources/logback-test.xml</logback.configurationFile>
+                        <!-- Reactor builds expose peegeeq-db's concurrent method setting through
+                             target/test-classes. Methods in one class reset the same database. -->
+                        <junit.jupiter.execution.parallel.mode.default>same_thread</junit.jupiter.execution.parallel.mode.default>
                         <junit.jupiter.execution.timeout.default>${test.timeout.default}</junit.jupiter.execution.timeout.default>
                         <junit.jupiter.execution.timeout.testable.method.default>${test.timeout.method}</junit.jupiter.execution.timeout.testable.method.default>
                         <peegeeq.performance.tests>${peegeeq.performance.tests}</peegeeq.performance.tests>
