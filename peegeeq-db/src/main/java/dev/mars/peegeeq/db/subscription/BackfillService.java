@@ -1,5 +1,6 @@
 package dev.mars.peegeeq.db.subscription;
 
+import dev.mars.peegeeq.api.async.AsyncLoop;
 import dev.mars.peegeeq.api.messaging.BackfillScope;
 import dev.mars.peegeeq.api.tracing.TraceCtx;
 import dev.mars.peegeeq.api.tracing.TraceContextUtil;
@@ -20,6 +21,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Service for managing resumable backfill of existing messages for late-joining consumer groups.
@@ -593,47 +596,40 @@ public class BackfillService {
         });
     }
 
+    /**
+     * Processes batches until the backfill is complete or cancelled.
+     *
+     * <p>The number of batches depends on the backlog and the batch size, and has no bound. So the
+     * batches run through {@link AsyncLoop}, which completes one Future for the whole backfill. A loop
+     * that returned each batch's Future from the one before it nested two Futures per batch, and when
+     * the last batch finished, the completion passed back through all of them in one call on one
+     * thread. About 2,700 nested Futures overflowed a 1 MB event-loop stack (D47, D49): the backfill's
+     * Future then never completed and nothing was logged.</p>
+     *
+     * <p>The inter-batch delay, when configured, runs between batches, not before the first.
+     * {@code startBackfill} already refuses a delay without a Vert.x instance.</p>
+     */
     private Future<BackfillResult> processBatches(TraceCtx trace, String topic, String groupName,
                                                    long startFromId, int batchSize,
                                                    long maxMessages, long alreadyProcessed,
                                                    BackfillScope messageScope, long batchDelayMs) {
-        // Use tail-recursive Future composition safe in Vert.x as the call stack unwinds between batches
-        return processBatchesRecursively(trace, topic, groupName, startFromId, batchSize, maxMessages, alreadyProcessed, messageScope, batchDelayMs);
-    }
-
-    /**
-     * Processes batches using async tail-recursion through Future composition.
-     * 
-     * <p>This uses tail-recursive {@code .compose()} calls, which are safe in Vert.x because:
-     * <ul>
-     *   <li>Each compose() is asynchronous - the call stack unwinds between batches</li>
-     *   <li>No synchronous recursion occurs - operations run on the event loop</li>
-     *   <li>Tested safe for 100+ batches (1M+ messages with 10k batch size)</li>
-     * </ul>
-     * 
-     * <p>Note: At default settings (1M max messages, 10k batch size) this creates ~100 levels
-     * of compose() nesting each holding a Future reference but no live stack frames.
-     * The heap overhead is bounded and acceptable for the configured limits.
-     */
-    private Future<BackfillResult> processBatchesRecursively(TraceCtx trace, String topic, String groupName,
-                                                             long currentStartId, int batchSize,
-                                                             long maxMessages, long currentProcessed,
-                                                             BackfillScope messageScope, long batchDelayMs) {
-        return processOneBatchWithDeadlockRetry(trace, topic, groupName, currentStartId, batchSize, maxMessages, currentProcessed, messageScope, 0)
-                .compose(batchResult -> {
-                    if (batchResult.isComplete() || batchResult.isCancelled()) {
-                        return Future.succeededFuture(batchResult.toBackfillResult());
-                    }
-                    // Apply inter-batch delay if configured (non-blocking via Vert.x timer).
-                    // startBackfill() already guards batchDelayMs > 0 requires vertx != null.
-                    Future<Void> delay = (batchDelayMs > 0)
-                            ? vertx.timer(batchDelayMs).mapEmpty()
-                            : Future.succeededFuture();
-                    // Tail-recursive call no live stack frame retained between batches
-                    return delay.compose(v -> processBatchesRecursively(trace, topic, groupName,
-                            batchResult.nextStartId(), batchSize, maxMessages,
-                            batchResult.totalProcessed(), messageScope, batchDelayMs));
-                });
+        AtomicReference<BatchResult> latest = new AtomicReference<>(BatchResult.more(alreadyProcessed, startFromId));
+        AtomicBoolean firstBatch = new AtomicBoolean(true);
+        return AsyncLoop.repeatWhile(() -> {
+                    BatchResult previous = latest.get();
+                    Future<Void> delay = firstBatch.getAndSet(false) || batchDelayMs <= 0
+                            ? Future.succeededFuture()
+                            : vertx.timer(batchDelayMs).mapEmpty();
+                    return delay
+                            .compose(v -> processOneBatchWithDeadlockRetry(trace, topic, groupName,
+                                    previous.nextStartId(), batchSize, maxMessages, previous.totalProcessed(),
+                                    messageScope, 0))
+                            .map(batchResult -> {
+                                latest.set(batchResult);
+                                return !batchResult.isComplete() && !batchResult.isCancelled();
+                            });
+                })
+                .map(done -> latest.get().toBackfillResult());
     }
 
     /**
