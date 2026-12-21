@@ -67,14 +67,20 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *
  * <p><b>Implementation notes (reactive migration):</b>
  * <ul>
- *   <li>Publishing uses batches of 10 with a 5ms inter-batch delay instead of one-at-a-time
- *       recursive {@code .compose()} chains, which caused stack-depth exhaustion and hangs
- *       (~12,000 recursive levels over a 12s run).</li>
+ *   <li>Each loop that repeats until a deadline, a count, or a drained queue completes one
+ *       {@code Promise} and schedules its next step with a timer or {@code runOnContext}, as
+ *       {@code PartitionedConsumptionReleaseGate.continuePublishing} does. A loop written as
+ *       {@code step().compose(v -> loop())} nests one future per iteration, and when the last
+ *       step finishes the completion passes back through every nested future on one event-loop
+ *       thread. The 12-second publisher window runs about 1,400 iterations, which overflowed the
+ *       1 MB thread stack: Vert.x logged nothing, the publisher future never completed, and the
+ *       test timed out after 120 seconds.</li>
+ *   <li>Publishing uses batches of 10 with a 5 ms delay between batches.</li>
  *   <li>Message completion ({@code markCompleted}) uses {@code Future.all()} for concurrent
  *       batch processing instead of serial recursive {@code .compose()} per message, which
  *       was too slow to keep consumers draining ahead of publishers.</li>
- *   <li>Idle/stall detection limits are kept moderate (10002000 rounds) so failures surface
- *       quickly rather than silently waiting 3060s before reporting a stalled loop.</li>
+ *   <li>Idle/stall detection limits are kept moderate (1000 to 2000 rounds) so failures surface
+ *       quickly rather than silently waiting 30 to 60 s before reporting a stalled loop.</li>
  *   <li>In the second test, the OLTP consumer group is subscribed <em>after</em> historical
  *       messages are seeded so it only sees newly-published messages (subscribing before
  *       seeding caused consumed &gt; published assertion mismatches).</li>
@@ -203,7 +209,7 @@ public class P4_BackfillVsOLTPTest extends BaseIntegrationTest {
             .compose(v -> {
                 oltpPublishEnd.set(System.currentTimeMillis());
                 oltpConsumeStart.set(System.currentTimeMillis());
-                return consumeWithLatency(topic, oltpGroup, 20, oltpMessageCount, oltpConsumed, oltpLatencies, 0);
+                return consumeWithLatency(topic, oltpGroup, 20, oltpMessageCount, oltpConsumed, oltpLatencies);
             })
             .onSuccess(v -> oltpConsumeEnd.set(System.currentTimeMillis()));
 
@@ -253,6 +259,9 @@ public class P4_BackfillVsOLTPTest extends BaseIntegrationTest {
         logger.info("=== P4: REGULAR BACKFILL VS NORMAL OLTP THROUGHPUT ===");
 
         String topic = "perf-regular-backfill-" + UUID.randomUUID().toString().substring(0, 8);
+        // Teardown deletes the rows of every listed topic, so the 50,000 seeded rows and the
+        // published load do not stay in the shared database for the classes that run later.
+        testTopics.add(topic);
         String backfillGroup = "backfill-group";
         String oltpGroup = "oltp-group";
 
@@ -289,7 +298,7 @@ public class P4_BackfillVsOLTPTest extends BaseIntegrationTest {
 
                 Future<Void> publisherLoop = publishUntil(testEnd, topic, oltpPayloadSizeBytes, published);
 
-                Future<Void> consumerLoop = consumeUntilDrained(testEnd, topic, oltpGroup, 50, published, consumed, oltpLatencies, 0);
+                Future<Void> consumerLoop = consumeUntilDrained(testEnd, topic, oltpGroup, 50, published, consumed, oltpLatencies);
 
                 return Future.all(backfillLoop, publisherLoop, consumerLoop).mapEmpty();
             })
@@ -351,19 +360,41 @@ public class P4_BackfillVsOLTPTest extends BaseIntegrationTest {
         int targetCount,
         AtomicInteger consumedCount
     ) {
+        Promise<Void> completion = Promise.promise();
+        continueBackfillLoop(topic, group, batchSize, targetCount, consumedCount, completion);
+        return completion.future();
+    }
+
+    private void continueBackfillLoop(
+        String topic,
+        String group,
+        int batchSize,
+        int targetCount,
+        AtomicInteger consumedCount,
+        Promise<Void> completion
+    ) {
+        if (completion.future().isComplete()) {
+            return;
+        }
         if (consumedCount.intValue() >= targetCount) {
-            return Future.succeededFuture();
+            completion.tryComplete();
+            return;
         }
 
-        return fetcher.fetchMessages(topic, group, batchSize)
-            .compose(messages -> {
-                if (messages.isEmpty()) {
-                    return delay(10).compose(v -> runBackfillLoop(topic, group, batchSize, targetCount, consumedCount));
+        fetcher.fetchMessages(topic, group, batchSize)
+            .compose(messages -> messages.isEmpty()
+                ? Future.<Boolean>succeededFuture(false)
+                : markCompletedSequentially(messages, group, topic, consumedCount).map(ignored -> true))
+            .onSuccess(fetchedAny -> {
+                if (fetchedAny) {
+                    manager.getVertx().runOnContext(event ->
+                        continueBackfillLoop(topic, group, batchSize, targetCount, consumedCount, completion));
+                    return;
                 }
-
-                return markCompletedSequentially(messages, group, topic, consumedCount)
-                    .compose(v -> runBackfillLoop(topic, group, batchSize, targetCount, consumedCount));
-            });
+                manager.getVertx().setTimer(10, timerId ->
+                    continueBackfillLoop(topic, group, batchSize, targetCount, consumedCount, completion));
+            })
+            .onFailure(completion::tryFail);
     }
 
     private Future<Void> consumeWithLatency(
@@ -372,26 +403,49 @@ public class P4_BackfillVsOLTPTest extends BaseIntegrationTest {
         int batchSize,
         int targetCount,
         AtomicInteger consumedCount,
-        List<Long> latencies,
-        int emptyPolls
+        List<Long> latencies
     ) {
+        Promise<Void> completion = Promise.promise();
+        continueConsumingWithLatency(topic, group, batchSize, targetCount, consumedCount, latencies, 0, completion);
+        return completion.future();
+    }
+
+    private void continueConsumingWithLatency(
+        String topic,
+        String group,
+        int batchSize,
+        int targetCount,
+        AtomicInteger consumedCount,
+        List<Long> latencies,
+        int emptyPolls,
+        Promise<Void> completion
+    ) {
+        if (completion.future().isComplete()) {
+            return;
+        }
         if (consumedCount.intValue() >= targetCount) {
-            return Future.succeededFuture();
+            completion.tryComplete();
+            return;
         }
         if (emptyPolls > 1000) {
-            return Future.failedFuture("OLTP consume loop stalled before reaching target count");
+            completion.tryFail("OLTP consume loop stalled before reaching target count");
+            return;
         }
 
-        return fetcher.fetchMessages(topic, group, batchSize)
-            .compose(messages -> {
-                if (messages.isEmpty()) {
-                    return delay(10)
-                        .compose(v -> consumeWithLatency(topic, group, batchSize, targetCount, consumedCount, latencies, emptyPolls + 1));
+        fetcher.fetchMessages(topic, group, batchSize)
+            .compose(messages -> messages.isEmpty()
+                ? Future.<Boolean>succeededFuture(false)
+                : markCompletedWithLatency(messages, group, topic, consumedCount, latencies).map(ignored -> true))
+            .onSuccess(fetchedAny -> {
+                if (fetchedAny) {
+                    manager.getVertx().runOnContext(event -> continueConsumingWithLatency(
+                        topic, group, batchSize, targetCount, consumedCount, latencies, 0, completion));
+                    return;
                 }
-
-                return markCompletedWithLatency(messages, group, topic, consumedCount, latencies)
-                    .compose(v -> consumeWithLatency(topic, group, batchSize, targetCount, consumedCount, latencies, 0));
-            });
+                manager.getVertx().setTimer(10, timerId -> continueConsumingWithLatency(
+                    topic, group, batchSize, targetCount, consumedCount, latencies, emptyPolls + 1, completion));
+            })
+            .onFailure(completion::tryFail);
     }
 
     private Future<Void> runRegularBackfillUntil(
@@ -401,20 +455,40 @@ public class P4_BackfillVsOLTPTest extends BaseIntegrationTest {
         long intervalMs,
         AtomicInteger backfillRuns
     ) {
+        Promise<Void> completion = Promise.promise();
+        continueRegularBackfill(testEndEpochMs, topic, backfillGroup, intervalMs, backfillRuns, completion);
+        return completion.future();
+    }
+
+    private void continueRegularBackfill(
+        long testEndEpochMs,
+        String topic,
+        String backfillGroup,
+        long intervalMs,
+        AtomicInteger backfillRuns,
+        Promise<Void> completion
+    ) {
+        if (completion.future().isComplete()) {
+            return;
+        }
         if (System.currentTimeMillis() >= testEndEpochMs) {
-            return Future.succeededFuture();
+            completion.tryComplete();
+            return;
         }
 
-        return backfillService.startBackfill(topic, backfillGroup, 2_000, 0, BackfillScope.ALL_RETAINED)
+        backfillService.startBackfill(topic, backfillGroup, 2_000, 0, BackfillScope.ALL_RETAINED)
             .compose(result -> {
                 if (result.status() != BackfillResult.Status.COMPLETED
                     && result.status() != BackfillResult.Status.ALREADY_COMPLETED
                     && result.status() != BackfillResult.Status.SKIPPED) {
-                    return Future.failedFuture("Unexpected backfill status: " + result.status());
+                    return Future.<Void>failedFuture("Unexpected backfill status: " + result.status());
                 }
                 backfillRuns.incrementAndGet();
-                return delay(intervalMs).compose(v -> runRegularBackfillUntil(testEndEpochMs, topic, backfillGroup, intervalMs, backfillRuns));
-            });
+                return Future.<Void>succeededFuture();
+            })
+            .onSuccess(ignored -> manager.getVertx().setTimer(intervalMs, timerId ->
+                continueRegularBackfill(testEndEpochMs, topic, backfillGroup, intervalMs, backfillRuns, completion)))
+            .onFailure(completion::tryFail);
     }
 
     private Future<Void> publishUntil(
@@ -423,8 +497,24 @@ public class P4_BackfillVsOLTPTest extends BaseIntegrationTest {
         int payloadSizeBytes,
         AtomicInteger published
     ) {
+        Promise<Void> completion = Promise.promise();
+        continuePublishing(testEndEpochMs, topic, payloadSizeBytes, published, completion);
+        return completion.future();
+    }
+
+    private void continuePublishing(
+        long testEndEpochMs,
+        String topic,
+        int payloadSizeBytes,
+        AtomicInteger published,
+        Promise<Void> completion
+    ) {
+        if (completion.future().isComplete()) {
+            return;
+        }
         if (System.currentTimeMillis() >= testEndEpochMs) {
-            return Future.succeededFuture();
+            completion.tryComplete();
+            return;
         }
 
         int batchSize = 10;
@@ -437,9 +527,10 @@ public class P4_BackfillVsOLTPTest extends BaseIntegrationTest {
             }));
         }
 
-        return Future.all(batchFutures)
-            .mapEmpty()
-            .compose(v -> delay(5).compose(t -> publishUntil(testEndEpochMs, topic, payloadSizeBytes, published)));
+        Future.all(batchFutures)
+            .onSuccess(ignored -> manager.getVertx().setTimer(5, timerId ->
+                continuePublishing(testEndEpochMs, topic, payloadSizeBytes, published, completion)))
+            .onFailure(completion::tryFail);
     }
 
     private Future<Void> consumeUntilDrained(
@@ -449,26 +540,50 @@ public class P4_BackfillVsOLTPTest extends BaseIntegrationTest {
         int batchSize,
         AtomicInteger published,
         AtomicInteger consumed,
-        List<Long> latencies,
-        int idleRounds
+        List<Long> latencies
     ) {
+        Promise<Void> completion = Promise.promise();
+        continueDraining(testEndEpochMs, topic, group, batchSize, published, consumed, latencies, 0, completion);
+        return completion.future();
+    }
+
+    private void continueDraining(
+        long testEndEpochMs,
+        String topic,
+        String group,
+        int batchSize,
+        AtomicInteger published,
+        AtomicInteger consumed,
+        List<Long> latencies,
+        int idleRounds,
+        Promise<Void> completion
+    ) {
+        if (completion.future().isComplete()) {
+            return;
+        }
         if (System.currentTimeMillis() >= testEndEpochMs && consumed.intValue() >= published.intValue()) {
-            return Future.succeededFuture();
+            completion.tryComplete();
+            return;
         }
         if (idleRounds > 2000) {
-            return Future.failedFuture("OLTP consumer stalled while draining published workload");
+            completion.tryFail("OLTP consumer stalled while draining published workload");
+            return;
         }
 
-        return fetcher.fetchMessages(topic, group, batchSize)
-            .compose(messages -> {
-                if (messages.isEmpty()) {
-                    return delay(10)
-                        .compose(v -> consumeUntilDrained(testEndEpochMs, topic, group, batchSize, published, consumed, latencies, idleRounds + 1));
+        fetcher.fetchMessages(topic, group, batchSize)
+            .compose(messages -> messages.isEmpty()
+                ? Future.<Boolean>succeededFuture(false)
+                : markCompletedWithLatency(messages, group, topic, consumed, latencies).map(ignored -> true))
+            .onSuccess(fetchedAny -> {
+                if (fetchedAny) {
+                    manager.getVertx().runOnContext(event -> continueDraining(
+                        testEndEpochMs, topic, group, batchSize, published, consumed, latencies, 0, completion));
+                    return;
                 }
-
-                return markCompletedWithLatency(messages, group, topic, consumed, latencies)
-                    .compose(v -> consumeUntilDrained(testEndEpochMs, topic, group, batchSize, published, consumed, latencies, 0));
-            });
+                manager.getVertx().setTimer(10, timerId -> continueDraining(
+                    testEndEpochMs, topic, group, batchSize, published, consumed, latencies, idleRounds + 1, completion));
+            })
+            .onFailure(completion::tryFail);
     }
 
     private Future<Void> markCompletedSequentially(
