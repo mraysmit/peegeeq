@@ -36,9 +36,16 @@ public final class PgTakeover {
      * withdrawn, and carries the confirmed and pending policies unchanged. Returns the acquired record. The caller
      * starts its renewal loop directly afterwards, before promotion.
      *
+     * <p>A record that already names this node as writer is this node's own takeover, which was interrupted or whose
+     * writer was stopped. An operator resumes it here ({@link #resumes}): the operation, the previous writer and the
+     * policies stay the same in a new generation. No other node has acquired the lease since, because the acquisition
+     * is conditional on the observed revision, so this node still holds every acknowledged commit. Automatic mode does
+     * not resume a takeover.
+     *
      * <p>Refused before any coordinator write, so the elector stays available for a later attempt: a record that
-     * still has a lease holder, a record that names this node as writer (that is a re-join), or a confirmed policy that
-     * does not name this node ({@link PgLeaseProtocolException}); quarantine ({@link PgLocalStateException}); in
+     * still has a lease holder; a confirmed policy that does not name this node, or that names the recorded writer,
+     * because only that writer can finish its takeover; a confirmed policy that leaves no other standby to cover the
+     * new writer ({@link PgLeaseProtocolException}); quarantine ({@link PgLocalStateException}); in
      * {@code AUTOMATIC} mode, a candidacy that is not preferred ({@link PgLeaseProtocolException}). A manual takeover
      * names its target and is not ranked. The successor never waits for a reply from the former writer: its exclusion
      * is the former writer's own supervisor's demotion before the lease can expire.
@@ -48,9 +55,10 @@ public final class PgTakeover {
             .compose(ignored -> {
                 Objects.requireNonNull(observed, "observed");
                 Objects.requireNonNull(mode, "mode");
-                requireTakeoverCandidate(observed);
+                requireTakeoverCandidate(observed, mode);
                 return requireNoQuarantine();
             })
+            .compose(ignored -> monitor.requireAcknowledgedHistory(observed.intent().getJsonObject("durabilityPolicy")))
             .compose(ignored -> mode == PgFailoverMode.AUTOMATIC ? requirePreferred(observed)
                 : Future.<Void>succeededFuture())
             .compose(ignored -> elector.acquireAfterRelease(observed, takeoverIntent(observed)))
@@ -62,23 +70,54 @@ public final class PgTakeover {
             });
     }
 
-    private void requireTakeoverCandidate(PgControlRecord observed) {
+    /** Whether the record names this node as writer, so that an acquisition continues this node's own takeover. */
+    boolean resumes(PgControlRecord observed) {
+        return config.nodeId().equals(observed.intent().getString("writerNodeId"));
+    }
+
+    private void requireTakeoverCandidate(PgControlRecord observed, PgFailoverMode mode) {
         JsonObject intent = observed.intent();
         JsonObject confirmed = intent.getJsonObject("durabilityPolicy");
+        String writer = intent.getString("writerNodeId");
         if (observed.leaseHolder() != null) {
             throw new PgLeaseProtocolException("The control record is still owned; a takeover waits until the former "
                 + "lease expires or is released");
         }
-        if (config.nodeId().equals(intent.getString("writerNodeId"))) {
-            throw new PgLeaseProtocolException("The control record names this node as writer; its return is a re-join, "
-                + "not a takeover");
-        }
-        if (confirmed == null || !confirmed.getJsonArray("requiredStandbyNodeIds").contains(config.nodeId())) {
-            throw new PgLeaseProtocolException("A takeover requires a confirmed durability policy that names this node");
+        if (confirmed == null) {
+            throw new PgLeaseProtocolException("A takeover requires a confirmed durability policy");
         }
         if (!config.tagsOf(config.nodeId()).eligibleForTakeover()) {
             throw new PgLeaseProtocolException("This node is tagged nofailover or nosync; it is never a takeover target");
         }
+        if (resumes(observed)) {
+            if (mode == PgFailoverMode.AUTOMATIC) {
+                throw new PgLeaseProtocolException("The control record names this node as writer; an operator resumes "
+                    + "its takeover");
+            }
+            if (!intent.containsKey("previousWriterNodeId")) {
+                throw new PgLeaseProtocolException("This node became the writer by bootstrap; there is no takeover to "
+                    + "resume");
+            }
+        } else if (!names(confirmed, config.nodeId())) {
+            throw new PgLeaseProtocolException("A takeover requires a confirmed durability policy that names this node");
+        } else if (names(confirmed, writer)) {
+            throw new PgLeaseProtocolException("The takeover by " + writer + " is not finished, and no standby could "
+                + "cover this node; resume the takeover on " + writer);
+        }
+        if (remaining(PgDurabilityPolicy.fromJson(confirmed)).isEmpty()) {
+            throw new PgLeaseProtocolException("The confirmed durability policy leaves no standby to cover "
+                + config.nodeId() + " as writer; restore a standby first");
+        }
+    }
+
+    private static boolean names(JsonObject policy, String nodeId) {
+        return policy.getJsonArray("requiredStandbyNodeIds").contains(nodeId);
+    }
+
+    /** The standbys of the policy that can cover this node as writer. A member tagged nosync never can (plan §9.31). */
+    private List<String> remaining(PgDurabilityPolicy confirmed) {
+        return confirmed.requiredStandbyNodeIds().stream()
+            .filter(standby -> !standby.equals(config.nodeId()) && !config.tagsOf(standby).noSync()).toList();
     }
 
     /** In automatic mode only a preferred candidate acquires (plan §9.28, P7d). */
@@ -95,6 +134,7 @@ public final class PgTakeover {
     /** Withdrawn intent for this node, with the observed writer as previous writer and both policies carried. */
     private JsonObject takeoverIntent(PgControlRecord observed) {
         JsonObject history = observed.intent();
+        if (resumes(observed)) return history.put("phase", "WITHDRAWN");
         JsonObject intent = new JsonObject().put("writerNodeId", config.nodeId()).put("phase", "WITHDRAWN")
             .put("operationId", UUID.randomUUID().toString())
             .put("previousWriterNodeId", history.getString("writerNodeId"))
@@ -111,8 +151,8 @@ public final class PgTakeover {
      * or that record with the pending policy this method wrote. Returns the serving record.
      *
      * <p>Refused before any effect: no fresh ownership of exactly {@code held}, a phase other than
-     * {@code WITHDRAWN}, no previous writer or this node as previous writer, or a confirmed policy that
-     * does not name this node ({@link PgLeaseProtocolException}); no completed
+     * {@code WITHDRAWN}, no previous writer or this node as previous writer, or a confirmed policy whose
+     * commits this node does not hold ({@link PgLeaseProtocolException}); no completed
      * {@value PgFailoverMonitor#CHECKPOINT_AFTER_PROMOTE} receipt of this operation
      * ({@link PgPromotionException}); quarantine ({@link PgLocalStateException}); no standby left in
      * the confirmed set once this node is removed ({@link PgDurabilityException}).
@@ -128,8 +168,9 @@ public final class PgTakeover {
                 Objects.requireNonNull(held, "held");
                 Objects.requireNonNull(mode, "mode");
                 requireTakeoverRecord(held);
-                return requirePromotionCompleted(held);
+                return monitor.requireAcknowledgedHistory(held.intent().getJsonObject("durabilityPolicy"));
             })
+            .compose(ignored -> requirePromotionCompleted(held))
             .compose(ignored -> requireNoQuarantine())
             .compose(ignored -> withNextPolicyPending(held))
             .compose(pending -> PgPolicyCutover.serve(elector, monitor, pending, mode))
@@ -146,10 +187,9 @@ public final class PgTakeover {
         JsonObject confirmed = intent.getJsonObject("durabilityPolicy");
         String previous = intent.getString("previousWriterNodeId");
         if (!elector.holds(held) || !"WITHDRAWN".equals(intent.getString("phase"))
-                || previous == null || previous.equals(config.nodeId()) || confirmed == null
-                || !confirmed.getJsonArray("requiredStandbyNodeIds").contains(config.nodeId())) {
+                || previous == null || previous.equals(config.nodeId()) || confirmed == null) {
             throw new PgLeaseProtocolException("The policy cutover requires fresh ownership of a withdrawn takeover "
-                + "record whose confirmed durability policy names this node");
+                + "record that has a confirmed durability policy");
         }
     }
 
@@ -179,9 +219,7 @@ public final class PgTakeover {
     private Future<PgControlRecord> withNextPolicyPending(PgControlRecord held) {
         JsonObject intent = held.intent();
         PgDurabilityPolicy confirmed = PgDurabilityPolicy.fromJson(intent.getJsonObject("durabilityPolicy"));
-        // A member tagged nosync is never in a required set (plan §9.31).
-        List<String> remaining = confirmed.requiredStandbyNodeIds().stream()
-            .filter(standby -> !standby.equals(config.nodeId()) && !config.tagsOf(standby).noSync()).toList();
+        List<String> remaining = remaining(confirmed);
         if (remaining.isEmpty()) {
             throw new PgDurabilityException("No standby of the confirmed policy remains after the promotion of "
                 + config.nodeId() + "; committed-write admission stays closed until a standby is restored");
