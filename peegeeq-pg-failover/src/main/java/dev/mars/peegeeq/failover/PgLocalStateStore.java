@@ -254,6 +254,27 @@ public final class PgLocalStateStore {
         });
     }
 
+    /**
+     * Whether this node completed the installation of exactly this policy as writer, in any generation and operation.
+     * A policy revision is never used twice, so the takeover that installed it does not matter.
+     */
+    Future<Boolean> installedPolicy(JsonObject policy) {
+        String suffix = "+" + PgFailoverMonitor.INSTALL_POLICY + "+" + nodeId + ".json";
+        return serialized(() -> files.exists(path(RECEIPTS))
+            .compose(exists -> exists ? files.readDir(path(RECEIPTS)) : Future.succeededFuture(List.<String>of()))
+            .compose(entries -> {
+                var names = entries.stream().map(entry -> Path.of(entry).getFileName().toString())
+                    .filter(name -> name.endsWith(suffix)).iterator();
+                var installed = new boolean[] {false};
+                return AsyncLoop.repeatWhile(() -> names.hasNext()
+                    ? read(RECEIPTS + "/" + names.next(), PgActionReceipt::fromJson).map(receipt -> {
+                        installed[0] = receipt.filter(found -> found.result() == PgActionResult.COMPLETED
+                            && found.parameters().equals(policy)).isPresent();
+                        return !installed[0];
+                    }) : Future.succeededFuture(false)).map(ignored -> installed[0]);
+            }));
+    }
+
     private Future<Void> closeStoredGrant() {
         return readGrant().compose(current -> current.filter(grant -> grant.state() != PgGrantState.CLOSED)
             .map(grant -> write(GRANT, grant.withState(PgGrantState.CLOSED).toJson()))
