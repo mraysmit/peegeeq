@@ -48,7 +48,7 @@ OD-5).
 | 5. Transactional REST API | REJECTED 2026-09-15 | `docs-design/_archived/superseded-designs/` | None |
 | 6. Partitioned consumption pre-GA gates | COMPLETE, Jenkins build #11, 2026-09-17 | `docs-design/consumer-groups/PEEGEEQ_PARTITIONED_CONSUMPTION_DESIGN.md` | Open defects of this engine are Task 9 work (finding 4, P-1) |
 | 7. Jenkins UI test-result publishing | COMPLETE, Jenkins build #48, 2026-09-05 | Archived register, Task 7 | None |
-| 8. Connection management and PostgreSQL failover | ACTIVE | `docs-design/failover and resilience/PEEGEEQ_PG_CONNECTION_MANAGEMENT_HAPROXY_IMPLEMENTATION_PLAN.md` | Verified bootstrap recovery, supervisor loss and manual recovery after Consul quorum loss (§§9.49–9.54). Verify the published full build, automatic quorum recovery and restored history. Continue phases 8 to 15. |
+| 8. Connection management and PostgreSQL failover | ACTIVE | `docs-design/failover and resilience/PEEGEEQ_PG_CONNECTION_MANAGEMENT_HAPROXY_IMPLEMENTATION_PLAN.md` | Verified bootstrap recovery, supervisor loss, and manual and automatic recovery after Consul quorum loss (§§9.49–9.55). Verify the published full build and restored history. Continue phases 8 to 15. |
 | 9. Delivery-outcome redesign (finding 20) | ACTIVE, waits for Task 8 | `docs-design/consumer-groups/PEEGEEQ_DELIVERY_OUTCOME_REDESIGN_PROPOSAL.md` and its appendix | Owner review of increment 1b corrections (below) |
 | 10. Reduce `docs/` from 24 files to 11 and correct it against the code | COMPLETE 2026-11-26; released ahead of Task 8. Phases 1 to 6 committed as `75313be6`. OD-5 (owner, 2026-11-26): no links in documents; documents refer to each other by name | `docs-design/tasks/PEEGEEQ_DOCUMENTATION_REDUCTION_PLAN.md` (section 12) | The OD-5 change is committed as `282a1726` (2026-11-27). Owner decision whether OD-5 also applies to the 92 other tracked Markdown files that hold links |
 
@@ -171,14 +171,20 @@ after ST1 to ST4, CB1, and CB2").
   pipeline. Both UI modules passed offline Maven validation in the Playwright image. Browser tests
   and the published pipeline run remain open.
 
+**Verified 2026-12-23**
+
+- After two of three Consul servers paused, the writer stopped and no standby became a writer for
+  the full lease time. After they resumed, node 2 took over and committed through HAProxy with no
+  takeover or follow request. The watchdog was off and the original Consul data was preserved.
+  See §9.55.
+
 **Pending, in order**
 
 1. Run the phase 5 Jenkins build from `beginning` through `peegeeq-db` with repair `9e7f12b0` after the owner
    publishes the pipeline changes. Verify both browser suites in that job. Build #43 stopped at the former
    timeout inside `peegeeq-pg-failover`.
-2. Finish phases 8 to 15 (plan §8). Check automatic recovery after quorum loss, reconcile unknown local
-   effects, verify coordinator restore, invalid records and independent sidecar failure, then complete
-   operation deadlines, LISTEN and writer-status recovery in the
+2. Finish phases 8 to 15 (plan §8). Reconcile unknown local effects, verify coordinator restore, invalid records
+   and independent sidecar failure, then complete operation deadlines, LISTEN and writer-status recovery in the
    client tier, shared pooled access in every module, readiness, frozen-node qualification, the three-node target
    stacks with scenarios S1 to S59, and release evidence G-1 to G-7.
 
