@@ -15,7 +15,8 @@ import java.util.function.Function;
 /**
  * Supervises one explicit takeover until the writer stops. The caller owns the settings port,
  * local store and monitor controls. Each attempt owns its lease adapter and uses a single
- * settings snapshot for acquisition, renewal and supervision.
+ * settings snapshot for acquisition, renewal and supervision. A takeover that resumes on its own
+ * node finds PostgreSQL stopped and starts it in recovery first, once no other node can acquire the lease.
  */
 public final class PgSupervisorLoop {
     static final String FAILURE_REASON = "Supervisor failed";
@@ -97,7 +98,8 @@ public final class PgSupervisorLoop {
         var renewal = new PgRenewalLoop(vertx, config, elector, monitor);
         var takeover = new PgTakeover(config, elector, store, monitor);
         return takeover.acquire(observed, mode).compose(held -> renewal.start().compose(started ->
-            monitor.promoteStandby(held)
+            (takeover.resumes(observed) ? monitor.startStandby() : Future.<Void>succeededFuture())
+                .compose(ignored -> monitor.promoteStandby(held))
                 .compose(ignored -> takeover.cutover(held, mode))
                 .map(record -> new PgSupervisorLoop(vertx, config, elector, monitor, renewal, record, mode))
                 .compose(Future::succeededFuture, failure -> stopRenewal(renewal).transform(ended -> {
