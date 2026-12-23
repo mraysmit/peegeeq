@@ -206,7 +206,8 @@ public final class PgFailoverMonitor {
      * Promotes the local standby to a writable PostgreSQL under this node's lease, with application
      * admission closed, and takes the checkpoint that follows a promotion. The record is the takeover
      * record: fresh ownership of exactly {@code held}, {@code WITHDRAWN} intent, a previous writer other
-     * than this node, and a confirmed durability policy that names this node. Anything else, and
+     * than this node, and a confirmed durability policy whose commits this node holds
+     * ({@link #requireAcknowledgedHistory}). Anything else, and
      * quarantine, is refused before any effect and with no receipt. The grant and the gate are closed
      * first, and the watchdog mode is applied as a primary start applies it.
      *
@@ -226,16 +227,16 @@ public final class PgFailoverMonitor {
             JsonObject confirmed = intent.getJsonObject("durabilityPolicy");
             String previous = intent.getString("previousWriterNodeId");
             if (!elector.holds(held) || !"WITHDRAWN".equals(intent.getString("phase"))
-                    || previous == null || previous.equals(config.nodeId()) || confirmed == null
-                    || !confirmed.getJsonArray("requiredStandbyNodeIds").contains(config.nodeId())) {
+                    || previous == null || previous.equals(config.nodeId()) || confirmed == null) {
                 throw new PgLeaseProtocolException("Promotion requires fresh ownership of a withdrawn takeover "
-                    + "record whose confirmed durability policy names this node");
+                    + "record that has a confirmed durability policy");
             }
             if (!config.tagsOf(config.nodeId()).eligibleForTakeover()) {
                 throw new PgLeaseProtocolException("This node is tagged nofailover or nosync; it is never promoted");
             }
             String operation = intent.getString("operationId");
-            return requireNoQuarantine().compose(ignored -> store.closeGrant())
+            return requireNoQuarantine().compose(ignored -> requireAcknowledgedHistory(confirmed))
+                .compose(ignored -> store.closeGrant())
                 .compose(ignored -> gate.close(config.stopTimeout()))
                 .compose(ignored -> applyWatchdogMode())
                 .compose(ignored -> promotion.inRecovery())
@@ -249,6 +250,22 @@ public final class PgFailoverMonitor {
         }).andThen(outcome -> {
             if (outcome.succeeded()) callbacks.fire(PgCallbacks.Event.ON_ROLE_CHANGE, "primary");
         });
+    }
+
+    /**
+     * A new writer must hold every commit that an application was told is durable. This node does when the confirmed
+     * policy requires it as a standby, or when it was the writer that installed that policy. Any other node is refused
+     * ({@link PgLeaseProtocolException}), because its promotion could lose such commits.
+     */
+    Future<Void> requireAcknowledgedHistory(JsonObject confirmed) {
+        return (confirmed.getJsonArray("requiredStandbyNodeIds").contains(config.nodeId())
+            ? Future.succeededFuture(true) : store.installedPolicy(confirmed)).map(held -> {
+                if (!held) {
+                    throw new PgLeaseProtocolException("The confirmed durability policy does not name this node, and "
+                        + "this node did not install it; its data can lack acknowledged commits");
+                }
+                return null;
+            });
     }
 
     /**
