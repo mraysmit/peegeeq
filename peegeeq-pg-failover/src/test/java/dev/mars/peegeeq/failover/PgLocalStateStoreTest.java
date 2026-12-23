@@ -521,6 +521,69 @@ class PgLocalStateStoreTest {
             })));
     }
 
+    @Test void aCompletedPolicyInstallationIsFoundInAnyGenerationAndOperation(Vertx vertx, VertxTestContext context) {
+        PgLocalStateStore.open(vertx, directory, NODE).compose(store -> store.installedPolicy(policy(2, "pg-node-3"))
+            .compose(before -> {
+                assertFalse(before, "A node without receipts reported an installed policy");
+                return install(store, 3, policy(2, "pg-node-3"), PgActionResult.COMPLETED);
+            }).compose(ignored -> install(store, 5, policy(3, "pg-node-2", "pg-node-3"), PgActionResult.COMPLETED))
+            .compose(ignored -> store.installedPolicy(policy(2, "pg-node-3"))).compose(older -> {
+                assertTrue(older, "The policy of an earlier generation was not found");
+                return store.installedPolicy(policy(3, "pg-node-2", "pg-node-3"));
+            }).compose(newer -> {
+                assertTrue(newer, "The policy of the later generation was not found");
+                return store.installedPolicy(policy(4, "pg-node-3"));
+            }).compose(otherRevision -> {
+                assertFalse(otherRevision, "A revision that was never installed was found");
+                return store.installedPolicy(policy(2, "pg-node-2"));
+            })).onSuccess(otherStandby -> context.verify(() -> {
+                assertFalse(otherStandby, "A policy with other standbys was found");
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    @Test void aPolicyInstallationWithoutACompletedReceiptIsNotFound(Vertx vertx, VertxTestContext context) {
+        // The installation is pending, unknown or rejected, or another action completed with the same parameters.
+        PgLocalStateStore.open(vertx, directory, NODE).compose(store ->
+            store.begin(3, OPERATION, PgFailoverMonitor.INSTALL_POLICY, NODE, policy(2, "pg-node-3"))
+                .compose(ignored -> install(store, 4, policy(2, "pg-node-3"), PgActionResult.UNKNOWN))
+                .compose(ignored -> install(store, 5, policy(2, "pg-node-3"), PgActionResult.REJECTED))
+                .compose(ignored -> store.begin(6, OPERATION, "promote", NODE, policy(2, "pg-node-3")))
+                .compose(ignored -> store.record(6, OPERATION, "promote", NODE, PgActionResult.COMPLETED, new JsonObject()))
+                .compose(ignored -> store.installedPolicy(policy(2, "pg-node-3"))))
+            .onSuccess(found -> context.verify(() -> {
+                assertFalse(found, "A policy without a completed installation was reported as installed");
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    @Test
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgLocalStateStore",
+        message = "Node-local storage failed",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = DecodeException.class)
+    void aCorruptInstallationReceiptFailsTheSearch(Vertx vertx, VertxTestContext context) throws IOException {
+        Files.createDirectories(directory.resolve("receipts"));
+        Files.writeString(directory.resolve("receipts").resolve("3+" + OPERATION + "+"
+            + PgFailoverMonitor.INSTALL_POLICY + "+" + NODE + ".json"), "{");
+        PgLocalStateStore.open(vertx, directory, NODE).compose(store -> store.installedPolicy(policy(2, "pg-node-3")))
+            .onComplete(context.failing(failure -> context.verify(() -> {
+                assertInstanceOf(PgLocalStateException.class, failure);
+                context.completeNow();
+            })));
+    }
+
+    private static JsonObject policy(long revision, String... standbys) {
+        return new PgDurabilityPolicy(revision, java.util.List.of(standbys)).toJson();
+    }
+
+    private static Future<PgActionReceipt> install(PgLocalStateStore store, long generation, JsonObject policy,
+                                                   PgActionResult result) {
+        return store.begin(generation, OPERATION, PgFailoverMonitor.INSTALL_POLICY, NODE, policy).compose(ignored ->
+            store.record(generation, OPERATION, PgFailoverMonitor.INSTALL_POLICY, NODE, result, new JsonObject()));
+    }
+
     // ---------------------------------------------------------------- scheduled restart (plan §9.33, OD-59)
 
     @Test void aScheduledRestartIsStoredAndReadBackAfterReopen(Vertx vertx, VertxTestContext context) {
