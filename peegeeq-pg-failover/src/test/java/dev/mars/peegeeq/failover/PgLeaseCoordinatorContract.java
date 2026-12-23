@@ -1182,6 +1182,76 @@ public abstract class PgLeaseCoordinatorContract {
             })).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
     }
 
+    // ---------------------------------------------------------------- the writer resumes its own takeover
+
+    @Test public void aWriterThatResumesItsTakeoverKeepsTheRecordInANewGeneration(VertxTestContext context) {
+        lapsedTakeover().compose(lapsed -> successor().compose(resumed ->
+            resumed.acquireAfterRelease(lapsed, lapsed.intent()).map(acquired -> {
+                assertTrue(resumed.hasFreshOwnership());
+                assertTrue(acquired.generation() > lapsed.generation());
+                assertEquals(lapsed.intent(), acquired.intent());
+                return acquired;
+            }))).onSuccess(acquired -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    @Test
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgPrimaryElector",
+        message = "Coordinator request rejected",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgLeaseProtocolException.class,
+        minOccurrences = 3,
+        maxOccurrences = 3)
+    public void aResumedTakeoverMustKeepItsOperationItsPreviousWriterAndItsPolicies(VertxTestContext context) {
+        lapsedTakeover().compose(lapsed -> {
+            JsonObject otherOperation = lapsed.intent().put("operationId", UUID.randomUUID().toString());
+            JsonObject otherPrevious = lapsed.intent().put("previousWriterNodeId", "pg-node-3");
+            JsonObject otherPolicy = lapsed.intent();
+            otherPolicy.getJsonObject("pendingDurabilityPolicy").put("revision", 7L);
+            return refusedAcquisition(successor(), lapsed, otherOperation)
+                .compose(ignored -> refusedAcquisition(successor(), lapsed, otherPrevious))
+                .compose(ignored -> refusedAcquisition(successor(), lapsed, otherPolicy));
+        }).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    @Test
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgPrimaryElector",
+        message = "Coordinator request rejected",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgLeaseProtocolException.class)
+    public void aWriterWithoutAPreviousWriterHasNoTakeoverToResume(VertxTestContext context) {
+        owner.createInitialIntent(initialIntent("pg-node-1")).compose(held -> owner.release(held))
+            .compose(released -> refusedAcquisition(coordinator(config).map(coordinator -> elector(config, coordinator)),
+                released, released.intent()))
+            .onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    /** The record of a takeover by pg-node-2 whose lease ended before it served. */
+    private Future<PgControlRecord> lapsedTakeover() {
+        return owner.createInitialIntent(initialIntent("pg-node-1")).compose(held -> owner.release(held))
+            .compose(released -> successor().compose(first ->
+                first.acquireAfterRelease(released, takeoverIntent(released, "pg-node-2")).compose(first::release)));
+    }
+
+    private Future<PgPrimaryElector> successor() {
+        var node = nodeConfig(config.incarnation(), "pg-node-2");
+        return coordinator(node).map(coordinator -> elector(node, coordinator));
+    }
+
+    /** An elector accepts one acquisition attempt, so each refusal is judged on an elector of its own. */
+    private Future<Void> refusedAcquisition(Future<PgPrimaryElector> elector, PgControlRecord observed, JsonObject intent) {
+        return elector.compose(contender -> contender.acquireAfterRelease(observed, intent).transform(result -> {
+            assertTrue(result.failed(), "An acquisition that changes the history was accepted: " + intent);
+            assertInstanceOf(PgLeaseProtocolException.class, result.cause());
+            assertFalse(contender.hasFreshOwnership());
+            return owner.read();
+        })).map(current -> {
+            assertEquals(observed, current.orElseThrow());
+            return null;
+        });
+    }
+
     // ---------------------------------------------------------------- helpers
 
     protected PgPrimaryElector elector(PgNodeConfig node, PgLeaseCoordinator coordinator) {
