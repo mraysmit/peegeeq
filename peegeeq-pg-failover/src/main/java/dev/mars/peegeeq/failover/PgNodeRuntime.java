@@ -118,6 +118,7 @@ public final class PgNodeRuntime implements PgOperatorActions {
             }
             PgControlRecord observed = found.orElseThrow();
             if ("/apply".equals(path)) return applyParameters(observed);
+            if ("/standby".equals(path)) return returnAsStandby(observed).map(new JsonObject().put("completed", true));
             return command(path, observed).map(new JsonObject()
                 .put("/restart".equals(path) ? "scheduled" : "completed", true));
         }));
@@ -140,8 +141,7 @@ public final class PgNodeRuntime implements PgOperatorActions {
             return loop.verifyBootstrap(observed, store, request);
         }
         if (observed != null && observed.leaseHolder() != null) throw new PgOperatorServer.Conflict();
-        return process.status().compose(status -> {
-            if (status != PgProcessState.STOPPED) throw new PgOperatorServer.Conflict();
+        return requireStopped().compose(stopped -> {
             if (!"/bootstrap".equals(path) && !"/standby".equals(path)) throw new PgOperatorServer.Conflict();
             return store.hasLocalHistory().compose(found -> {
                 if (found != (observed != null)) throw new PgOperatorServer.Conflict();
@@ -151,6 +151,29 @@ public final class PgNodeRuntime implements PgOperatorActions {
                         controls(), request, mode, observed)).map(this::watch);
             });
         });
+    }
+
+    private Future<Void> requireStopped() {
+        return process.status().map(status -> {
+            if (status != PgProcessState.STOPPED) throw new PgOperatorServer.Conflict();
+            return null;
+        });
+    }
+
+    /**
+     * Starts a standby again after its supervisor ended and its PostgreSQL was stopped. Whether the lease is owned does
+     * not matter: a standby needs no lease. A node that last ran writable is refused, because its history can differ
+     * from the writer's; it has to re-join. So is a quarantined node.
+     */
+    private Future<Void> returnAsStandby(PgControlRecord observed) {
+        if (writer != null || !PgStandbyLoop.canReturn(config, observed)) throw new PgOperatorServer.Conflict();
+        return requireStopped().compose(ignored -> store.quarantine()).compose(quarantine -> {
+            if (quarantine.isPresent()) throw new PgOperatorServer.Conflict();
+            return process.inspect();
+        }).compose(data -> {
+            if (data.isEmpty() || data.orElseThrow().ranAsWriter()) throw new PgOperatorServer.Conflict();
+            return standby.startStandby();
+        }).map(ignored -> startPolling());
     }
 
     private synchronized Void startPolling() {
@@ -216,8 +239,11 @@ public final class PgNodeRuntime implements PgOperatorActions {
         }
         if (observed.leaseHolder() == null) {
             if (!"/takeover".equals(path)) throw new PgOperatorServer.Conflict();
-            return PgSupervisorLoop.takeOver(vertx, config, records, leases, store, controls(), observed,
-                PgFailoverMode.MANUAL).map(this::watch);
+            // This node's own interrupted takeover resumes from a stopped server. Any other promotes a running standby.
+            boolean resumed = config.nodeId().equals(observed.intent().getString("writerNodeId"));
+            return (resumed ? requireStopped() : Future.<Void>succeededFuture()).compose(ignored ->
+                PgSupervisorLoop.takeOver(vertx, config, records, leases, store, controls(), observed,
+                    PgFailoverMode.MANUAL)).map(this::watch);
         }
         JsonObject intent = observed.intent();
         String primary = intent.getString("writerNodeId");
