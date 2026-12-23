@@ -287,26 +287,90 @@ class PgTakeoverAfterExpiryIntegrationTest {
         message = "Takeover acquisition failed on node pg-node-2",
         throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
         throwableType = PgLeaseProtocolException.class)
-    void aNodeTheRecordNamesAsWriterCannotTakeItOverAgain(VertxTestContext context) {
-        // After a takeover the record names the new writer, and the confirmed policy carried from the former writer
-        // still names it until the cutover. When the new writer's lease lapses before the cutover, the record names
-        // that node twice: as writer and in the confirmed policy. Only the writer check can refuse it.
-        var again = new PgPrimaryElector(config, new ConsulLeaseCoordinator(vertx, config, endpoint(), "consul-1", TOKEN));
-        observers.add(again);
+    void anInterruptedTakeoverIsResumedByAnOperatorAndNotAutomatically(VertxTestContext context) {
+        // The new writer's lease ends before its cutover. The record then names that node as writer, and the confirmed
+        // policy carried from the former writer names it too. Its own takeover continues with the same operation.
+        lapsedTakeover().compose(lapsed -> resumedTakeover().acquire(lapsed, PgFailoverMode.AUTOMATIC)
+            .transform(refusal -> {
+                assertTrue(refusal.failed(), "Automatic mode resumed an interrupted takeover");
+                assertInstanceOf(PgLeaseProtocolException.class, refusal.cause());
+                assertTrue(refusal.cause().getMessage().contains("an operator resumes"), refusal.cause().getMessage());
+                return assertUnchanged(lapsed);
+            }).compose(ignored -> resumedTakeover().acquire(lapsed, PgFailoverMode.MANUAL)).map(resumed -> {
+                assertEquals(lapsed.intent(), resumed.intent(), "The resumed takeover changed the record's history");
+                assertTrue(resumed.generation() > lapsed.generation(), "The takeover did not advance the generation");
+                return resumed;
+            })).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    @Test
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgTakeover",
+        message = "Takeover acquisition failed on node pg-node-3",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgLeaseProtocolException.class)
+    void anUnfinishedTakeoverIsRefusedOnAnotherStandby(VertxTestContext context) {
+        // The only standby that could cover the other one is the node whose takeover is unfinished. A takeover here
+        // would end that node's own takeover and could not serve.
+        lapsedTakeover().compose(lapsed -> new PgTakeover(followerConfig, followerElector, followerStore, followerMonitor)
+            .acquire(lapsed, PgFailoverMode.MANUAL).transform(refusal -> {
+                assertTrue(refusal.failed(), "Another standby took over an unfinished takeover");
+                assertInstanceOf(PgLeaseProtocolException.class, refusal.cause());
+                assertTrue(refusal.cause().getMessage().contains("resume the takeover on " + NEW_WRITER),
+                    refusal.cause().getMessage());
+                assertFalse(followerElector.hasFreshOwnership());
+                return assertUnchanged(lapsed);
+            })).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    @Test
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgTakeover",
+        message = "Takeover acquisition failed on node pg-node-2",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgLeaseProtocolException.class)
+    void aTakeoverThatLeavesNoCoveringStandbyIsRefusedBeforeTheLeaseMoves(VertxTestContext context) {
+        formerServing(List.of(NEW_WRITER)).compose(formerElector::release)
+            .compose(released -> takeoverOf(monitor).acquire(released, PgFailoverMode.MANUAL).transform(refusal -> {
+                assertTrue(refusal.failed(), "A node that no standby can cover acquired the lease");
+                assertInstanceOf(PgLeaseProtocolException.class, refusal.cause());
+                assertTrue(refusal.cause().getMessage().contains("restore a standby first"), refusal.cause().getMessage());
+                return assertUnchanged(released);
+            })).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    @Test
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgTakeover",
+        message = "Takeover acquisition failed on node pg-node-2",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgLeaseProtocolException.class)
+    void aServingWriterResumesOnlyWithThePolicyItInstalled(VertxTestContext context) {
+        // The new writer confirmed a policy that names only its follower, and then its lease ended. Only the node that
+        // installed that policy holds every commit it made durable; the installation receipt is the proof.
+        JsonObject policy = new PgDurabilityPolicy(2, List.of(FOLLOWER)).toJson();
         formerServing(STANDBYS).compose(formerElector::release)
             .compose(released -> takeoverOf(monitor).acquire(released, PgFailoverMode.MANUAL))
-            .compose(elector::release)
-            .compose(lapsed -> {
-                assertEquals(NEW_WRITER, lapsed.intent().getString("writerNodeId"));
-                assertTrue(lapsed.intent().getJsonObject("durabilityPolicy").getJsonArray("requiredStandbyNodeIds")
-                    .contains(NEW_WRITER), "The precondition failed: the carried policy does not name the new writer");
-                return new PgTakeover(config, again, store, monitor).acquire(lapsed, PgFailoverMode.MANUAL)
-                    .transform(refusal -> {
-                        assertTrue(refusal.failed(), "A node took over a record that names it as writer");
-                        assertInstanceOf(PgLeaseProtocolException.class, refusal.cause());
-                        return assertUnchanged(lapsed);
-                    });
-            }).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+            .compose(held -> elector.update(held, held.intent().put("pendingDurabilityPolicy", policy)))
+            .compose(pending -> {
+                JsonObject confirmed = pending.intent().put("durabilityPolicy", policy);
+                confirmed.remove("pendingDurabilityPolicy");
+                return elector.update(pending, confirmed);
+            }).compose(elector::release).compose(lapsed -> resumedTakeover().acquire(lapsed, PgFailoverMode.MANUAL)
+                .transform(refusal -> {
+                    assertTrue(refusal.failed(), "A node resumed under a policy that it did not install");
+                    assertInstanceOf(PgLeaseProtocolException.class, refusal.cause());
+                    assertTrue(refusal.cause().getMessage().contains("did not install it"), refusal.cause().getMessage());
+                    return assertUnchanged(lapsed);
+                }).compose(ignored -> store.begin(lapsed.generation(), operationId(lapsed),
+                    PgFailoverMonitor.INSTALL_POLICY, NEW_WRITER, policy))
+                .compose(ignored -> store.record(lapsed.generation(), operationId(lapsed),
+                    PgFailoverMonitor.INSTALL_POLICY, NEW_WRITER, PgActionResult.COMPLETED, new JsonObject()))
+                .compose(ignored -> resumedTakeover().acquire(lapsed, PgFailoverMode.MANUAL)))
+            .onSuccess(resumed -> context.verify(() -> {
+                assertEquals(policy, resumed.intent().getJsonObject("durabilityPolicy"));
+                context.completeNow();
+            })).onFailure(context::failNow);
     }
 
     @Test
@@ -510,6 +574,23 @@ class PgTakeoverAfterExpiryIntegrationTest {
     /** The surviving standby's own supervisor points it at the new writer (P2). */
     private Future<Void> follow(PgControlRecord observed) {
         return followerMonitor.followWriter(observed, NODES.endpoint(NEW_WRITER, FOLLOWER));
+    }
+
+    /** The record of the new writer's takeover whose lease ended before the cutover. */
+    private Future<PgControlRecord> lapsedTakeover() {
+        return formerServing(STANDBYS).compose(formerElector::release)
+            .compose(released -> takeoverOf(monitor).acquire(released, PgFailoverMode.MANUAL)).compose(elector::release)
+            .map(lapsed -> {
+                assertEquals(NEW_WRITER, lapsed.intent().getString("writerNodeId"));
+                assertTrue(lapsed.intent().getJsonObject("durabilityPolicy").getJsonArray("requiredStandbyNodeIds")
+                    .contains(NEW_WRITER), "The precondition failed: the carried policy does not name the new writer");
+                return lapsed;
+            });
+    }
+
+    /** The new writer's takeover after its supervisor started again, with an elector that never held the lease. */
+    private PgTakeover resumedTakeover() {
+        return new PgTakeover(config, observer(), store, monitor);
     }
 
     private PgTakeover takeoverOf(PgFailoverMonitor writerMonitor) {
