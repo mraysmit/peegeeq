@@ -221,6 +221,37 @@ class PgCtlProcessControlIntegrationTest {
             })).onFailure(context::failNow);
     }
 
+    @Test void aRecoveryStartAcceptsAnOptionalConfigurationFileThatDoesNotExist(VertxTestContext context) {
+        // Every node's postgresql.conf includes the managed file, and a cluster without shared settings has none. The
+        // server then logs a line into the output that the start options are read from (plan §9.35, check 1).
+        POSTGRES.exec(runner, "sh", "-c", "printf 'include_if_exists \\047" + PgConfigurationControl.MANAGED_FILE
+                + "\\047\\n' >> " + dataDirectory + "/postgresql.conf")
+            .compose(appended -> {
+                assertEquals(0, appended.exitCode(), appended.output());
+                return control.startInRecovery();
+            }).compose(ignored -> POSTGRES.sql(runner, "select pg_is_in_recovery()"))
+            .onSuccess(recovery -> context.verify(() -> {
+                assertEquals("t", recovery.output().strip());
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    @Test void aSettingWithoutOneNumericValueRefusesTheRecoveryStart(VertxTestContext context) {
+        // postgres exits 0 without a number, or with two. Neither says what the files give.
+        noOrTwoNumbers("no value").compose(ignored -> noOrTwoNumbers("100\n200"))
+            .compose(ignored -> control.status())
+            .onSuccess(status -> context.verify(() -> {
+                assertEquals(PgProcessState.STOPPED, status, "A refused start left PostgreSQL running");
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    private Future<Void> noOrTwoNumbers(String output) {
+        return new PgCtlProcessControl(new RewrittenOutputCommandRunner(runner, "max_connections", real -> output),
+            POSTGRES.prefix(), PgSupervisedContainer.PG_CTL, dataDirectory, POSTGRES.logFile(dataDirectory),
+            COMMAND_TIMEOUT).startInRecovery().transform(start -> refused(start, "Malformed value of max_connections"));
+    }
+
     @Test void theCrashRecoveryBeforeARewindUsesTheControlFileValueWhenItIsHigherThanTheFiles(VertxTestContext context) {
         // A rewind first completes the crash recovery of its target with a start in recovery (plan §9.32, check 3),
         // which aborts like any standby start when the files give a lower value than the control file (check 8). The
