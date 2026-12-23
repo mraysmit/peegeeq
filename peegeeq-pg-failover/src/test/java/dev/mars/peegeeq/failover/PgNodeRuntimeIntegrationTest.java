@@ -29,6 +29,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.Testcontainers;
 import org.testcontainers.containers.GenericContainer;
@@ -74,6 +75,7 @@ class PgNodeRuntimeIntegrationTest {
     private PgSupervisorProcess child;
     private Duration leaseTtl = Duration.ofSeconds(60);
     private final Map<String, HttpServer> proxies = new HashMap<>();
+    private final Map<String, HeldAnswerCommandRunner> held = new HashMap<>();
     private final Promise<Long> competingRevision = Promise.promise();
     private final Promise<Void> acquired = Promise.promise();
     private final Promise<Void> rejected = Promise.promise();
@@ -82,6 +84,7 @@ class PgNodeRuntimeIntegrationTest {
     private volatile int updatesUntilFailure;
     private boolean loseReply;
     private boolean loseStandby;
+    private boolean crashChild;
     private volatile JsonObject resumedIntent;
     private volatile boolean unlockSeen;
 
@@ -239,26 +242,18 @@ class PgNodeRuntimeIntegrationTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"beforeStop", "afterStop"})
+    @ValueSource(strings = {"before:pg_ctl stop", "after:pg_ctl stop"})
     void interruptedRevocationKeepsTheStopPending(String point, Vertx vertx, VertxTestContext context) {
         leaseTtl = Duration.ofSeconds(15);
         child = new PgSupervisorProcess(vertx, directory, WRITER, point);
         provision(vertx, MEMBERS).compose(ignored -> current(SECOND)).compose(record -> {
             assertTrue(record.getBoolean("owned"));
-            var body = new JsonObject().put("nodeId", WRITER).put("generation", record.getLong("generation"))
-                .put("revision", record.getLong("revision"));
-            return client.post(editPort(WRITER), HOST, "/switchover").timeout(15000).sendJsonObject(body)
-                .transform(reply -> {
-                    assertTrue(reply.failed(), "Switchover returned an HTTP response");
-                    assertInstanceOf(Exception.class, reply.cause());
-                    assertFalse(reply.cause() instanceof java.util.concurrent.TimeoutException);
-                    return child.verifyInterruption();
-                }).compose(ignored -> current(SECOND)).compose(after -> {
+            return lostReply("/switchover", record).compose(ignored -> current(SECOND)).compose(after -> {
                     assertEquals(record, after);
                     return checkStopEvidence(vertx, record);
                 }).compose(ignored -> awaitUnowned(vertx, record.getJsonObject("intent")));
         }).compose(released -> {
-            if ("beforeStop".equals(point)) return verifyUnprotected(vertx, released);
+            if (point.startsWith("before:")) return verifyUnprotected(vertx, released);
             return NODES.control(runner, WRITER).status().compose(status -> {
                 assertEquals(PgProcessState.STOPPED, status);
                 return reopenStopped(vertx, released);
@@ -291,26 +286,30 @@ class PgNodeRuntimeIntegrationTest {
     }
 
     private Future<Void> restartAfterCrash(Vertx vertx, JsonObject released) {
-        var file = directory.resolve(WRITER).resolve("deployment.json");
-        var prefix = NODES.node(WRITER).prefix();
-        return PgSupervisorMain.start(vertx, file, prefix).transform(attempt -> {
-            if (attempt.succeeded()) {
-                nodes.put(WRITER, attempt.result());
-                return Future.failedFuture(new AssertionError("Supervisor accepted a running writer"));
-            }
+        return stopAfterRefusedStart(vertx, WRITER).compose(ignored -> reopenStopped(vertx, released));
+    }
+
+    /** A new supervisor refuses the PostgreSQL that an ended one left running. The operator then stops it. */
+    private Future<Void> stopAfterRefusedStart(Vertx vertx, String id) {
+        return startSupervisor(vertx, id).transform(attempt -> {
+            assertTrue(attempt.failed(), "Supervisor accepted a running PostgreSQL");
             assertInstanceOf(IllegalStateException.class, attempt.cause());
             assertEquals("PostgreSQL is already running", attempt.cause().getMessage());
-            return NODES.control(runner, WRITER).stop(Duration.ofSeconds(8));
-        }).compose(ignored -> reopenStopped(vertx, released));
+            return NODES.control(runner, id).stop(Duration.ofSeconds(8));
+        });
+    }
+
+    private Future<Void> startSupervisor(Vertx vertx, String id) {
+        var file = directory.resolve(id).resolve("deployment.json");
+        return PgSupervisorMain.start(vertx, file, NODES.node(id).prefix()).map(runtime -> {
+            nodes.put(id, runtime);
+            return null;
+        });
     }
 
     private Future<Void> reopenStopped(Vertx vertx, JsonObject released) {
-        var file = directory.resolve(WRITER).resolve("deployment.json");
-        return waitForRoute(vertx, null)
-            .compose(ignored -> PgSupervisorMain.start(vertx, file, NODES.node(WRITER).prefix())).compose(runtime -> {
-                nodes.put(WRITER, runtime);
-                return verifyClosed(WRITER);
-            }).compose(ignored -> refused(WRITER, "/bootstrap", new JsonObject().put("nodeId", WRITER)
+        return waitForRoute(vertx, null).compose(ignored -> startSupervisor(vertx, WRITER))
+            .compose(ignored -> verifyClosed(WRITER)).compose(ignored -> refused(WRITER, "/bootstrap", new JsonObject().put("nodeId", WRITER)
                 .put("generation", released.getLong("generation")).put("revision", released.getLong("revision")), 409))
             .compose(ignored -> verifyClosed(WRITER)).compose(ignored -> current(SECOND))
             .compose(after -> {
@@ -396,6 +395,133 @@ class PgNodeRuntimeIntegrationTest {
             .onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
     }
 
+    @Test
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgFailoverMonitor",
+        message = "Local supervision operation failed on node pg-node-2",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgMemberPositionException.class)
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgFailoverMonitor",
+        message = "Local supervision operation failed on node pg-node-3",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgMemberPositionException.class)
+    // One failed renewal, then one failure per standby every 3.5 seconds: a 3 second timeout and the 0.5 second loop.
+    // The lease of 15 seconds and the 30 second limit for the quorum to return allow 14 of them on each standby.
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgPrimaryElector",
+        message = "Coordinator operation failed",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgLeaseProtocolException.class, minOccurrences = 3, maxOccurrences = 29)
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgFailoverMonitor",
+        message = "Demoting local PostgreSQL on node pg-node-1: Lease renewal failed",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgLeaseProtocolException.class)
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgRenewalLoop",
+        message = "Renewal loop ended on node pg-node-1",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgLeaseProtocolException.class)
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgSupervisorLoop",
+        message = "Supervisor ended on node pg-node-1",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgLeaseProtocolException.class)
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgStatusServer",
+        message = "Status request failed: /cluster ",
+        messageMatch = ExpectedErrorLog.MessageMatch.PREFIX,
+        throwable = ExpectedErrorLog.ThrowablePolicy.NONE)
+    void standbyTakesOverWithoutOperatorCommandsAfterTheMajorityReturns(Vertx vertx, VertxTestContext context) {
+        automatic = true;
+        sharedAgent = true;
+        leaseTtl = Duration.ofSeconds(15);
+        // Only a standby that publishes its position runs a query with this condition.
+        for (String id : STANDBYS) {
+            held.put(id, new HeldAnswerCommandRunner(new LocalCommandRunner(vertx), "flushed_lsn is not null"));
+        }
+        provision(vertx, MEMBERS).compose(ignored -> awaitPositions(vertx))
+            .compose(ignored -> current(WRITER)).compose(original -> {
+                assertTrue(original.getBoolean("owned"));
+                assertEquals(1L, original.getLong("generation"));
+                assertEquals(WRITER, original.getJsonObject("intent").getString("writerNodeId"));
+                // Both standbys have read an owned record and have not published yet when the majority is lost.
+                return Future.all(held.get(SECOND).hold(), held.get(THIRD).hold()).timeout(10, TimeUnit.SECONDS)
+                    .compose(ignored -> pauseServer(vertx, SECOND)).compose(ignored -> pauseServer(vertx, THIRD))
+                    .compose(ignored -> {
+                        long expiry = System.nanoTime() + leaseTtl.toNanos();
+                        return releasePositions().compose(released -> awaitStopped(vertx, WRITER, 10))
+                            .compose(stopped -> verifyClosed(WRITER))
+                            .compose(closed -> waitForRoute(vertx, null))
+                            .compose(closed -> verifyTransactionRefused())
+                            .compose(refused -> unavailableControl())
+                            .compose(unknown -> verifyExclusionUntil(vertx, expiry));
+                    })
+                    .transform(TestCleanup.cleanup(this::releasePositions,
+                        () -> resumeServer(vertx, THIRD), () -> resumeServer(vertx, SECOND)))
+                    .compose(ignored -> awaitQuorum(vertx))
+                    .compose(ignored -> awaitSuccessor(vertx, original.getJsonObject("intent")));
+            }).compose(ignored -> waitForRoute(vertx, SECOND))
+            .compose(ignored -> verifyReplacement(2)).compose(ignored -> verifyServing(SECOND))
+            .compose(ignored -> verifyStandby(THIRD)).compose(ignored -> verifyClosed(WRITER))
+            .onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    private Future<Void> releasePositions() {
+        held.values().forEach(HeldAnswerCommandRunner::release);
+        return Future.succeededFuture();
+    }
+
+    /** Every local estimate of the lease ends at the expiry. Elapsed time alone must not admit a writer. */
+    private Future<Void> verifyExclusionUntil(Vertx vertx, long expiry) {
+        return AsyncLoop.repeatWhile(() -> routes().compose(up -> {
+            assertEquals(List.of(), up);
+            return verifyStandby(SECOND);
+        }).compose(ignored -> verifyStandby(THIRD)).compose(ignored -> System.nanoTime() >= expiry
+            ? Future.succeededFuture(false) : vertx.timer(250).map(true)));
+    }
+
+    /**
+     * Waits for the next serving generation. The unowned revision before it can fall between two reads, so it is
+     * not required. The route is read before the record: a routed writer has already published the record that is
+     * read next.
+     */
+    private Future<Void> awaitSuccessor(Vertx vertx, JsonObject intent) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(90);
+        return AsyncLoop.repeatWhile(() -> routes().compose(up -> current(THIRD).compose(record -> {
+            var observed = record.getJsonObject("intent");
+            boolean serving = false;
+            if (record.getLong("generation") == 1L) {
+                assertEquals(intent, observed);
+            } else {
+                assertEquals(2L, record.getLong("generation"));
+                assertTrue(record.getBoolean("owned"));
+                assertEquals(SECOND, observed.getString("writerNodeId"));
+                serving = "SERVING".equals(observed.getString("phase"));
+            }
+            assertTrue(up.isEmpty() || serving && up.equals(List.of(SECOND)), up + " " + record.encode());
+            if (serving) return Future.succeededFuture(false);
+            if (System.nanoTime() >= deadline) return Future.failedFuture(new AssertionError(record.encode()));
+            return vertx.timer(250).map(true);
+        })));
+    }
+
+    private Future<Void> verifyServing(String id) {
+        return client.get(readPort(id), HOST, "/node").bearerTokenAuthentication(readTokens.get(id))
+            .timeout(5000).send().map(reply -> {
+                assertEquals(200, reply.statusCode(), reply.bodyAsString());
+                var node = reply.bodyAsJsonObject();
+                assertEquals("running", node.getString("state"));
+                assertEquals("primary", node.getString("postgresRole"));
+                var grant = node.getJsonObject("grant");
+                assertEquals("OPEN", grant.getString("state"));
+                assertEquals("AUTOMATIC", grant.getString("mode"));
+                assertEquals(2L, grant.getLong("generation"));
+                return null;
+            });
+    }
+
     private Future<Void> unavailableControl() {
         return client.get(readPort(WRITER), HOST, "/cluster").bearerTokenAuthentication(readTokens.get(WRITER))
             .timeout(5000).send().map(reply -> {
@@ -410,13 +536,19 @@ class PgNodeRuntimeIntegrationTest {
     }
 
     private Future<Void> verifyStandby(String id) {
+        return verifyStandby(id, null);
+    }
+
+    /** A running standby. A former writer keeps its closed grant; a node that never served has none. */
+    private Future<Void> verifyStandby(String id, String grantState) {
         return client.get(readPort(id), HOST, "/node").bearerTokenAuthentication(readTokens.get(id))
             .timeout(5000).send().map(reply -> {
                 assertEquals(200, reply.statusCode(), reply.bodyAsString());
                 var node = reply.bodyAsJsonObject();
                 assertEquals("running", node.getString("state"));
                 assertEquals("standby", node.getString("postgresRole"));
-                assertNull(node.getJsonObject("grant"));
+                var grant = node.getJsonObject("grant");
+                assertEquals(grantState, grant == null ? null : grant.getString("state"));
                 return null;
             });
     }
@@ -697,7 +829,7 @@ class PgNodeRuntimeIntegrationTest {
                 boolean interrupt = updatesUntilFailure > 0 && "/v1/txn".equals(request.path())
                     && "check-session".equals(new JsonArray(body).getJsonObject(0).getJsonObject("KV").getString("Verb"))
                     && --updatesUntilFailure == 0;
-                if (interrupt && !loseReply && !loseStandby) {
+                if (interrupt && !loseReply && !loseStandby && !crashChild) {
                     return request.response().setStatusCode(503).end();
                 }
                 if (rejectUnlock && "/v1/txn".equals(request.path()) && new JsonArray(body).stream()
@@ -714,12 +846,15 @@ class PgNodeRuntimeIntegrationTest {
                         resumedIntent = new JsonObject(Buffer.buffer(Base64.getDecoder().decode(value)));
                     }
                 }
-                Long revision = acquisitionRevision(id, request.path(), body);
+                // Only a race test routes both standbys through a proxy.
+                Long revision = proxies.containsKey(THIRD) ? acquisitionRevision(id, request.path(), body) : null;
                 return beforeAcquisition(id, revision).compose(ignored ->
                     stats.requestAbs(request.method(), consulEndpoint(id) + request.uri())
                         .putHeader("X-Consul-Token", tls.token).timeout(2000).sendBuffer(body)).compose(reply -> {
                     if (interrupt) {
                         assertEquals(200, reply.statusCode());
+                        // The transaction is committed. Its supervisor ends before it receives the answer.
+                        if (crashChild) return child.crash();
                         if (loseStandby) {
                             return NODES.node(THIRD).forceStop(runner, NODES.dataDirectory())
                                 .compose(ignored -> request.response().setStatusCode(200).end(reply.body()));
@@ -794,6 +929,206 @@ class PgNodeRuntimeIntegrationTest {
     @Test
     @ExpectedErrorLog(
         logger = "dev.mars.peegeeq.failover.PgTakeover",
+        message = "Takeover acquisition failed on node pg-node-2",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgLeaseProtocolException.class)
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgSupervisorLoop",
+        message = "Supervisor takeover failed on node pg-node-2",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgLeaseProtocolException.class)
+    void aPairWithoutAnotherStandbyCannotResumeWrites(Vertx vertx, VertxTestContext context) {
+        provision(vertx, List.of(WRITER, SECOND)).compose(ignored -> current(WRITER))
+            .compose(record -> command(WRITER, "/switchover", record))
+            .compose(ignored -> awaitReceiverLoss(vertx))
+            .compose(ignored -> current(SECOND)).compose(record -> refused(SECOND, "/takeover",
+                new JsonObject().put("nodeId", SECOND).put("generation", record.getLong("generation"))
+                    .put("revision", record.getLong("revision")), 409)
+                // No standby could cover the new writer, so nothing changes: the standby keeps its data and its role.
+                .compose(ignored -> current(SECOND)).map(after -> {
+                    assertEquals(record, after);
+                    return null;
+                }))
+            .compose(ignored -> NODES.node(SECOND).sql(runner, "select pg_is_in_recovery()")).compose(recovery -> {
+                assertEquals("t", recovery.output().strip(), recovery.output());
+                return waitForRoute(vertx, null);
+            }).compose(ignored -> verifyTransactionRefused())
+            .onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    /** Each step of a takeover, with the control record and the PostgreSQL role that an interruption there leaves. */
+    private enum Interruption {
+        BEFORE_PROMOTION("before:pg_ctl promote", 0, "WITHDRAWN", false, false, true),
+        AFTER_PROMOTION("after:pg_ctl promote", 0, "WITHDRAWN", false, false, false),
+        BEFORE_INSTALLATION("before:alter system set synchronous_standby_names", 0, "WITHDRAWN", false, true, false),
+        AFTER_INSTALLATION("after:alter system set synchronous_standby_names", 0, "WITHDRAWN", false, true, false),
+        AFTER_CONFIRMATION("external", 2, "WITHDRAWN", true, false, false),
+        AFTER_PUBLICATION("external", 3, "SERVING", true, false, false),
+        BEFORE_ADMISSION("before:pg_hba.open.conf /", 0, "SERVING", true, false, false),
+        AFTER_ADMISSION_FILE("after:pg_hba.open.conf /", 0, "SERVING", true, false, false);
+
+        private final String point;
+        private final int lostUpdate;
+        private final String phase;
+        private final boolean confirmed;
+        private final boolean pending;
+        private final boolean recovering;
+
+        /** {@code lostUpdate} counts the updates of the control record; the supervisor ends when that one is written. */
+        Interruption(String point, int lostUpdate, String phase, boolean confirmed, boolean pending, boolean recovering) {
+            this.point = point;
+            this.lostUpdate = lostUpdate;
+            this.phase = phase;
+            this.confirmed = confirmed;
+            this.pending = pending;
+            this.recovering = recovering;
+        }
+    }
+
+    /**
+     * The new writer's supervisor ends during its takeover. Its node still holds every acknowledged commit, and no other
+     * node can finish the takeover, so the operator resumes it there: the same operation in a new generation.
+     */
+    @ParameterizedTest
+    @EnumSource(Interruption.class)
+    void anInterruptedTakeoverResumesOnItsOwnNode(Interruption fault, Vertx vertx, VertxTestContext context) {
+        leaseTtl = Duration.ofSeconds(15);
+        updatesUntilFailure = fault.lostUpdate;
+        crashChild = true;
+        child = new PgSupervisorProcess(vertx, directory, SECOND, fault.point);
+        (fault.lostUpdate == 0 ? Future.<Void>succeededFuture() : proxy(vertx, context, SECOND))
+            .compose(ignored -> provision(vertx, MEMBERS)).compose(ignored -> current(WRITER))
+            .compose(record -> command(WRITER, "/switchover", record)).compose(ignored -> current(THIRD))
+            .compose(released -> interruptTakeover(vertx, released)).compose(record -> {
+                assertEquals(0, updatesUntilFailure);
+                assertTrue(record.getBoolean("owned"));
+                assertEquals(2L, record.getLong("generation"));
+                var intent = record.getJsonObject("intent");
+                assertEquals(SECOND, intent.getString("writerNodeId"));
+                assertEquals(WRITER, intent.getString("previousWriterNodeId"));
+                assertEquals(fault.phase, intent.getString("phase"));
+                assertEquals(fault.confirmed ? List.of(THIRD) : STANDBYS, required(intent, "durabilityPolicy"));
+                assertEquals(fault.pending, intent.containsKey("pendingDurabilityPolicy"));
+                return NODES.node(SECOND).sql(runner, "select pg_is_in_recovery()").compose(role -> {
+                    assertEquals(fault.recovering ? "t" : "f", role.output().strip());
+                    return waitForRoute(vertx, null);
+                }).compose(ignored -> verifyTransactionRefused())
+                    .compose(ignored -> stopAfterRefusedStart(vertx, SECOND))
+                    .compose(ignored -> startSupervisor(vertx, SECOND))
+                    .compose(ignored -> refused(SECOND, "/takeover", request(SECOND, "/takeover", record), 409))
+                    .compose(ignored -> awaitUnowned(vertx, THIRD, 2L, intent))
+                    .compose(lapsed -> waitForRoute(vertx, null).compose(ignored -> fault.confirmed
+                        ? command(SECOND, "/takeover", lapsed).<Void>mapEmpty()
+                        : takeOverAndFollow(vertx, SECOND, THIRD, lapsed)))
+                    .compose(ignored -> verifyResumed(intent, fault.confirmed ? 3L : 2L));
+            }).compose(ignored -> waitForRoute(vertx, SECOND)).compose(ignored -> write(2))
+            .onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    /** The takeover of {@code intent} was finished in generation 3 under the same operation. */
+    private Future<Void> verifyResumed(JsonObject intent, long policyRevision) {
+        return current(THIRD).map(serving -> {
+            assertEquals(3L, serving.getLong("generation"));
+            assertTrue(serving.getBoolean("owned"));
+            var resumed = serving.getJsonObject("intent");
+            assertEquals("SERVING", resumed.getString("phase"));
+            assertEquals(SECOND, resumed.getString("writerNodeId"));
+            assertEquals(WRITER, resumed.getString("previousWriterNodeId"));
+            assertEquals(intent.getString("operationId"), resumed.getString("operationId"));
+            assertEquals(List.of(THIRD), required(resumed, "durabilityPolicy"));
+            assertEquals(policyRevision, resumed.getJsonObject("durabilityPolicy").getLong("revision"));
+            return null;
+        });
+    }
+
+    private static List<?> required(JsonObject intent, String policy) {
+        return intent.getJsonObject(policy).getJsonArray("requiredStandbyNodeIds").getList();
+    }
+
+    /** Commands the takeover that is interrupted, and points the peer at the new writer as an operator does. */
+    private Future<JsonObject> interruptTakeover(Vertx vertx, JsonObject released) {
+        var attempt = lostReply("/takeover", released);
+        var followed = AsyncLoop.repeatWhile(() -> current(THIRD).compose(next -> {
+            if (attempt.isComplete()) return Future.succeededFuture(false);
+            var intent = next.getJsonObject("intent");
+            if (SECOND.equals(intent.getString("writerNodeId")) && intent.containsKey("pendingDurabilityPolicy")) {
+                return command(THIRD, "/follow", next).map(false);
+            }
+            return vertx.timer(100).map(true);
+        }));
+        return Future.join(followed, attempt).compose(ignored -> current(THIRD));
+    }
+
+    /** After the takeover only one covered standby remains, so no other node can replace a writer that lost its supervisor. */
+    @Test void aWriterThatServedAloneWithOnePeerResumesOnItsOwnNode(Vertx vertx, VertxTestContext context) {
+        leaseTtl = Duration.ofSeconds(15);
+        child = new PgSupervisorProcess(vertx, directory, SECOND);
+        provision(vertx, MEMBERS).compose(ignored -> current(WRITER))
+            .compose(record -> command(WRITER, "/switchover", record)).compose(ignored -> current(THIRD))
+            .compose(released -> takeOverAndFollow(vertx, SECOND, THIRD, released))
+            .compose(ignored -> waitForRoute(vertx, SECOND)).compose(ignored -> write(2))
+            .compose(ignored -> current(THIRD)).compose(serving -> child.crash()
+                .compose(ignored -> awaitUnowned(vertx, THIRD, 2L, serving.getJsonObject("intent")))
+                // Without a watchdog PostgreSQL still accepts writes. They must survive the resumed takeover.
+                .compose(lapsed -> write(3).compose(ignored -> stopAfterRefusedStart(vertx, SECOND))
+                    .compose(ignored -> waitForRoute(vertx, null))
+                    .compose(ignored -> startSupervisor(vertx, SECOND))
+                    .compose(ignored -> command(SECOND, "/takeover", lapsed)))
+                .compose(ignored -> verifyResumed(serving.getJsonObject("intent"), 3L)))
+            .compose(ignored -> waitForRoute(vertx, SECOND)).compose(ignored -> write(4))
+            .onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    /** Automatic supervision does not decide what an interrupted takeover left behind. The operator does. */
+    @Test void anInterruptedAutomaticTakeoverWaitsForTheOperator(Vertx vertx, VertxTestContext context) {
+        automatic = true;
+        leaseTtl = Duration.ofSeconds(15);
+        child = new PgSupervisorProcess(vertx, directory, SECOND, "after:pg_ctl promote");
+        provision(vertx, MEMBERS).compose(ignored -> awaitPositions(vertx)).compose(ignored -> current(WRITER))
+            .compose(record -> command(WRITER, "/switchover", record))
+            .compose(ignored -> child.verifyInterruption()).compose(ignored -> current(THIRD)).compose(record -> {
+                assertEquals(2L, record.getLong("generation"));
+                var intent = record.getJsonObject("intent");
+                assertEquals("WITHDRAWN", intent.getString("phase"));
+                return awaitUnowned(vertx, THIRD, 2L, intent)
+                    .compose(lapsed -> stopAfterRefusedStart(vertx, SECOND)
+                        .compose(ignored -> startSupervisor(vertx, SECOND))
+                        .compose(ignored -> verifyUnchanged(vertx, lapsed, 5))
+                        // A server that someone started outside the supervisor is not adopted.
+                        .compose(ignored -> NODES.control(runner, SECOND).startInRecovery())
+                        .compose(ignored -> refused(SECOND, "/takeover", request(SECOND, "/takeover", lapsed), 409))
+                        .compose(ignored -> NODES.control(runner, SECOND).stop(Duration.ofSeconds(8)))
+                        .compose(ignored -> verifyUnchanged(vertx, lapsed, 0))
+                        .compose(ignored -> command(SECOND, "/takeover", lapsed)))
+                    .compose(ignored -> verifyResumed(intent, 2L));
+            }).compose(ignored -> waitForRoute(vertx, SECOND)).compose(ignored -> write(2))
+            .compose(ignored -> verifyStandby(THIRD))
+            .onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    private Future<Void> verifyUnchanged(Vertx vertx, JsonObject record, int seconds) {
+        long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds);
+        return AsyncLoop.repeatWhile(() -> routes().compose(up -> {
+            assertEquals(List.of(), up);
+            return current(THIRD);
+        }).compose(observed -> {
+            assertEquals(record, observed);
+            return System.nanoTime() >= end ? Future.succeededFuture(false) : vertx.timer(250).map(true);
+        }));
+    }
+
+    /**
+     * The peer's supervisor ends before the peer follows the new writer. The takeover fails for lack of coverage. The
+     * operator returns the peer as a standby and resumes the takeover.
+     */
+    @Test
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgFailoverMonitor",
+        message = "Local supervision operation failed on node pg-node-2",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgDurabilityException.class)
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgTakeover",
         message = "Takeover cutover failed on node pg-node-2",
         throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
         throwableType = PgDurabilityException.class)
@@ -802,20 +1137,260 @@ class PgNodeRuntimeIntegrationTest {
         message = "Supervisor takeover failed on node pg-node-2",
         throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
         throwableType = PgDurabilityException.class)
-    void aPairWithoutAnotherStandbyCannotResumeWrites(Vertx vertx, VertxTestContext context) {
-        provision(vertx, List.of(WRITER, SECOND)).compose(ignored -> current(WRITER))
-            .compose(record -> command(WRITER, "/switchover", record))
-            .compose(ignored -> awaitReceiverLoss(vertx))
-            .compose(ignored -> current(SECOND)).compose(record -> refused(SECOND, "/takeover",
-                new JsonObject().put("nodeId", SECOND).put("generation", record.getLong("generation"))
-                    .put("revision", record.getLong("revision")), 503))
-            .compose(ignored -> NODES.control(runner, SECOND).status()).compose(state -> {
-                assertEquals(PgProcessState.STOPPED, state);
-                return waitForRoute(vertx, null);
-            }).compose(ignored -> current(SECOND)).compose(record -> {
-                assertEquals("WITHDRAWN", record.getJsonObject("intent").getString("phase"));
-                return verifyTransactionRefused();
+    void aTakeoverWithoutItsPeerResumesWhenThePeerReturns(Vertx vertx, VertxTestContext context) {
+        leaseTtl = Duration.ofSeconds(15);
+        child = new PgSupervisorProcess(vertx, directory, THIRD, "before:alter system set primary_conninfo");
+        provision(vertx, MEMBERS).compose(ignored -> current(WRITER))
+            .compose(record -> command(WRITER, "/switchover", record)).compose(ignored -> current(SECOND))
+            .compose(released -> {
+                var takeover = client.post(editPort(SECOND), HOST, "/takeover").timeout(90000)
+                    .sendJsonObject(request(SECOND, "/takeover", released));
+                var lost = awaitPendingTakeover(vertx).compose(next -> lostReply("/follow", next));
+                return Future.join(lost, takeover).map(ignored -> takeover.result());
+            }).compose(reply -> {
+                assertEquals(503, reply.statusCode(), reply.bodyAsString());
+                return NODES.control(runner, SECOND).status();
+            }).compose(status -> {
+                assertEquals(PgProcessState.STOPPED, status);
+                return current(SECOND);
+            }).compose(record -> {
+                var intent = record.getJsonObject("intent");
+                assertEquals("WITHDRAWN", intent.getString("phase"));
+                assertEquals(STANDBYS, required(intent, "durabilityPolicy"));
+                return stopAfterRefusedStart(vertx, THIRD).compose(ignored -> startSupervisor(vertx, THIRD))
+                    .compose(ignored -> awaitUnowned(vertx, SECOND, 2L, intent))
+                    // The former writer has to re-join, and the interrupted writer has to resume its takeover.
+                    .compose(lapsed -> refused(WRITER, "/standby", request(WRITER, "/standby", lapsed), 409)
+                        .compose(ignored -> refused(SECOND, "/standby", request(SECOND, "/standby", lapsed), 409))
+                        .compose(ignored -> command(THIRD, "/standby", lapsed))
+                        .compose(ignored -> verifyStandby(THIRD))
+                        .compose(ignored -> refused(THIRD, "/standby", request(THIRD, "/standby", lapsed), 409))
+                        .compose(ignored -> takeOverAndFollow(vertx, SECOND, THIRD, lapsed)))
+                    .compose(ignored -> verifyResumed(intent, 2L));
+            }).compose(ignored -> waitForRoute(vertx, SECOND)).compose(ignored -> write(2))
+            .onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    private Future<JsonObject> awaitPendingTakeover(Vertx vertx) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(40);
+        return AsyncLoop.repeatWhile(() -> current(SECOND).compose(next -> {
+            var intent = next.getJsonObject("intent");
+            if (SECOND.equals(intent.getString("writerNodeId")) && intent.containsKey("pendingDurabilityPolicy")) {
+                return Future.succeededFuture(false);
+            }
+            if (System.nanoTime() >= deadline) return Future.failedFuture(new AssertionError(next.encode()));
+            return vertx.timer(100).map(true);
+        })).compose(ignored -> current(SECOND));
+    }
+
+    /** The peer follows, and its supervisor ends before the follow is confirmed. The writer serves; the peer returns. */
+    @Test void aPeerWithoutASupervisorReturnsUnderTheServingWriter(Vertx vertx, VertxTestContext context) {
+        child = new PgSupervisorProcess(vertx, directory, THIRD, "after:select r.status");
+        provision(vertx, MEMBERS).compose(ignored -> current(WRITER))
+            .compose(record -> command(WRITER, "/switchover", record)).compose(ignored -> current(SECOND))
+            .compose(released -> {
+                var takeover = command(SECOND, "/takeover", released);
+                var lost = awaitPendingTakeover(vertx).compose(next -> lostReply("/follow", next));
+                return Future.join(lost, takeover);
+            }).compose(ignored -> waitForRoute(vertx, SECOND)).compose(ignored -> write(2))
+            .compose(ignored -> stopAfterRefusedStart(vertx, THIRD))
+            .compose(ignored -> startSupervisor(vertx, THIRD))
+            .compose(ignored -> current(SECOND)).compose(serving -> {
+                assertEquals("SERVING", serving.getJsonObject("intent").getString("phase"));
+                assertTrue(serving.getBoolean("owned"));
+                return command(THIRD, "/standby", serving).compose(ignored -> write(3))
+                    .compose(ignored -> verifyStandby(THIRD)).compose(ignored -> current(SECOND)).map(after -> {
+                        assertEquals(serving, after);
+                        return null;
+                    });
             }).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    /** A node that ran writable outside its supervisor can hold other data, and a quarantined node waits for the operator. */
+    @Test void aNodeWhoseDataCanDifferDoesNotReturnAsAStandby(Vertx vertx, VertxTestContext context) {
+        provision(vertx, MEMBERS).compose(ignored -> current(WRITER)).compose(serving ->
+            stopNode(THIRD).compose(ignored -> writeOutsideSupervision(THIRD, false))
+                .compose(ignored -> refusedReturn(vertx, THIRD, serving))
+                .compose(ignored -> stopNode(SECOND))
+                .compose(ignored -> PgLocalStateStore.open(vertx, directory.resolve(SECOND), SECOND))
+                .compose(store -> store.quarantine("operator reconciliation"))
+                .compose(ignored -> refusedReturn(vertx, SECOND, serving)))
+            .onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    private Future<Void> refusedReturn(Vertx vertx, String id, JsonObject record) {
+        return startSupervisor(vertx, id)
+            .compose(ignored -> refused(id, "/standby", request(id, "/standby", record), 409))
+            .compose(ignored -> NODES.control(runner, id).status()).map(status -> {
+                assertEquals(PgProcessState.STOPPED, status);
+                return null;
+            });
+    }
+
+    private Future<Void> stopNode(String id) {
+        return nodes.remove(id).close().compose(ignored -> NODES.control(runner, id).stop(Duration.ofSeconds(8)));
+    }
+
+    /** Every node was stopped. The standbys return, one of them takes over, and the former writer re-joins. */
+    @Test void aStoppedClusterServesAgain(Vertx vertx, VertxTestContext context) {
+        provision(vertx, MEMBERS).compose(ignored -> current(SECOND)).compose(serving ->
+            stopNode(WRITER).compose(ignored -> stopNode(SECOND)).compose(ignored -> stopNode(THIRD))
+                .compose(ignored -> startSupervisor(vertx, WRITER)).compose(ignored -> startSupervisor(vertx, SECOND))
+                .compose(ignored -> startSupervisor(vertx, THIRD))
+                .compose(ignored -> awaitUnowned(vertx, serving.getJsonObject("intent"))))
+            .compose(released -> command(SECOND, "/standby", released)
+                .compose(ignored -> command(THIRD, "/standby", released))
+                .compose(ignored -> takeOverAndFollow(vertx, SECOND, THIRD, released)))
+            .compose(ignored -> current(SECOND)).compose(serving -> command(WRITER, "/rejoin", serving)
+                .compose(ignored -> command(SECOND, "/restore", serving)))
+            .compose(ignored -> waitForRoute(vertx, SECOND)).compose(ignored -> write(2))
+            .compose(ignored -> verifyStandby(WRITER, "CLOSED")).compose(ignored -> verifyStandby(THIRD))
+            .onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    /**
+     * The former writer's supervisor ends during its re-join. The node stays quarantined, its data directory can never
+     * start writable, the writer keeps serving, and a repeated re-join restores the node.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"before:pg_rewind", "after:pg_rewind", "before:pg_basebackup", "after:pg_basebackup"})
+    void anInterruptedRejoinIsRepeated(String point, Vertx vertx, VertxTestContext context) {
+        child = new PgSupervisorProcess(vertx, directory, WRITER, point);
+        provision(vertx, MEMBERS).compose(ignored -> current(SECOND))
+            .compose(record -> command(WRITER, "/switchover", record)).compose(ignored -> current(SECOND))
+            .compose(released -> takeOverAndFollow(vertx, SECOND, THIRD, released))
+            .compose(ignored -> writeOutsideSupervision(WRITER, point.endsWith("pg_basebackup")))
+            .compose(ignored -> current(SECOND)).compose(serving -> lostReply("/rejoin", serving)
+                .compose(ignored -> vertx.fileSystem().readFile(
+                    directory.resolve(WRITER).resolve("quarantine.json").toString()))
+                .compose(quarantine -> {
+                    assertEquals(PgFailoverMonitor.REJOIN_QUARANTINE, quarantine.toJsonObject().getString("reason"));
+                    String data = NODES.dataDirectory();
+                    return inNode(WRITER, "test ! -e " + data + " || test -e " + data + "/standby.signal");
+                }).compose(ignored -> waitForRoute(vertx, SECOND)).compose(ignored -> write(2))
+                .compose(ignored -> startSupervisor(vertx, WRITER))
+                .compose(ignored -> command(WRITER, "/rejoin", serving))
+                .compose(ignored -> command(SECOND, "/restore", serving)))
+            .compose(ignored -> current(SECOND)).compose(restored -> {
+                assertEquals(List.of(WRITER, THIRD), required(restored.getJsonObject("intent"), "durabilityPolicy"));
+                return waitForRoute(vertx, SECOND);
+            }).compose(ignored -> write(3)).compose(ignored -> verifyStandby(WRITER, "CLOSED"))
+            .compose(ignored -> NODES.node(WRITER).sql(runner, "select to_regclass('diverged') is null"))
+            .compose(diverged -> {
+                assertEquals("t", diverged.output().strip(), "The node kept the table that only it had written");
+                return inNode(WRITER, "! ls -d " + NODES.dataDirectory() + ".rejoin-*");
+            })
+            .onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    /**
+     * The stopped node runs writable once and writes a table that no other node has. {@code withoutWal} then removes the
+     * WAL that a rewind needs, so that a re-join has to rebuild the node.
+     */
+    private Future<Void> writeOutsideSupervision(String id, boolean withoutWal) {
+        String data = NODES.dataDirectory();
+        return inNode(id, "rm " + data + "/standby.signal && pg_ctl start -D " + data + " -w -l " + data + ".log"
+            + " && PGOPTIONS=-csynchronous_commit=local psql -X -c 'create table diverged (id int)'"
+            + " && touch " + data + "/standby.signal && pg_ctl stop -D " + data + " -w -m fast"
+            + (withoutWal ? " && rm " + data + "/pg_wal/0*" : ""));
+    }
+
+    /** Only an interrupted re-join explains a missing data directory. Any other loss of it refuses the start. */
+    @Test void aMissingDataDirectoryWithoutAnInterruptedRejoinRefusesTheStart(Vertx vertx, VertxTestContext context) {
+        prepare(vertx, MEMBERS).compose(ignored -> stopNode(THIRD))
+            .compose(ignored -> inNode(THIRD, "rm -rf " + NODES.dataDirectory()))
+            .compose(ignored -> refusedStart(vertx, "pg_ctl status exit 4"))
+            .compose(ignored -> PgLocalStateStore.open(vertx, directory.resolve(THIRD), THIRD))
+            .compose(store -> store.quarantine("operator reconciliation"))
+            .compose(ignored -> refusedStart(vertx, "pg_ctl status exit 4"))
+            .onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    private Future<Void> refusedStart(Vertx vertx, String reason) {
+        return startSupervisor(vertx, THIRD).transform(attempt -> {
+            assertTrue(attempt.failed(), "The supervisor started without a data directory");
+            assertInstanceOf(PgProcessControlException.class, attempt.cause());
+            assertTrue(attempt.cause().getMessage().startsWith(reason), attempt.cause().getMessage());
+            return Future.<Void>succeededFuture();
+        });
+    }
+
+    private Future<Void> inNode(String id, String script) {
+        return NODES.node(id).exec(runner, "sh", "-c", script).map(result -> {
+            assertEquals(0, result.exitCode(), id + " " + script + " " + result.output());
+            return null;
+        });
+    }
+
+    /**
+     * The writer's supervisor ends while it restores synchronous coverage of both peers. The resumed writer serves with
+     * the last confirmed policy, the restore is repeated, and a further failover works.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"before:ANY 2", "after:ANY 2"})
+    void anInterruptedRestoreResumesWithTheConfirmedPolicy(String point, Vertx vertx, VertxTestContext context) {
+        leaseTtl = Duration.ofSeconds(15);
+        child = new PgSupervisorProcess(vertx, directory, SECOND, point);
+        provision(vertx, MEMBERS).compose(ignored -> current(WRITER))
+            .compose(record -> command(WRITER, "/switchover", record)).compose(ignored -> current(THIRD))
+            .compose(released -> takeOverAndFollow(vertx, SECOND, THIRD, released))
+            .compose(ignored -> current(THIRD)).compose(serving -> command(WRITER, "/rejoin", serving)
+                .compose(ignored -> lostReply("/restore", serving)))
+            .compose(ignored -> current(THIRD)).compose(record -> {
+                assertTrue(record.getBoolean("owned"));
+                var intent = record.getJsonObject("intent");
+                assertEquals("WITHDRAWN", intent.getString("phase"));
+                assertEquals(List.of(THIRD), required(intent, "durabilityPolicy"));
+                assertEquals(List.of(WRITER, THIRD), required(intent, "pendingDurabilityPolicy"));
+                return waitForRoute(vertx, null).compose(ignored -> verifyTransactionRefused())
+                    .compose(ignored -> stopAfterRefusedStart(vertx, SECOND))
+                    .compose(ignored -> startSupervisor(vertx, SECOND))
+                    .compose(ignored -> awaitUnowned(vertx, THIRD, 2L, intent))
+                    .compose(lapsed -> command(SECOND, "/takeover", lapsed))
+                    .compose(ignored -> verifyResumed(intent, 4L));
+            }).compose(ignored -> waitForRoute(vertx, SECOND)).compose(ignored -> write(2))
+            .compose(ignored -> current(THIRD)).compose(serving -> command(SECOND, "/restore", serving))
+            .compose(ignored -> current(THIRD)).compose(restored -> {
+                assertEquals(List.of(WRITER, THIRD), required(restored.getJsonObject("intent"), "durabilityPolicy"));
+                return waitForRoute(vertx, SECOND);
+            }).compose(ignored -> write(3)).compose(ignored -> move(vertx, SECOND, THIRD, WRITER, 4))
+            .onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    /** The writer's supervisor ends between the stop and the start of a restart. A standby takes over as usual. */
+    @Test void anInterruptedRestartIsReplacedByATakeover(Vertx vertx, VertxTestContext context) {
+        leaseTtl = Duration.ofSeconds(15);
+        child = new PgSupervisorProcess(vertx, directory, WRITER, "after:pg_ctl stop");
+        String schedule = directory.resolve(WRITER).resolve("scheduled-restart.json").toString();
+        provision(vertx, MEMBERS).compose(ignored -> current(SECOND))
+            .compose(record -> command(WRITER, "/restart", record).compose(ignored -> child.verifyInterruption())
+                .compose(ignored -> waitForRoute(vertx, null))
+                .compose(ignored -> startSupervisor(vertx, WRITER)).compose(ignored -> verifyClosed(WRITER))
+                .compose(ignored -> awaitUnowned(vertx, record.getJsonObject("intent"))))
+            .compose(released -> takeOverAndFollow(vertx, SECOND, THIRD, released))
+            .compose(ignored -> current(SECOND)).compose(serving -> command(WRITER, "/rejoin", serving)
+                .compose(ignored -> command(SECOND, "/restore", serving)))
+            .compose(ignored -> vertx.fileSystem().exists(schedule)).compose(left -> {
+                assertTrue(left, "The interrupted restart left no schedule");
+                return move(vertx, SECOND, WRITER, THIRD, 2);
+            })
+            // The old schedule must not restart the node when it serves again.
+            .compose(ignored -> writerStartedAt()).compose(before -> awaitAbsent(vertx, schedule)
+                .compose(ignored -> writerStartedAt()).map(after -> {
+                    assertEquals(before, after);
+                    return null;
+                }))
+            .compose(ignored -> write(3))
+            .onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    private Future<Void> awaitAbsent(Vertx vertx, String file) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        return AsyncLoop.repeatWhile(() -> vertx.fileSystem().exists(file).compose(exists -> {
+            if (!exists) return Future.succeededFuture(false);
+            if (System.nanoTime() >= deadline) return Future.failedFuture(new AssertionError(file + " still exists"));
+            return vertx.timer(100).map(true);
+        }));
     }
 
     private Future<Void> verifyTransactionRefused() {
@@ -1054,14 +1629,19 @@ class PgNodeRuntimeIntegrationTest {
     }
 
     private Future<JsonObject> awaitUnowned(Vertx vertx, JsonObject intent) {
+        return awaitUnowned(vertx, SECOND, 1L, intent);
+    }
+
+    /** Waits for the expiry. The intent must stay as the last owner left it. */
+    private Future<JsonObject> awaitUnowned(Vertx vertx, String reader, long generation, JsonObject intent) {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
-        return AsyncLoop.repeatWhile(() -> current(SECOND).compose(record -> {
-            assertEquals(1L, record.getLong("generation"));
+        return AsyncLoop.repeatWhile(() -> current(reader).compose(record -> {
+            assertEquals(generation, record.getLong("generation"));
             assertEquals(intent, record.getJsonObject("intent"));
             if (!record.getBoolean("owned")) return Future.succeededFuture(false);
             if (System.nanoTime() >= deadline) return Future.failedFuture(new AssertionError(record.encode()));
             return vertx.timer(250).map(true);
-        })).compose(ignored -> current(SECOND));
+        })).compose(ignored -> current(reader));
     }
 
     @Test void priorPeerHistoryRefusesBootstrapBeforeCreatingControl(Vertx vertx, VertxTestContext context) {
@@ -1179,7 +1759,8 @@ class PgNodeRuntimeIntegrationTest {
             .compose(ignored -> {
                 var prefix = NODES.node(id).prefix();
                 if (child != null && child.nodeId().equals(id)) return child.start(file, prefix);
-                return PgSupervisorMain.start(vertx, file, prefix).map(runtime -> {
+                PgCommandRunner commands = held.containsKey(id) ? held.get(id) : new LocalCommandRunner(vertx);
+                return PgSupervisorMain.start(vertx, file, prefix, commands).map(runtime -> {
                     nodes.put(id, runtime);
                     return null;
                 });
@@ -1210,14 +1791,30 @@ class PgNodeRuntimeIntegrationTest {
     }
 
     private Future<JsonObject> command(String id, String path, JsonObject observed) {
+        return client.post(editPort(id), HOST, path).timeout(100000).sendJsonObject(request(id, path, observed))
+            .map(reply -> {
+                assertEquals(200, reply.statusCode(), id + path + " " + reply.bodyAsString());
+                return reply.bodyAsJsonObject();
+            });
+    }
+
+    private static JsonObject request(String id, String path, JsonObject observed) {
         JsonObject body = new JsonObject().put("nodeId", id)
             .put("generation", observed == null ? 0L : observed.getLong("generation"))
             .put("revision", observed == null ? 0L : observed.getLong("revision"));
-        if ("/rejoin".equals(path)) body.put("allowRebuild", true);
-        return client.post(editPort(id), HOST, path).timeout(100000).sendJsonObject(body).map(reply -> {
-            assertEquals(200, reply.statusCode(), id + path + " " + reply.bodyAsString());
-            return reply.bodyAsJsonObject();
-        });
+        return "/rejoin".equals(path) ? body.put("allowRebuild", true) : body;
+    }
+
+    /** Sends a command to the supervisor process that ends before it can answer. */
+    private Future<Void> lostReply(String path, JsonObject observed) {
+        String id = child.nodeId();
+        return client.post(editPort(id), HOST, path).timeout(90000).sendJsonObject(request(id, path, observed))
+            .transform(reply -> {
+                assertTrue(reply.failed(), id + path + " returned an HTTP response");
+                assertInstanceOf(Exception.class, reply.cause());
+                assertFalse(reply.cause() instanceof java.util.concurrent.TimeoutException);
+                return child.verifyInterruption();
+            });
     }
 
     private Future<Void> applyAndRestart(Vertx vertx) {
@@ -1294,17 +1891,23 @@ class PgNodeRuntimeIntegrationTest {
 
     private Future<Void> waitForRoute(Vertx vertx, String expected) {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(!proxies.containsKey(WRITER) ? 25 : 60);
-        return AsyncLoop.repeatWhile(() -> stats.get(PROXY.getMappedPort(8404), PROXY.getHost(), "/stats;csv")
-            .timeout(3000).send().compose(reply -> {
-                assertEquals(200, reply.statusCode());
-                var up = reply.bodyAsString().lines().filter(line -> line.startsWith("writer,pg-node-"))
-                    .map(line -> line.split(",")).filter(fields -> "UP".equals(fields[17]))
-                    .map(fields -> fields[1]).toList();
-                assertTrue(up.size() <= 1, up.toString());
-                if (expected == null ? up.isEmpty() : up.equals(List.of(expected))) return Future.succeededFuture(false);
-                if (System.nanoTime() >= deadline) return Future.failedFuture(new AssertionError("Up nodes " + up));
-                return vertx.timer(100).map(true);
-            }));
+        return AsyncLoop.repeatWhile(() -> routes().compose(up -> {
+            if (expected == null ? up.isEmpty() : up.equals(List.of(expected))) return Future.succeededFuture(false);
+            if (System.nanoTime() >= deadline) return Future.failedFuture(new AssertionError("Up nodes " + up));
+            return vertx.timer(100).map(true);
+        }));
+    }
+
+    /** The nodes that HAProxy routes writes to. There is never more than one. */
+    private Future<List<String>> routes() {
+        return stats.get(PROXY.getMappedPort(8404), PROXY.getHost(), "/stats;csv").timeout(3000).send().map(reply -> {
+            assertEquals(200, reply.statusCode());
+            var up = reply.bodyAsString().lines().filter(line -> line.startsWith("writer,pg-node-"))
+                .map(line -> line.split(",")).filter(fields -> "UP".equals(fields[17]))
+                .map(fields -> fields[1]).toList();
+            assertTrue(up.size() <= 1, up.toString());
+            return up;
+        });
     }
 
     private Future<Void> write(int number) {
