@@ -106,12 +106,30 @@ public final class PgSupervisorMain {
             identity.setPassword(password);
             return secret(vertx, json, "readTokenFile");
         }).compose(bearer -> secret(vertx, json, "consulTokenFile").compose(token ->
-            process.status().compose(status -> {
-                if (status != PgProcessState.STOPPED) throw new IllegalStateException("PostgreSQL is already running");
-                return PgLocalStateStore.open(vertx, state, config.nodeId());
-            }).compose(store -> new PgNodeRuntime(vertx, config, Map.copyOf(peers), Map.copyOf(endpoints),
-                state, data, prefix, runner,
+            openStore(vertx, state, config.nodeId(), process).compose(store -> new PgNodeRuntime(vertx, config,
+                Map.copyOf(peers), Map.copyOf(endpoints), state, data, prefix, runner,
                 process, store, consul, agent, token, mode).listen(host, read, edit, identity, trust, bearer))));
+    }
+
+    /**
+     * Opens the local state of a node whose PostgreSQL is stopped. The status is read first, because opening closes a
+     * stored grant. A rebuild that was interrupted leaves no data directory; its quarantine proves that, and the
+     * supervisor starts so that the operator can repeat the re-join. Without it a missing directory is refused.
+     */
+    private static Future<PgLocalStateStore> openStore(Vertx vertx, Path state, String nodeId, PgProcessControl process) {
+        return process.status().transform(observed -> {
+            if (observed.succeeded()) {
+                if (observed.result() != PgProcessState.STOPPED) {
+                    throw new IllegalStateException("PostgreSQL is already running");
+                }
+                return PgLocalStateStore.open(vertx, state, nodeId);
+            }
+            return process.inspect().compose(data -> data.isPresent()
+                ? Future.<PgLocalStateStore>failedFuture(observed.cause())
+                : PgLocalStateStore.open(vertx, state, nodeId).compose(store -> store.quarantine().compose(quarantine ->
+                    quarantine.filter(found -> PgFailoverMonitor.REJOIN_QUARANTINE.equals(found.reason())).isPresent()
+                        ? Future.succeededFuture(store) : Future.failedFuture(observed.cause()))));
+        });
     }
 
     private static Future<String> secret(Vertx vertx, JsonObject json, String key) {
