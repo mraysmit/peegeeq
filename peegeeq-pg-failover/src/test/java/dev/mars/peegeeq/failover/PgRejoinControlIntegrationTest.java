@@ -293,6 +293,42 @@ class PgRejoinControlIntegrationTest {
             })).onFailure(context::failNow);
     }
 
+    @Test void anInterruptedRebuildLeavesNoDataDirectoryAndIsRepeated(VertxTestContext context) {
+        // The real base backup runs and is then reported as failed, as for a supervisor that ends after it. The data
+        // path must not show a directory without the inhibitor, because PostgreSQL would start it writable.
+        diverge().compose(ignored -> markConfiguration(WRITER)).compose(digest ->
+            endingAfter("pg_basebackup", WRITER).rebuild(endpoint(NEW_WRITER, WRITER), WRITER, BUDGET)
+                .transform(rebuild -> refused(rebuild, "pg_basebackup failed with exit 1"))
+                .compose(ignored -> process(WRITER).inspect()).compose(observed -> {
+                    assertTrue(observed.isEmpty(), "An interrupted rebuild left a data directory");
+                    return process(WRITER).rebuild(endpoint(NEW_WRITER, WRITER), WRITER, BUDGET);
+                }).compose(ignored -> assertKeptConfigurationAndInhibitor(WRITER, digest)))
+            .compose(ignored -> assertNoLeftovers(WRITER))
+            .compose(ignored -> process(WRITER).startInRecovery())
+            .compose(ignored -> assertHistoryOfTheNewWriterAfterFollow(WRITER))
+            .onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    @Test void aRebuildRemovesWhatAnInterruptedOneLeft(VertxTestContext context) {
+        // The old directory is renamed before its removal, so that an interrupted removal leaves no part of it at the
+        // data path. Here the supervisor ends after the rename, and a part of an earlier copy is there as well.
+        String copy = NODES.dataDirectory() + ".rejoin-copy";
+        process(FOLLOWER).stop(COMMAND_TIMEOUT)
+            .compose(ignored -> endingAfter("mv", FOLLOWER).rebuild(endpoint(WRITER, FOLLOWER), FOLLOWER, BUDGET))
+            .transform(rebuild -> refused(rebuild, "Setting the data directory aside failed with exit 1"))
+            .compose(ignored -> process(FOLLOWER).inspect()).compose(observed -> {
+                assertTrue(observed.isEmpty(), "The renamed directory is still at the data path");
+                return checked(NODES.node(FOLLOWER).exec(runner, "sh", "-c",
+                    "mkdir " + copy + " && printf '15\\n' > " + copy + "/PG_VERSION"));
+            }).compose(ignored -> process(FOLLOWER).rebuild(endpoint(WRITER, FOLLOWER), FOLLOWER, BUDGET))
+            .compose(ignored -> assertNoLeftovers(FOLLOWER))
+            .compose(ignored -> process(FOLLOWER).inspect())
+            .onSuccess(observed -> context.verify(() -> {
+                assertEquals(1, observed.orElseThrow().timeline());
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
     // ---------------------------------------------------------------- source observation (contract 4)
 
     @Test void theWriterIsObservedWithItsIdentityPositionAndTheFollowersUsableSlot(VertxTestContext context) {
@@ -519,6 +555,25 @@ class PgRejoinControlIntegrationTest {
             assertEquals(0, absent.exitCode(), "A successful operation left its saved configuration copy");
             return null;
         });
+    }
+
+    /** The node's process control when its supervisor ends right after {@code command}: it ran, and nothing follows. */
+    private PgProcessControl endingAfter(String command, String nodeId) {
+        String directory = NODES.dataDirectory();
+        var node = NODES.node(nodeId);
+        return new PgCtlProcessControl(new FailsAfterRunningCommandRunner(runner, command), node.prefix(),
+            PgSupervisedContainer.PG_CTL, directory, node.logFile(directory), COMMAND_TIMEOUT);
+    }
+
+    /** Nothing that a rebuild or a rewind created beside the data directory is left. */
+    private Future<Void> assertNoLeftovers(String nodeId) {
+        return checked(NODES.node(nodeId).exec(runner, "sh", "-c", "! ls -d " + NODES.dataDirectory() + ".rejoin-*"));
+    }
+
+    private Future<Void> assertHistoryOfTheNewWriterAfterFollow(String nodeId) {
+        return promotion(nodeId).follow(nodeId, endpoint(NEW_WRITER, nodeId))
+            .compose(ignored -> promotion(nodeId).confirmCaughtUp(nodeId, endpoint(NEW_WRITER, nodeId)))
+            .compose(ignored -> assertHistoryOfTheNewWriter(nodeId));
     }
 
     /** The node holds the new writer's history: the rows written after the takeover, and none of the diverged ones. */
