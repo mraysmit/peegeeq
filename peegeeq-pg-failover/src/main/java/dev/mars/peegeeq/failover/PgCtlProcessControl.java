@@ -22,6 +22,7 @@ import java.util.Optional;
  */
 public final class PgCtlProcessControl implements PgProcessControl {
     private static final Logger logger = LoggerFactory.getLogger(PgCtlProcessControl.class);
+    private static final String INHIBITOR = "/standby.signal";
     private static final int EXIT_RUNNING = 0;
     private static final int EXIT_STOPPED = 3;
     // pg_ctl status exits 4 for a path that does not exist and for a directory that is not a database cluster.
@@ -142,18 +143,23 @@ public final class PgCtlProcessControl implements PgProcessControl {
         }).compose(observed -> observed.orElseThrow().shutDownCleanly() ? Future.<Void>succeededFuture()
                 : recoverAfterCrash(limit))
             .compose(ignored -> saveConfiguration(limit))
-            .compose(ignored -> bounded(limit, remaining -> run(remaining, pgRewind, "-D", dataDirectory,
+            // -R makes pg_rewind write the inhibitor itself, so that an interruption after it cannot leave a directory
+            // that starts writable. The connection settings it adds are replaced by the saved configuration.
+            .compose(ignored -> bounded(limit, remaining -> run(remaining, pgRewind, "-D", dataDirectory, "-R",
                     "--source-server", sourceServer))
                 .map(result -> requireSuccess(result, "pg_rewind"))
-                .transform(rewound -> afterDataChange(limit, rewound.succeeded())
+                .transform(rewound -> afterRewind(limit, rewound.succeeded())
                     .transform(after -> firstFailure(rewound, after))));
     }
 
     /**
      * Refused while PostgreSQL runs. Saves the configuration files when the data directory exists and no saved copy
      * exists, removes the data directory, and takes a base backup through the node's own slot on the source, without
-     * {@code -C}. Then recreates the inhibitor, which a base backup without {@code -R} does not write (plan §9.32,
-     * check 9), restores the saved files, and removes the saved copy. A failed base backup keeps the saved copy.
+     * {@code -C}. The backup is taken beside the data directory. There the inhibitor is created, which a base backup
+     * without {@code -R} does not write (plan §9.32, check 9), and the saved files are restored. Only then does the
+     * copy take the place of the data directory, and the saved files are removed. An interruption at any step
+     * therefore leaves no data directory or a complete one that cannot start writable, never a part of one. The old
+     * directory is renamed before its removal for the same reason. A failed base backup keeps the saved files.
      */
     @Override
     public Future<Void> rebuild(PgWriterEndpoint source, String nodeId, Duration budget) {
@@ -164,14 +170,24 @@ public final class PgCtlProcessControl implements PgProcessControl {
             return Future.failedFuture(new PgProcessControlException("A rebuild requires a positive budget"));
         }
         Budget limit = Budget.of(budget, "Rebuild budget exhausted before the rebuild finished");
+        String copy = dataDirectory + ".rejoin-copy";
+        String old = dataDirectory + ".rejoin-old";
         return requireStopped(limit)
-            .compose(exists -> exists ? saveConfiguration(limit) : Future.<Void>succeededFuture())
-            .compose(ignored -> bounded(limit, remaining -> run(remaining, "rm", "-rf", dataDirectory)))
-            .map(result -> requireSuccess(result, "Removing the data directory"))
-            .compose(ignored -> bounded(limit, remaining -> run(remaining, pgBasebackup, "-d", connection,
-                "-D", dataDirectory, "-Fp", "-Xs", "-S", slot)))
-            .map(result -> requireSuccess(result, "pg_basebackup"))
-            .compose(ignored -> afterDataChange(limit, true));
+            .compose(exists -> !exists ? Future.<Void>succeededFuture() : saveConfiguration(limit)
+                .compose(ignored -> step(limit, "Removing an earlier data directory", "rm", "-rf", old))
+                .compose(ignored -> step(limit, "Setting the data directory aside", "mv", dataDirectory, old)))
+            .compose(ignored -> step(limit, "Removing the data directory", "rm", "-rf", old, copy))
+            .compose(ignored -> step(limit, "pg_basebackup", pgBasebackup, "-d", connection, "-D", copy, "-Fp", "-Xs",
+                "-S", slot))
+            .compose(ignored -> step(limit, "Creating the start inhibitor", "touch", copy + INHIBITOR))
+            .compose(ignored -> restoreConfiguration(limit, copy))
+            .compose(ignored -> step(limit, "Installing the base backup", "mv", copy, dataDirectory))
+            .compose(ignored -> removeSavedConfiguration(limit));
+    }
+
+    /** Runs one command within the budget. A non-zero exit fails with the name of the step. */
+    private Future<Void> step(Budget budget, String action, String... command) {
+        return bounded(budget, remaining -> run(remaining, command)).map(result -> requireSuccess(result, action));
     }
 
     /**
@@ -270,25 +286,27 @@ public final class PgCtlProcessControl implements PgProcessControl {
     }
 
     /**
-     * After a rewind or a base backup: recreates the inhibitor and restores the saved configuration files, each step run
-     * even when the other fails; removes the saved copy only when the change succeeded and both steps did.
+     * After a rewind: recreates the inhibitor and restores the saved configuration files, each step run
+     * even when the other fails; removes the saved copy only when the rewind succeeded and both steps did.
      */
-    private Future<Void> afterDataChange(Budget budget, boolean changeSucceeded) {
+    private Future<Void> afterRewind(Budget budget, boolean rewound) {
         Future<Void> inhibited = bounded(budget, this::inhibit);
-        return inhibited.transform(inhibit -> restoreConfiguration(budget)
+        return inhibited.transform(inhibit -> restoreConfiguration(budget, dataDirectory)
             .transform(restore -> {
                 Future<Void> both = firstFailure(inhibit, restore);
-                if (both.failed() || !changeSucceeded) return both;
-                return bounded(budget, remaining -> run(remaining, "rm", "-rf", saved()))
-                    .map(result -> requireSuccess(result, "Removing the configuration copy"));
+                return both.failed() || !rewound ? both : removeSavedConfiguration(budget);
             }));
     }
 
-    private Future<Void> restoreConfiguration(Budget budget) {
+    private Future<Void> removeSavedConfiguration(Budget budget) {
+        return step(budget, "Removing the configuration copy", "rm", "-rf", saved());
+    }
+
+    private Future<Void> restoreConfiguration(Budget budget, String directory) {
         return bounded(budget, remaining -> run(remaining, "test", "-d", saved())).compose(present -> {
             if (present.exitCode() != 0) return Future.<Void>succeededFuture();
             return bounded(budget, remaining -> run(remaining, "find", saved(), "-maxdepth", "1", "-type", "f",
-                "-name", "*.conf", "-exec", "cp", "-p", "{}", dataDirectory + "/", ";"))
+                "-name", "*.conf", "-exec", "cp", "-p", "{}", directory + "/", ";"))
                 .map(result -> requireSuccess(result, "Restoring the configuration files"));
         });
     }
@@ -354,14 +372,23 @@ public final class PgCtlProcessControl implements PgProcessControl {
                         dataDirectory, "-C", parameter.getKey()))
                     .map(result -> {
                         requireSuccess(result, "postgres -C " + parameter.getKey());
-                        long fromFiles = number(result.output().strip(), "Malformed value of " + parameter.getKey()
-                            + " from postgres -C: " + result.output());
+                        long fromFiles = settingValue(parameter.getKey(), result.output());
                         if (fromControlFile > fromFiles) collected.add("-c " + parameter.getKey() + "=" + fromControlFile);
                         return collected;
                     }));
             }
             return chain;
         });
+    }
+
+    /**
+     * The value that {@code postgres -C} prints. The server logs into the same output, for example that the optional
+     * file {@value PgConfigurationControl#MANAGED_FILE} does not exist yet, so the value is the one line that is a number.
+     */
+    private static long settingValue(String name, String output) {
+        List<String> numbers = output.lines().map(String::strip).filter(line -> line.matches("\\d+")).toList();
+        return number(numbers.size() == 1 ? numbers.get(0) : null,
+            "Malformed value of " + name + " from postgres -C: " + output);
     }
 
     private static Map<String, String> orderedLabels() {
@@ -439,7 +466,7 @@ public final class PgCtlProcessControl implements PgProcessControl {
     }
 
     private String inhibitor() {
-        return dataDirectory + "/standby.signal";
+        return dataDirectory + INHIBITOR;
     }
 
     @FunctionalInterface
