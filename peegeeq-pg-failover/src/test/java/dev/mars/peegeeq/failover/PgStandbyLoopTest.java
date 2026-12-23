@@ -69,6 +69,32 @@ class PgStandbyLoopTest {
         assertEquals(WAIT, PgStandbyLoop.action(config, record(next, true)));
     }
 
+    @Test void aStandbyThatThePolicyRequiresCanReturnWhetherOrNotTheLeaseIsOwned() {
+        assertTrue(PgStandbyLoop.canReturn(config, record(serving, true)));
+        assertTrue(PgStandbyLoop.canReturn(config, record(serving, false)));
+        // Another standby's takeover is not cut over yet: the confirmed policy names the new writer and this standby.
+        var unfinished = serving.copy().put("writerNodeId", "c").put("previousWriterNodeId", "a")
+            .put("phase", "WITHDRAWN");
+        assertTrue(PgStandbyLoop.canReturn(config, record(unfinished, false)));
+    }
+
+    @Test void aWriterAndANodeOutsideThePolicyCannotReturnAsAStandby() {
+        var policy = new PgDurabilityPolicy(2, List.of("c")).toJson();
+        assertFalse(PgStandbyLoop.canReturn(config, record(serving.copy().put("durabilityPolicy", policy), true)));
+        // This node's own takeover is not cut over: the confirmed policy still names it.
+        assertFalse(PgStandbyLoop.canReturn(config, record(serving.copy().put("writerNodeId", "b"), false)));
+    }
+
+    @Test void beforeTheFirstConfirmationThePendingPolicyNamesTheStandbys() {
+        var bootstrap = serving.copy().put("phase", "WITHDRAWN");
+        bootstrap.put("pendingDurabilityPolicy", bootstrap.remove("durabilityPolicy"));
+        assertTrue(PgStandbyLoop.canReturn(config, record(bootstrap, true)));
+        // Once a policy is confirmed, a pending one does not count.
+        var restoring = serving.copy().put("durabilityPolicy", new PgDurabilityPolicy(2, List.of("c")).toJson())
+            .put("pendingDurabilityPolicy", new PgDurabilityPolicy(3, List.of("b", "c")).toJson());
+        assertFalse(PgStandbyLoop.canReturn(config, record(restoring, true)));
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"throw", "failed", "null"})
     void aFailedObservationRetriesAndStopWaitsForTheActiveOne(String mode, Vertx vertx, VertxTestContext context) {
