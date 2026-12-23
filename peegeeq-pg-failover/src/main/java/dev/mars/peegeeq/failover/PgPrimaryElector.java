@@ -83,7 +83,8 @@ public final class PgPrimaryElector {
     /**
      * Takes over retained, unowned history at the revision the caller read. The intent is
      * withdrawn, names this node as writer and the released writer as previous writer, and
-     * carries the confirmed and pending policy unchanged.
+     * carries the confirmed and pending policy unchanged. When the history already names this node
+     * as writer, its own takeover continues: the operation and the previous writer stay the same.
      */
     public Future<PgControlRecord> acquireAfterRelease(PgControlRecord released, JsonObject intent) {
         final long current;
@@ -101,9 +102,12 @@ public final class PgPrimaryElector {
             }
             JsonObject history = validateIntent(released.intent());
             JsonObject value = validateIntent(intent);
+            boolean resumed = config.nodeId().equals(history.getString("writerNodeId"));
+            String previous = history.getString(resumed ? "previousWriterNodeId" : "writerNodeId");
             if (!config.nodeId().equals(value.getString("writerNodeId"))
                     || !"WITHDRAWN".equals(value.getString("phase"))
-                    || !history.getString("writerNodeId").equals(value.getString("previousWriterNodeId"))
+                    || previous == null || !previous.equals(value.getString("previousWriterNodeId"))
+                    || resumed && !history.getString("operationId").equals(value.getString("operationId"))
                     || !Objects.equals(history.getJsonObject("durabilityPolicy"), value.getJsonObject("durabilityPolicy"))
                     || !Objects.equals(history.getJsonObject("pendingDurabilityPolicy"),
                         value.getJsonObject("pendingDurabilityPolicy"))) {
