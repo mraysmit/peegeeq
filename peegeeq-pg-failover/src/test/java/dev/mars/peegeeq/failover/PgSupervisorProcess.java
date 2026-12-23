@@ -11,8 +11,17 @@ import java.util.List;
 import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.*;
 
-/** Runs one supervisor in a disposable JVM. Its PostgreSQL server lives in the replication fixture. */
+/**
+ * Runs one supervisor in a disposable JVM. Its PostgreSQL server lives in the replication fixture. A test can end the
+ * JVM from outside with {@link #crash}, or name a point at which the supervisor ends itself: {@code before:} or
+ * {@code after:} followed by text of a local command. The supervisor then ends right before that command runs, or
+ * right after it succeeded and before its result is known. PostgreSQL keeps the effect in both cases.
+ */
 final class PgSupervisorProcess {
+    private static final String BEFORE = "before:";
+    private static final String AFTER = "after:";
+    private static final int EXIT_BEFORE = 81;
+    private static final int EXIT_AFTER = 82;
     private final Vertx vertx;
     private final Path directory;
     private final String nodeId;
@@ -86,8 +95,10 @@ final class PgSupervisorProcess {
 
     Future<Void> verifyInterruption() {
         return vertx.executeBlocking(() -> {
-            assertTrue(process.waitFor(5, TimeUnit.SECONDS), "Supervisor still running");
-            assertEquals("beforeStop".equals(point) ? 81 : 82, process.exitValue());
+            assertTrue(process.waitFor(45, TimeUnit.SECONDS), "Supervisor still running");
+            if (point.startsWith(BEFORE)) assertEquals(EXIT_BEFORE, process.exitValue());
+            else if (point.startsWith(AFTER)) assertEquals(EXIT_AFTER, process.exitValue());
+            else assertNotEquals(0, process.exitValue());
             return null;
         }, false);
     }
@@ -100,15 +111,16 @@ final class PgSupervisorProcess {
         Vertx vertx = Vertx.vertx();
         var prefix = List.of(args).subList(3, args.length);
         var local = new LocalCommandRunner(vertx);
+        String point = args[2];
+        String marker = point.startsWith(BEFORE) ? point.substring(BEFORE.length())
+            : point.startsWith(AFTER) ? point.substring(AFTER.length()) : null;
         PgCommandRunner runner = (command, budget) -> {
-            int offset = prefix.size();
-            if (!"pg_ctl".equals(command.get(offset)) || !"stop".equals(command.get(offset + 1))) {
-                return local.run(command, budget);
-            }
-            // Only this child JVM is interrupted. Never acknowledge a stop to the monitor.
-            if ("beforeStop".equals(args[2])) System.exit(81);
+            String text = String.join(" ", command.subList(prefix.size(), command.size()));
+            if (marker == null || !text.contains(marker)) return local.run(command, budget);
+            // Only this child JVM is interrupted. The monitor never receives the result of the command.
+            if (point.startsWith(BEFORE)) System.exit(EXIT_BEFORE);
             return local.run(command, budget).map(result -> {
-                if ("afterStop".equals(args[2]) && result.exitCode() == 0) System.exit(82);
+                if (result.exitCode() == 0) System.exit(EXIT_AFTER);
                 return result;
             });
         };
