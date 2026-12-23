@@ -309,7 +309,7 @@ class PgPromotionIntegrationTest {
     @Test
     @ExpectedErrorLog(
         logger = "dev.mars.peegeeq.failover.PgFailoverMonitor",
-        message = "Local supervision operation rejected on node pg-node-2",
+        message = "Local supervision operation failed on node pg-node-2",
         throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
         throwableType = PgLeaseProtocolException.class)
     void aTargetThatTheConfirmedPolicyDoesNotNameIsRefused(VertxTestContext context) {
