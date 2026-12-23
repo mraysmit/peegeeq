@@ -1,6 +1,7 @@
 # PeeGeeQ Connection Management and HAProxy Failover — Implementation Plan
 
-**Document revision** 2026-12-21. Tested first admission, interrupted stops, supervisor loss and recovery after Consul quorum loss (§§9.49–9.54).
+**Document revision** 2026-12-23. Tested automatic recovery after Consul quorum loss (§9.55).
+2026-12-21. Tested first admission, interrupted stops, supervisor loss and manual recovery after Consul quorum loss (§§9.49–9.54).
 2026-12-20. Verified the stop callback after a failed lease renewal or keepalive (§9.37)
 and the return to two required standbys after re-join (§9.40). Added writer supervision after explicit
 takeover (§9.41) and a permanent Prometheus scrape test (§9.36).
@@ -560,7 +561,7 @@ on zero executed tests or swallowed teardown failure.
 | 7b.2 | The coordinator port, the Consul adapter, acquisition after release, guarded release, the watchdog timing correction, local persistent contracts, supervisor-owned start and lease-loss shutdown, local admission, and the renewal loop with queued ownership operations are implemented and tested (§8.1, §9.11, §9.12). Optional watchdog modes are implemented with no-device tests (§9.13). Bootstrap scope A is implemented and tested (§9.14). Scope B increment B1, the durability boundary, is implemented and tested (§9.15). Scope B increment B2 is implemented and tested (§9.16 to §9.19, complete 2026-10-25). The Linux softdog run passed in isolated guests (§9.47). Complete G-7 incrementally. Machine-reset qualification is not an implementation prerequisite. |
 | 7b.3 | Manual takeover and re-join through HAProxy tested 2026-12-20. See §8.1 and §§9.40–9.44 for policy restoration, supervision, PP4, authenticated access and node startup. Restart coverage and two-node unavailability passed (§9.45). Interrupted effects remain open. |
 | 8a | Opt-in standby polling and automatic takeover tested on the Jenkins host (§9.46). Two supervisors contested one revision through a Consul quorum. The writer isolation test covered demotion before expiry. Failed activation closed the grant. Interrupted release left the writer stopped until expiry. See §9.53 for process death during service and revocation with the watchdog off. |
-| 8b | Verified peer checks, bootstrap recovery, supervisor loss with the watchdog off, loss of one Consul follower and manual recovery after quorum loss (§§9.49–9.54). Verify automatic recovery after majority loss, other interrupted effects, namespace and restore handling, invalid records and independent sidecar loss. |
+| 8b | Verified peer checks, bootstrap recovery, supervisor loss with the watchdog off, loss of one Consul follower, and manual and automatic recovery after quorum loss (§§9.49–9.55). Verify other interrupted effects, namespace and restore handling, invalid records and independent sidecar loss. |
 | 8c | Verify automatic infrastructure failover: host loss, asymmetric partition, supervisor death, pauses/resume, delayed ownership/keepalive, in-flight effects, and unreachable-host takeover. No remote stop receipt requirement. |
 | 8d | Verify automatic database transition safety with three PostgreSQL nodes, Consul quorum, supervisors, selected watchdog mode, proxies, and confirmed policies. Use the production-manager commit path. Full application timing waits for phases 10 to 14. Qualify independent protection separately before claiming supervisor-death or whole-VM pause safety. |
 | 9 | Complete operation and statement deadlines, millisecond precision, lifetime at idle, context-aware discard, and observed cleanup. Retain the verified phase 7 commit boundary and its required bounded failure observation. Add loader, defaults, property-contract, and guide changes for proposed keys. |
@@ -2742,6 +2743,113 @@ Logs are `logs/8b-host-quorum-return-21-build-20261221.log`,
 `logs/8b-host-quorum-recheck-21-it-20261221.log` and
 `logs/8b-host-quorum-recheck-21-guards-20261221.log`.
 The automatic connectivity regression isolated the writer from a healthy quorum.
-Automatic recovery after loss of the majority, independent sidecar behavior, hardware
-watchdog operation, restored coordination history and the full release pipeline require
-separate verification.
+See §9.55 for automatic recovery after loss of the majority. Independent sidecar behavior,
+hardware watchdog operation, restored coordination history and the full release pipeline
+require separate verification.
+
+### 9.55 Phase 8b. Automatic recovery after Consul quorum loss
+
+**Purpose.** After the coordinator majority returns, the cluster must restore a writer without an
+operator command. During the loss no standby may become a writer. This is the automatic branch of S18.
+§9.54 covers the manual branch.
+
+**Data model and contract.** No stored field is added and no production code changed. Consul owns the
+control record, its generation and its revision. PostgreSQL role, process state, the HAProxy route and
+transaction results are independent observations. A standby derives its next action from the record on
+each poll (§9.46). An unreadable record authorises nothing. Elapsed time authorises nothing. When the
+majority returns, the record can name the old writer as owner until its session expires. Only an
+unowned serving record permits the takeover.
+
+**Failure cases.** A standby that read an owned record before the fault may still publish its position
+after it. That update must fail and must not authorise a writer. A standby must not promote when its
+own estimate of the lease ends. The old writer must stay stopped with a closed grant. A second route, a
+route before the new record serves, a changed intent under generation 1, a pause or resume error and an
+expired deadline must fail the test. Resume of both servers runs on success and on failure.
+
+**Test setup.** `standbyTakesOverWithoutOperatorCommandsAfterTheMajorityReturns` in
+`PgNodeRuntimeIntegrationTest` uses the three-voter group of §9.54, automatic mode, a 15 second lease
+and the watchdog off. Node 3 is tagged `noFailover`. `HeldAnswerCommandRunner` runs the position query
+of both standbys and holds its result. The test pauses two Consul servers while both results are held,
+then releases them. Each standby therefore has one position update in flight on every run. The test
+sends no takeover and no follow request after the fault.
+
+**Checks during the loss.** Node 1 stopped within 10 seconds with a closed grant. HAProxy had no writer
+and the pool refused a transaction. `GET /cluster` returned 503. Until the full lease time had passed
+since the pause, repeated checks found no route and both standbys in recovery without a grant.
+
+**Checks after the return.** Each reading of the record showed either generation 1 with the original
+intent, or generation 2 owned by node 2. HAProxy never listed a writer before generation 2 served. Node 2
+served in automatic mode with an open grant and node 3 required for synchronous replication. A second
+insert committed through the original pool and the table contained two rows. Node 3 remained a standby.
+Node 1 remained stopped with a closed grant.
+
+**Expected ERROR lines.** One failed supervision operation on each standby comes from the held position
+update. The writer logs one failed renewal, one demotion and one end of its loops. Each standby then
+logs one failed coordinator read every 3.5 seconds until the majority returns. The runs logged 7 or 8
+coordinator lines in total. The declared limit is 29, from the lease time plus the 30 second quorum
+deadline. A longer outage in production produces proportionally more of these lines.
+
+**Can the test fail.** Three changes were made in separate copies on the Jenkins host. Each failed the
+new test for its own reason. See `logs/8b-host-auto-quorum-mutations-20261223.log`.
+
+| Change | Failure |
+| --- | --- |
+| `PgStandbyLoop.action` waits instead of taking over | After 90 seconds the record was unowned at generation 1. The takeover comes from the standby loop alone. |
+| Only one Consul server is paused | `pg-node-1 still running` |
+| Node 2 is promoted by SQL during the loss | Expected role `standby`, found `primary` |
+
+**Which server led.** The test does not choose the Raft leader before the fault. Two probe copies that
+are not committed fixed it. With the leader on the server that stayed up, that server was the leader again
+after the fault. With the leader on a paused server, leadership moved to the server that stayed up. Both
+runs passed. In both, a consistent read succeeded within 0.5 seconds of the resume and generation 2
+served 34.8 seconds after it. This is a measurement with a 15 second lease on one host. It is not a
+recovery target. Logs are `logs/8b-host-auto-quorum-leader-survives-20261223.log` and
+`logs/8b-host-auto-quorum-leader-paused-20261223.log`.
+
+**Verification on the Jenkins host, 2026-12-23.** An isolated checkout of `d519ba79` held the two test
+files of this section, compared by SHA-256. The clean reactor build passed.
+`PgNodeRuntimeIntegrationTest` ran in four parallel parts of 6, 5, 6 and 6 cases that together ran every
+case of the class once. The new test ran in the second part with the other quorum tests in one JVM. All
+48 tests below passed with zero failures, errors or skips.
+
+| Selection | Class | Tests run |
+| --- | --- | ---: |
+| Integration | `PgNodeRuntimeIntegrationTest` | 23 |
+| Integration | `ConsulLeaseCoordinatorIntegrationTest` | 3 |
+| Guard | `SchemaInitializerTestInfrastructureGuardTest` | 1 |
+| Guard | `RecursiveFutureLoopGuardTest` | 3 |
+| Guard | `VertxAsyncForbiddenPatternsGuardTest` | 3 |
+| Guard | `OnSuccessExceptionSwallowingGuardTest` | 8 |
+| Guard | `DisabledTestsGuardTest` | 2 |
+| Guard | `VertxTeardownAfterFailureGuardTest` | 3 |
+| Guard | `InvalidDurationLiteralGuardTest` | 2 |
+
+```text
+mvn clean install -DskipTests -pl :peegeeq-pg-failover -am
+mvn test -Pintegration-tests -pl :peegeeq-pg-failover -Dtest=PgNodeRuntimeIntegrationTest#standbyTakesOverWithoutOperatorCommandsAfterTheMajorityReturns
+mvn test -Pintegration-tests -pl :peegeeq-pg-failover -Dtest=PgNodeRuntimeIntegrationTest#twoEligibleSupervisorsRaceForOneRevisionAndTheLoserFollows+standbyObserverDeathDoesNotTransferOwnership+writerDeathWithoutWatchdogLeavesPostgresUnprotected+interruptedRevocationKeepsTheStopPending+aFailedGateOpenCannotBeReplayedAfterExpiry
+mvn test -Pintegration-tests -pl :peegeeq-pg-failover -Dtest=PgNodeRuntimeIntegrationTest#oneLostConsulFollowerPreservesOwnershipAndAllowsSwitchover+minorityCannotKeepOrReplaceTheWriter+standbyTakesOverWithoutOperatorCommandsAfterTheMajorityReturns+standbyInitiatesTakeoverAndPeerFollowsWithoutOperatorCommands+losingConsulStopsTheWriterBeforeAutomaticTakeover
+mvn test -Pintegration-tests -pl :peegeeq-pg-failover -Dtest=PgNodeRuntimeIntegrationTest#publishedIntentCannotRouteToAFailedAdmission+anInterruptedReleaseLeavesTheRouteClosedUntilExpiry+writesSurviveTwoOperatorTakeoversAndRejoins+aPairWithoutAnotherStandbyCannotResumeWrites+priorPeerHistoryRefusesBootstrapBeforeCreatingControl+aLostOperatorReplyCanBeVerifiedWithoutRestartingTheWriter
+mvn test -Pintegration-tests -pl :peegeeq-pg-failover -Dtest=PgNodeRuntimeIntegrationTest#interruptedBootstrapResumesOnlyAfterExpiry+liveVerificationNeedsOriginalEvidenceAndCurrentCoverage+coverageFailureBeforeActivationCanResumeAfterExpiry
+mvn clean test -Pintegration-tests -pl :peegeeq-pg-failover -Dtest=ConsulLeaseCoordinatorIntegrationTest#minorityCannotRenewOrReturnAuthoritativeRead+releaseWithoutQuorumFailsAndRetires+acquisitionAfterExpiryNeedsNoReplyFromFormerOwner
+mvn clean test -pl :peegeeq-test-support '-Dtest=*GuardTest'
+```
+
+The new test also passed three runs of its own, in 114.9, 152.4 and 113.8 seconds. After the first run
+two comments were shortened. After the second the limit of the coordinator lines changed from 35 to 29.
+The third run, the class parts and the guards used the final files. Logs have prefix
+`logs/8b-host-auto-quorum-` and suffix `-20261223.log`. The sections are `build`, `run1` to `run3`,
+`class-1` to `class-4`, `coordinator` and `guards`.
+
+One attempt started six of these fixtures at the same time. Disk load on the host made `pg_ctl start`
+time out in all six before any fault was injected (`overloaded`). Those runs are not counted. Run at most
+four of these fixtures at once on this host, with staggered starts.
+
+**Operator procedure.** In automatic mode no command is needed after the original quorum returns. Expect
+the takeover only after the old session expires. Confirm the new generation, the open grant and the
+former writer's stop before `/rejoin` (§9.44). With the watchdog off, the exclusion of the old writer
+rests on its own supervisor. §9.53 shows the case where that supervisor is lost.
+
+**Limits.** The original Consul data was preserved. Restored or missing coordinator history, an
+independent sidecar, a hardware watchdog, a VM pause and the full release pipeline require separate
+verification.
