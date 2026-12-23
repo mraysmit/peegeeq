@@ -58,6 +58,19 @@ final class PgStandbyLoop {
         });
     }
 
+    /**
+     * Whether a stopped member can start again as a standby under this record: the policy requires it as a standby. A
+     * former writer has to re-join instead; no policy names it before that, because a policy never names its own writer.
+     */
+    static boolean canReturn(PgNodeConfig config, PgControlRecord record) {
+        var intent = record.intent();
+        // Before the first policy is confirmed, the pending one names the standbys that provisioning created.
+        var policy = intent.getJsonObject(intent.containsKey("durabilityPolicy") ? "durabilityPolicy"
+            : "pendingDurabilityPolicy");
+        return !config.nodeId().equals(intent.getString("writerNodeId"))
+            && PgDurabilityPolicy.fromJson(policy).requiredStandbyNodeIds().contains(config.nodeId());
+    }
+
     static Action action(PgNodeConfig config, PgControlRecord record) {
         var intent = record.intent();
         String local = config.nodeId();
