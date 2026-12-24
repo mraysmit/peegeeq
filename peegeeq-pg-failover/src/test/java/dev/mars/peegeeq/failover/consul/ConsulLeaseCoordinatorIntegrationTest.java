@@ -7,7 +7,6 @@ import dev.mars.peegeeq.failover.PgLeaseProtocolException;
 import dev.mars.peegeeq.failover.PgNodeConfig;
 import dev.mars.peegeeq.failover.PgWatchdogMode;
 import dev.mars.peegeeq.test.categories.TestCategories;
-import dev.mars.peegeeq.test.containers.TestContainerImages;
 import dev.mars.peegeeq.test.logging.ExpectedErrorLog;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
@@ -24,12 +23,10 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.testcontainers.containers.GenericContainer;
-import org.testcontainers.containers.Network;
-import org.testcontainers.containers.wait.strategy.Wait;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -38,6 +35,7 @@ import java.util.Base64;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import static dev.mars.peegeeq.failover.consul.ConsulQuorumFixture.ADMIN_TOKEN;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
@@ -49,40 +47,22 @@ import static org.junit.jupiter.api.Assertions.*;
 @Isolated
 class ConsulLeaseCoordinatorIntegrationTest extends PgLeaseCoordinatorContract {
     private static final Logger logger = LoggerFactory.getLogger(ConsulLeaseCoordinatorIntegrationTest.class);
-    private static final String ADMIN_TOKEN = "00000000-0000-0000-0000-000000000001";
-    private static final List<GenericContainer<?>> SERVERS = new ArrayList<>();
-    private static Network network;
+    private static final ConsulQuorumFixture QUORUM = new ConsulQuorumFixture();
     private WebClient admin;
     private final List<Integer> paused = new ArrayList<>();
     private HttpServer faultProxy;
     private volatile Fault fault = Fault.NONE;
     private volatile String malformedBody = "null";
-    private volatile boolean unsafeSession;
+    private volatile JsonObject sessionChanges;
     private volatile Promise<Void> intercepted = Promise.promise();
     private volatile Runnable delayedReply;
 
     @BeforeAll static void startQuorum() {
-        network = Network.newNetwork();
-        for (int i = 1; i <= 3; i++) {
-            var server = new GenericContainer<>(TestContainerImages.CONSUL_IMAGE).withNetwork(network)
-                .withNetworkAliases("consul-" + i).withExposedPorts(8500)
-                .withEnv("CONSUL_BIND_INTERFACE", "eth0")
-                .withEnv("CONSUL_LOCAL_CONFIG", new JsonObject().put("log_level", "warn")
-                    .put("acl", new JsonObject().put("enabled", true).put("default_policy", "deny")
-                        .put("tokens", new JsonObject().put("initial_management", ADMIN_TOKEN))).encode())
-                .withCommand("agent", "-server", "-bootstrap-expect=3", "-node=consul-" + i,
-                    "-client=0.0.0.0", "-retry-join=consul-1", "-retry-join=consul-2", "-retry-join=consul-3")
-                .waitingFor(Wait.forHttp("/v1/status/leader").forPort(8500)
-                    .withStartupTimeout(Duration.ofSeconds(60)));
-            SERVERS.add(server);
-            server.start();
-        }
+        QUORUM.start();
     }
 
     @AfterAll static void stopQuorum() {
-        for (var server : SERVERS.reversed()) server.stop();
-        SERVERS.clear();
-        if (network != null) network.close();
+        QUORUM.close();
     }
 
     // ---------------------------------------------------------------- contract binding
@@ -91,11 +71,10 @@ class ConsulLeaseCoordinatorIntegrationTest extends PgLeaseCoordinatorContract {
         admin = WebClient.create(vertx);
         fault = Fault.NONE;
         malformedBody = "null";
-        unsafeSession = false;
+        sessionChanges = null;
         intercepted = Promise.promise();
         delayedReply = null;
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
-        return waitForLeader(deadline).compose(ignored -> waitForRegisteredServers(deadline));
+        return QUORUM.ready(vertx, admin);
     }
 
     @Override protected Future<Void> releaseBinding() {
@@ -117,11 +96,11 @@ class ConsulLeaseCoordinatorIntegrationTest extends PgLeaseCoordinatorContract {
         int index = MEMBERS.indexOf(node.nodeId());
         String consulNode = "consul-" + (index + 1);
         return createScopedToken(node.controlName(), consulNode)
-            .map(token -> new ConsulLeaseCoordinator(vertx, node, endpoint(index), consulNode, token));
+            .map(token -> new ConsulLeaseCoordinator(vertx, node, QUORUM.endpoint(index), consulNode, token));
     }
 
     @Override protected Future<PgLeaseCoordinator> unauthorisedCoordinator(PgNodeConfig node) {
-        return Future.succeededFuture(new ConsulLeaseCoordinator(vertx, node, endpoint(0), "consul-1",
+        return Future.succeededFuture(new ConsulLeaseCoordinator(vertx, node, QUORUM.endpoint(0), "consul-1",
             UUID.randomUUID().toString()));
     }
 
@@ -146,7 +125,7 @@ class ConsulLeaseCoordinatorIntegrationTest extends PgLeaseCoordinatorContract {
     }
 
     @Override protected Future<Void> overwriteIntentExternally(PgControlRecord record, JsonObject intent) {
-        return admin.putAbs(endpoint(0) + "/v1/kv/" + record.controlName() + "?acquire=" + record.leaseHolder())
+        return admin.putAbs(QUORUM.endpoint(0) + "/v1/kv/" + record.controlName() + "?acquire=" + record.leaseHolder())
             .putHeader("X-Consul-Token", ADMIN_TOKEN).timeout(1000)
             .sendBuffer(Buffer.buffer(intent.encode()))
             .map(response -> {
@@ -157,7 +136,7 @@ class ConsulLeaseCoordinatorIntegrationTest extends PgLeaseCoordinatorContract {
     }
 
     @Override protected Future<Void> deleteRecordExternally() {
-        return admin.deleteAbs(endpoint(0) + "/v1/kv/" + config.controlName())
+        return admin.deleteAbs(QUORUM.endpoint(0) + "/v1/kv/" + config.controlName())
             .putHeader("X-Consul-Token", ADMIN_TOKEN).timeout(1000).send()
             .map(response -> {
                 assertEquals(200, response.statusCode());
@@ -169,7 +148,7 @@ class ConsulLeaseCoordinatorIntegrationTest extends PgLeaseCoordinatorContract {
     @Override protected Future<Void> suspendQuorumMajority() {
         return vertx.<Void>executeBlocking(() -> {
             for (int index : List.of(1, 2)) {
-                var server = SERVERS.get(index);
+                var server = QUORUM.server(index);
                 server.getDockerClient().pauseContainerCmd(server.getContainerId()).exec();
                 paused.add(index);
             }
@@ -181,7 +160,7 @@ class ConsulLeaseCoordinatorIntegrationTest extends PgLeaseCoordinatorContract {
 
     @Test void initialIntentOwnsTtlOnlySession(VertxTestContext context) {
         owner.createInitialIntent(initialIntent("pg-node-1"))
-            .compose(record -> admin.getAbs(endpoint(0) + "/v1/session/info/" + record.leaseHolder() + "?consistent")
+            .compose(record -> admin.getAbs(QUORUM.endpoint(0) + "/v1/session/info/" + record.leaseHolder() + "?consistent")
                 .putHeader("X-Consul-Token", ADMIN_TOKEN).send())
             .onSuccess(response -> context.verify(() -> {
                 var session = response.bodyAsJsonArray().getJsonObject(0);
@@ -199,12 +178,12 @@ class ConsulLeaseCoordinatorIntegrationTest extends PgLeaseCoordinatorContract {
 
     @Test void releaseKeepsTheKeyAndClearsItsSession(VertxTestContext context) {
         owner.createInitialIntent(initialIntent("pg-node-1")).compose(held -> owner.release(held)
-            .compose(released -> admin.getAbs(endpoint(0) + "/v1/kv/" + config.controlName() + "?consistent")
+            .compose(released -> admin.getAbs(QUORUM.endpoint(0) + "/v1/kv/" + config.controlName() + "?consistent")
                 .putHeader("X-Consul-Token", ADMIN_TOKEN).send())
             .map(response -> {
                 assertEquals(200, response.statusCode(), response.bodyAsString());
                 JsonObject entry = response.bodyAsJsonArray().getJsonObject(0);
-                assertNull(entry.getString("Session"));
+                assertFalse(entry.containsKey("Session"), "Consul must omit the holder after release");
                 assertEquals(held.generation(), entry.getLong("LockIndex").longValue());
                 assertEquals(held.intent(), new JsonObject(new String(
                     Base64.getDecoder().decode(entry.getString("Value")), StandardCharsets.UTF_8)));
@@ -214,7 +193,7 @@ class ConsulLeaseCoordinatorIntegrationTest extends PgLeaseCoordinatorContract {
 
     @Test void nodeScopedAclCannotWriteAnotherIncarnation(VertxTestContext context) {
         createScopedToken(config.controlName(), "consul-1").compose(token ->
-            admin.putAbs(endpoint(0) + "/v1/kv/" + nodeConfig("forbidden", "pg-node-1").controlName())
+            admin.putAbs(QUORUM.endpoint(0) + "/v1/kv/" + nodeConfig("forbidden", "pg-node-1").controlName())
                 .putHeader("X-Consul-Token", token).timeout(1000).sendBuffer(Buffer.buffer("forbidden")))
             .onSuccess(response -> context.verify(() -> {
                 assertEquals(403, response.statusCode());
@@ -225,10 +204,10 @@ class ConsulLeaseCoordinatorIntegrationTest extends PgLeaseCoordinatorContract {
     @Test void nodeScopedAclRejectsForeignSessionRenewalAndDestruction(VertxTestContext context) {
         owner.createInitialIntent(initialIntent("pg-node-1")).compose(record ->
             createScopedToken(config.controlName(), "consul-2").compose(token ->
-                admin.putAbs(endpoint(1) + "/v1/session/renew/" + record.leaseHolder())
+                admin.putAbs(QUORUM.endpoint(1) + "/v1/session/renew/" + record.leaseHolder())
                     .putHeader("X-Consul-Token", token).timeout(1000).send().compose(renewal -> {
                         assertEquals(403, renewal.statusCode());
-                        return admin.putAbs(endpoint(1) + "/v1/session/destroy/" + record.leaseHolder())
+                        return admin.putAbs(QUORUM.endpoint(1) + "/v1/session/destroy/" + record.leaseHolder())
                             .putHeader("X-Consul-Token", token).timeout(1000).send();
                     }))).onSuccess(destruction -> context.verify(() -> {
                 assertEquals(403, destruction.statusCode());
@@ -254,20 +233,58 @@ class ConsulLeaseCoordinatorIntegrationTest extends PgLeaseCoordinatorContract {
         })));
     }
 
-    @Test
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {"", "   ", "1-2-3-4-5", "invalid"})
     @ExpectedErrorLog(
         logger = "dev.mars.peegeeq.failover.PgPrimaryElector",
         message = "Coordinator operation failed",
         throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
         throwableType = PgLeaseProtocolException.class)
-    void unsafeSessionConfigurationCannotGrantOwnership(VertxTestContext context) {
+    void invalidSessionFailsTheReadAndRetiresOwnership(String session, VertxTestContext context) {
         interceptedCoordinator(config).compose(coordinator -> {
-            unsafeSession = true;
-            return elector(config, coordinator).createInitialIntent(initialIntent("pg-node-1"));
-        }).onComplete(context.failing(failure -> context.verify(() -> {
-            assertInstanceOf(PgLeaseProtocolException.class, failure);
+            var subject = elector(config, coordinator);
+            return subject.createInitialIntent(initialIntent(config.nodeId())).compose(held -> {
+                assertTrue(subject.holds(held));
+                var entry = new JsonObject().put("Key", held.controlName()).put("Session", session)
+                    .put("LockIndex", held.generation()).put("ModifyIndex", held.revision())
+                    .put("Value", Base64.getEncoder().encodeToString(held.intent().encode().getBytes(StandardCharsets.UTF_8)));
+                malformedBody = new JsonArray().add(entry).encode();
+                inject(Fault.MALFORMED_READ);
+                return subject.read().transform(result -> {
+                    assertTrue(result.failed(), "An invalid session was accepted as control history");
+                    assertInstanceOf(PgLeaseProtocolException.class, result.cause());
+                    assertFalse(subject.hasFreshOwnership());
+                    return owner.read();
+                }).map(current -> {
+                    assertEquals(held, current.orElseThrow());
+                    return current;
+                });
+            });
+        }).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"{\"NodeChecks\":[\"serfHealth\"]}", "{\"LockDelay\":0.5}", "{\"LockDelay\":null}"})
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgPrimaryElector",
+        message = "Coordinator operation failed",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgLeaseProtocolException.class)
+    void unsafeSessionConfigurationCannotGrantOwnership(String changes, VertxTestContext context) {
+        interceptedCoordinator(config).compose(coordinator -> {
+            sessionChanges = new JsonObject(changes);
+            var subject = elector(config, coordinator);
+            return subject.createInitialIntent(initialIntent(config.nodeId())).transform(result -> {
+                assertTrue(result.failed(), "Unsafe session settings granted ownership");
+                assertInstanceOf(PgLeaseProtocolException.class, result.cause());
+                assertFalse(subject.hasFreshOwnership());
+                return owner.read();
+            });
+        }).onSuccess(current -> context.verify(() -> {
+            assertTrue(current.isEmpty(), "Unsafe session settings created a control record");
             context.completeNow();
-        })));
+        })).onFailure(context::failNow);
     }
 
     @Test
@@ -290,7 +307,7 @@ class ConsulLeaseCoordinatorIntegrationTest extends PgLeaseCoordinatorContract {
             var node = new PgNodeConfig("lease-tests", "ttl-range", "pg-node-1", MEMBERS, ttl,
                 Duration.ofMillis(250), Duration.ofSeconds(1), Duration.ofSeconds(1), PgWatchdogMode.OFF);
             assertThrows(IllegalArgumentException.class,
-                () -> new ConsulLeaseCoordinator(vertx, node, endpoint(0), "consul-1", ADMIN_TOKEN),
+                () -> new ConsulLeaseCoordinator(vertx, node, QUORUM.endpoint(0), "consul-1", ADMIN_TOKEN),
                 "TTL " + ttl + " is outside the range Consul accepts");
         }
     }
@@ -302,61 +319,17 @@ class ConsulLeaseCoordinatorIntegrationTest extends PgLeaseCoordinatorContract {
 
     // ---------------------------------------------------------------- fixture
 
-    private static URI endpoint(int index) {
-        var server = SERVERS.get(index);
-        return URI.create("http://" + server.getHost() + ":" + server.getMappedPort(8500));
-    }
-
     private Future<String> createScopedToken(String key, String node) {
-        String name = "lease-" + UUID.randomUUID();
         String rules = "key \"" + key + "\" { policy = \"write\" } "
             + "session \"" + node + "\" { policy = \"write\" } "
             + "session_prefix \"\" { policy = \"read\" } node_prefix \"\" { policy = \"read\" }";
-        return admin.putAbs(endpoint(0) + "/v1/acl/policy").putHeader("X-Consul-Token", ADMIN_TOKEN)
-            .sendJsonObject(new JsonObject().put("Name", name).put("Rules", rules))
-            .compose(response -> {
-                assertEquals(200, response.statusCode());
-                String id = response.bodyAsJsonObject().getString("ID");
-                return admin.putAbs(endpoint(0) + "/v1/acl/token").putHeader("X-Consul-Token", ADMIN_TOKEN)
-                    .sendJsonObject(new JsonObject().put("Description", name)
-                        .put("Policies", new JsonArray().add(new JsonObject().put("ID", id))));
-            }).map(response -> {
-                assertEquals(200, response.statusCode());
-                return response.bodyAsJsonObject().getString("SecretID");
-            });
-    }
-
-    private Future<Void> waitForLeader(long deadline) {
-        return admin.getAbs(endpoint(0) + "/v1/status/leader").putHeader("X-Consul-Token", ADMIN_TOKEN)
-            .timeout(1000).send().compose(response -> {
-                if (response.statusCode() == 200 && response.bodyAsString().length() > 2) return Future.succeededFuture();
-                if (System.nanoTime() >= deadline) return Future.failedFuture(new AssertionError("Consul quorum has no leader"));
-                return vertx.timer(100).compose(ignored -> waitForLeader(deadline));
-            });
-    }
-
-    /**
-     * A new leader is visible before it has bootstrapped ACLs and registered the servers in the
-     * catalog. Until then the management token gets HTTP 403 and session creation gets HTTP 500.
-     */
-    private Future<Void> waitForRegisteredServers(long deadline) {
-        return admin.getAbs(endpoint(0) + "/v1/catalog/nodes").putHeader("X-Consul-Token", ADMIN_TOKEN)
-            .timeout(1000).send().compose(response -> {
-                if (response.statusCode() == 200 && response.bodyAsJsonArray().stream()
-                        .map(node -> ((JsonObject) node).getString("Node")).toList()
-                        .containsAll(List.of("consul-1", "consul-2", "consul-3"))) return Future.succeededFuture();
-                if (System.nanoTime() >= deadline) {
-                    return Future.failedFuture(new AssertionError("Consul servers are not registered: HTTP "
-                        + response.statusCode() + " " + response.bodyAsString()));
-                }
-                return vertx.timer(100).compose(ignored -> waitForRegisteredServers(deadline));
-            });
+        return QUORUM.token(admin, rules);
     }
 
     private Future<Void> restoreQuorum() {
         return vertx.<Void>executeBlocking(() -> {
             for (int index : paused) {
-                var server = SERVERS.get(index);
+                var server = QUORUM.server(index);
                 server.getDockerClient().unpauseContainerCmd(server.getContainerId()).exec();
             }
             paused.clear();
@@ -388,7 +361,7 @@ class ConsulLeaseCoordinatorIntegrationTest extends PgLeaseCoordinatorContract {
             }
             if (read && active == Fault.SILENT_READ || mutation && active == Fault.SILENT_MUTATION) return;
             request.body().compose(body -> admin.requestAbs(HttpMethod.valueOf(request.method().name()),
-                    endpoint(0) + request.uri()).putHeader("X-Consul-Token", ADMIN_TOKEN).timeout(1000).sendBuffer(body))
+                    QUORUM.endpoint(0) + request.uri()).putHeader("X-Consul-Token", ADMIN_TOKEN).timeout(1000).sendBuffer(body))
                 .compose(response -> {
                     if (mutation && active == Fault.DROP_MUTATION_REPLY) return Future.<Void>succeededFuture();
                     if (mutation && active == Fault.DELAY_MUTATION_REPLY
@@ -398,9 +371,9 @@ class ConsulLeaseCoordinatorIntegrationTest extends PgLeaseCoordinatorContract {
                         intercepted.tryComplete();
                         return Future.<Void>succeededFuture();
                     }
-                    if (unsafeSession && path.startsWith("/v1/session/info/")) {
+                    if (sessionChanges != null && path.startsWith("/v1/session/info/")) {
                         JsonArray sessions = response.bodyAsJsonArray();
-                        sessions.getJsonObject(0).put("NodeChecks", new JsonArray().add("serfHealth"));
+                        sessions.getJsonObject(0).mergeIn(sessionChanges);
                         return request.response().setStatusCode(200).end(sessions.encode());
                     }
                     if (response.getHeader("X-Consul-KnownLeader") != null) {

@@ -165,9 +165,7 @@ public final class ConsulLeaseCoordinator implements PgLeaseCoordinator {
             .put("NodeChecks", new JsonArray()).put("ServiceChecks", new JsonArray());
         return request(HttpMethod.PUT, "/v1/session/create", session).map(response -> {
             success(response);
-            String id = response.bodyAsJsonObject().getString("ID");
-            UUID.fromString(id);
-            return id;
+            return sessionId(response.bodyAsJsonObject().getValue("ID"));
         }).compose(id -> request(HttpMethod.GET, "/v1/session/info/" + id + "?consistent", null)
             .map(response -> { validateSession(response, id); return id; }));
     }
@@ -228,10 +226,11 @@ public final class ConsulLeaseCoordinator implements PgLeaseCoordinator {
         JsonArray sessions = response.bodyAsJsonArray();
         if (sessions == null || sessions.size() != 1) throw protocol("Session is absent or ambiguous");
         JsonObject session = sessions.getJsonObject(0);
+        Object delay = session.getValue("LockDelay");
         if (!id.equals(session.getString("ID")) || !consulNodeName.equals(session.getString("Node"))
                 || !ttl.equals(session.getString("TTL"))
                 || !"release".equals(session.getString("Behavior"))
-                || !Long.valueOf(0).equals(session.getLong("LockDelay"))) {
+                || !(Integer.valueOf(0).equals(delay) || Long.valueOf(0).equals(delay))) {
             throw protocol("Session settings differ from qualified TTL-only contract");
         }
         for (String name : Set.of("Checks", "NodeChecks", "ServiceChecks")) {
@@ -242,9 +241,8 @@ public final class ConsulLeaseCoordinator implements PgLeaseCoordinator {
 
     private PgControlRecord decode(JsonObject kv) {
         if (kv == null || !key.equals(kv.getString("Key"))) throw protocol("Unexpected control key");
-        String session = kv.getString("Session");
-        if (session != null && session.isBlank()) session = null;
-        if (session != null) UUID.fromString(session);
+        // Consul omits Session on unowned history. A malformed holder is never evidence of release.
+        String session = kv.containsKey("Session") ? sessionId(kv.getValue("Session")) : null;
         String encoded = kv.getString("Value");
         if (encoded == null) throw protocol("Control key has no value");
         JsonObject intent = new JsonObject(new String(Base64.getDecoder().decode(encoded), StandardCharsets.UTF_8));
@@ -258,8 +256,14 @@ public final class ConsulLeaseCoordinator implements PgLeaseCoordinator {
 
     private String requireSession(PgControlRecord held) {
         requireKey(held);
-        if (held.leaseHolder() == null) throw protocol("Control record has no session");
-        return held.leaseHolder();
+        return sessionId(held.leaseHolder());
+    }
+
+    private static String sessionId(Object value) {
+        if (!(value instanceof String id) || !UUID.fromString(id).toString().equalsIgnoreCase(id)) {
+            throw protocol("Invalid Consul session ID");
+        }
+        return id;
     }
 
     private static PgControlRecord requireHolder(PgControlRecord record, String session) {

@@ -149,8 +149,6 @@ peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgTakeoverAfterExpir
 peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgTakeoverAfterExpiryIntegrationTest.java,waitForLeader,1
 peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/consul/ConsulClusterConfigurationIntegrationTest.java,waitForLeader,1
 peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/consul/ConsulClusterConfigurationIntegrationTest.java,waitForRegisteredServer,1
-peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/consul/ConsulLeaseCoordinatorIntegrationTest.java,waitForLeader,1
-peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/consul/ConsulLeaseCoordinatorIntegrationTest.java,waitForRegisteredServers,1
 peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/consul/ConsulMemberPositionsIntegrationTest.java,waitForLeader,1
 peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/consul/ConsulMemberPositionsIntegrationTest.java,waitForRegisteredServer,1
 peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/consul/PgFailoverMonitorIntegrationTest.java,waitForBackend,1

@@ -48,7 +48,7 @@ OD-5).
 | 5. Transactional REST API | REJECTED 2026-09-15 | `docs-design/_archived/superseded-designs/` | None |
 | 6. Partitioned consumption pre-GA gates | COMPLETE, Jenkins build #11, 2026-09-17 | `docs-design/consumer-groups/PEEGEEQ_PARTITIONED_CONSUMPTION_DESIGN.md` | Open defects of this engine are Task 9 work (finding 4, P-1) |
 | 7. Jenkins UI test-result publishing | COMPLETE, Jenkins build #48, 2026-09-05 | Archived register, Task 7 | None |
-| 8. Connection management and PostgreSQL failover | ACTIVE | `docs-design/failover and resilience/PEEGEEQ_PG_CONNECTION_MANAGEMENT_HAPROXY_IMPLEMENTATION_PLAN.md` | Phase 5 complete in Jenkins #46 (§9.56). Continue phase 8b with interrupted operations, namespace isolation, restored history, invalid records and independent sidecar loss. |
+| 8. Connection management and PostgreSQL failover | ACTIVE | `docs-design/failover and resilience/PEEGEEQ_PG_CONNECTION_MANAGEMENT_HAPROXY_IMPLEMENTATION_PLAN.md` | Phase 5 complete in Jenkins #46 (§9.56). Phase 8b covered invalid Consul lease data and namespace isolation (§§9.57–9.58). Continue with interrupted operations, restored history, other invalid records and independent sidecar loss. |
 | 9. Delivery-outcome redesign (finding 20) | ACTIVE, waits for Task 8 | `docs-design/consumer-groups/PEEGEEQ_DELIVERY_OUTCOME_REDESIGN_PROPOSAL.md` and its appendix | Owner review of increment 1b corrections (below) |
 | 10. Reduce `docs/` from 24 files to 11 and correct it against the code | COMPLETE 2026-11-26; released ahead of Task 8. Phases 1 to 6 committed as `75313be6`. OD-5 (owner, 2026-11-26): no links in documents; documents refer to each other by name | `docs-design/tasks/PEEGEEQ_DOCUMENTATION_REDUCTION_PLAN.md` (section 12) | The OD-5 change is committed as `282a1726` (2026-11-27). Owner decision whether OD-5 also applies to the 92 other tracked Markdown files that hold links |
 
@@ -183,9 +183,21 @@ after ST1 to ST4, CB1, and CB2").
   These included six profile D cases, 29 rejoin control cases and both UIs under Vitest and Playwright.
   Plan §9.56 records the failure in #44, the test correction and the archived results.
 
+**Phase 8b Consul lease validation, 2026-12-24**
+
+- `ConsulLeaseCoordinatorIntegrationTest` passed all 72 cases on rerun. The adapter rejected
+  malformed session IDs and fractional lock delays. One watchdog-off case timed out on the first
+  full run and passed alone. The cause remains unknown. All 22 guard tests passed. See plan §9.57.
+
+**Phase 8b namespace isolation (S37), 2026-12-24**
+
+- Two PostgreSQL clusters shared one Consul quorum. Both `PgNamespaceIsolationIntegrationTest`
+  cases, all 72 `ConsulLeaseCoordinatorIntegrationTest` cases and 22 guard tests passed locally.
+  A separate check detected a session permission that allowed cross-cluster renewal. See plan §9.58.
+
 **Pending, in order**
 
-1. Finish phase 8b. Reconcile unknown local effects and verify namespace isolation, coordinator restore, invalid records
+1. Finish phase 8b. Reconcile unknown local effects and verify coordinator restore, other invalid records
    and independent sidecar failure.
 2. Complete phases 8c to 15 (plan §8). Verify infrastructure and database failover, then complete operation deadlines, LISTEN and writer-status recovery in the
    client tier, shared pooled access in every module, readiness, frozen-node qualification, the three-node target
