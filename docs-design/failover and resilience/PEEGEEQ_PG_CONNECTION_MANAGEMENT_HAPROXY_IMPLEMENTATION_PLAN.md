@@ -1,6 +1,7 @@
 # PeeGeeQ Connection Management and HAProxy Failover — Implementation Plan
 
-**Document revision** 2026-12-23. Tested automatic recovery after Consul quorum loss (§9.55).
+**Document revision** 2026-12-24. Phase 5 complete in Jenkins build #46 (§9.56).
+2026-12-23. Tested automatic recovery after Consul quorum loss (§9.55).
 2026-12-21. Tested first admission, interrupted stops, supervisor loss and manual recovery after Consul quorum loss (§§9.49–9.54).
 2026-12-20. Verified the stop callback after a failed lease renewal or keepalive (§9.37)
 and the return to two required standbys after re-join (§9.40). Added writer supervision after explicit
@@ -554,7 +555,7 @@ on zero executed tests or swallowed teardown failure.
 | Phase | Work and completion condition |
 |---|---|
 | 1 to 4 | Earlier document review and baseline. Dated records remain in §4 and §9. They do not establish revised acceptance. |
-| 5 | Verify the profile D repair `9e7f12b0` in a Jenkins build from `beginning` through `peegeeq-db`. Builds #41 and #43 reached the former 150-minute limit. The local Jenkinsfile allows 360 minutes for the full suite (§9.49). The job still needs the published revision. |
+| 5 | Complete 2026-12-24. Jenkins #46 ran the full suite from `beginning` on `97345f0c`. All six profile D cases passed with repair `9e7f12b0`. Both UI modules passed Vitest and Playwright (§9.56). |
 | 6 | Completed earlier document alignment. The optional-watchdog correction superseded its mandatory wording. The companion designs were aligned on 2026-10-08 (§9.10). No Java or Maven change in this reconciliation. |
 | 7a | Architecture selection complete. One local supervisor, node-owned Consul lease, optional watchdog modes, local admission, persistent node storage, and configurable redundant endpoints. Same protocol on Linux hosts/VMs, Docker hosts, and Kubernetes. G-1 to G-7 remain qualification gates. |
 | 7b.1 | Complete: production-manager owned commit-policy enforcement and bounded failure observation. Recorded evidence in §8.1. Broad caller migration remains phase 11. |
@@ -587,7 +588,7 @@ old-writer exclusion. Optional watchdog mode alone is not exclusion evidence.
 This reconciliation records completed implementation slices. It does not close any new
 runtime or production qualification obligation. Task 8 carries the same status and next scope.
 
-### 8.1 Current Implementation and Recorded Evidence, 2026-10-08 to 2026-12-20
+### 8.1 Current Implementation and Recorded Evidence, 2026-10-08 to 2026-12-24
 
 Source inventory and saved logs were checked for the 2026-10-08 reconciliation. The runs dated
 2026-10-08 are recorded runs, not new test executions. The runs dated 2026-10-09 were executed
@@ -597,6 +598,7 @@ for that day's revision. The rows dated 2026-10-21 and 2026-10-22 have their run
 
 | Slice | State | Artifact and limit |
 |---|---|---|
+| 5 full regression | Complete | Jenkins #46 passed 5,603 Java and 1,645 UI tests in one run. Profile D checks connection recovery. Production failover qualification remains open (§9.56). |
 | 7a architecture | Complete | Dedicated local-supervisor architecture. The mandatory-watchdog decision is superseded by §5.2.1. No deployment qualification follows from this status. |
 | 7b.1 managed commit boundary | Complete | `PgConnectionManager` owns begin/commit/rollback and observed close, restores transaction-local `synchronous_commit=on`, checks caller-completed transactions, and reports uncertain commits through `PgCommitOutcomeUnknownException`. The fixture uses HAProxy, a primary, and two physical synchronous standbys. Direct-pool callers and post-promotion durability remain unqualified. |
 | 7b.2 coordinator port (P-38, S59) | Implemented and component-tested, 2026-10-08 | `PgLeaseCoordinator` is the port with seven operations. `PgControlRecord` carries `controlName`, `generation`, `revision`, `leaseHolder`, and `intent`. `PgPrimaryElector(PgNodeConfig, PgLeaseCoordinator)` holds intent validation, the freshness deadline, retirement, late-reply rejection, and one ownership operation at a time (queued since OD-4); it makes no product call. `ConsulLeaseCoordinator` in package `dev.mars.peegeeq.failover.consul` holds every Consul HTTP call and the Consul TTL range check. A search of `peegeeq-pg-failover/src` outside `consul/` for `/v1/`, `X-Consul`, `session`, `LockIndex`, `ModifyIndex`, and `consul` returns no match. |
@@ -777,7 +779,7 @@ Log: `all-tests-resume-outbox-20261009.log`.
 
 No module total reports a skipped test. Twelve classes report zero tests. Each is an outer class
 whose tests are in nested classes, and the nested counts equal the test annotations in the
-source. The whole-repository gate is not green: it cannot pass while the phase 5 test is red.
+source. The 2026-10-09 run failed the phase 5 check. See §9.56 for the successful full run.
 
 Not checked on 2026-10-09: end-to-end admission through a proxy, takeover, production
 TLS/restore, independent watchdog exclusion, whole-VM pause/resume, and the 45-second recovery
@@ -801,6 +803,8 @@ Where the records of each increment are:
 | §9.39 (test fixtures provisioned once per class, and the module run that measured them) | Below |
 | §9.40 (restoring synchronous coverage after re-join) | Below |
 | §9.41 (supervising a writer after takeover) | Below |
+| §9.42 to §9.55 (node operation, watchdog and quorum recovery) | Below |
+| §9.56 (phase 5 full regression) | Below |
 
 ### 9.28 Owner Decisions of 2026-11-13, and Increment P7: Session-Bound Member Positions, Their Contract, the Monitor Builder, and Candidate Ranking (design)
 
@@ -2315,7 +2319,7 @@ rebuild passed. All listed tests ran without failures, errors or skips. Logs hav
 
 **Profile D.** The separate integration run of `HaProxyConnectionFailoverTest` passed all
 6 tests with no errors or skips in the isolated Jenkins host checkout. See
-`logs/8b-host-profile-d-it-20261221.log`. Phase 5 still requires the full job from `beginning`.
+`logs/8b-host-profile-d-it-20261221.log`. The subsequent full run from `beginning` is in §9.56.
 
 ### 9.50 Phase 8b. Interrupted first policy confirmation, 2026-12-21
 
@@ -2851,5 +2855,53 @@ former writer's stop before `/rejoin` (§9.44). With the watchdog off, the exclu
 rests on its own supervisor. §9.53 shows the case where that supervisor is lost.
 
 **Limits.** The original Consul data was preserved. Restored or missing coordinator history, an
-independent sidecar, a hardware watchdog, a VM pause and the full release pipeline require separate
-verification.
+independent sidecar, a hardware watchdog and a VM pause require separate verification.
+
+### 9.56 Phase 5. Full Jenkins regression, 2026-12-24
+
+**Acceptance.** The PeeGeeQ job must check out the published revision and run `TEST_SUITE=all`
+with `ALL_TESTS_START_MODULE=beginning`. Check the actual cases in the archived XML against the
+console and source inventory. Require the profile D repair, all Java modules in the reactor
+and both UI modules under Vitest and Playwright. No production state changed.
+
+| Build | Revision | Duration | Result |
+| --- | --- | --- | --- |
+| #44 | `2b5872e4` | 2 h 50 min 25 s | One failure in 5,127 tests. The Java failure prevented UI execution. |
+| #45 | `2b5872e4` | 43 min 35 s | All 2,121 cases passed from `peegeeq-examples`. This partial run checked the remaining modules. |
+| #46 | `97345f0c7c75e499b0ee2dabfe5eabd72054a74b` | 3 h 30 min 21 s | Full run from `beginning`. All 7,248 cases passed with zero failures, errors or skips. |
+
+**First failure and repair.** In #44, `PgRejoinControlIntegrationTest` ran 29 cases.
+`aRebuildRemovesWhatAnInterruptedOneLeft` failed because the fixture interrupted the first
+`mv`, which saved the configuration. The test required an interruption after setting the old
+data directory aside. Commit `97345f0c` matched the program and both paths and checked
+`PG_VERSION` in the renamed directory before retrying. It also chained two discarded
+assertion futures. Only the test and its command runner changed.
+
+**Local verification.** After `mvn clean install -DskipTests -pl :peegeeq-pg-failover -am`,
+the integration profile ran the failing method alone (1), four related methods (4) and
+the whole `PgRejoinControlIntegrationTest` class (29). All passed. The selections overlap.
+The seven `*GuardTest` classes in `peegeeq-test-support` passed 22 cases with the per-class
+counts in §9.54. See `logs/phase5-44-rejoin-{build,method,related,class}.log` and
+`logs/phase5-44-guards.log`.
+
+**Build #46.** Jenkins applied the six-hour limit and rebuilt all 21 reactor entries.
+The Playwright image `v1.60.0-noble` mounted JDKs 25 and 27 read-only and ran Java 27.0.1.1.
+
+| Scope | Tests run | Checks included |
+| --- | ---: | --- |
+| `peegeeq-db` | 1,186 | `HaProxyConnectionFailoverTest` 6, including failback to the replacement primary |
+| `peegeeq-pg-failover` | 1,217 | `PgRejoinControlIntegrationTest` 29 |
+| Other Java modules | 3,200 | Includes all seven guard classes |
+| Management UI | 563 | Vitest 144, Playwright 419 |
+| Utilities UI | 1,082 | Vitest 836, Playwright 246 |
+
+The 635 Java reports and four UI reports all contained executed cases. The 12 zero-count
+console entries were outer classes with nested tests. Each corresponding XML report contained
+6 to 70 cases. The three abstract coordinator contracts ran through their concrete Consul
+classes. The separate `partitioned-release` job selection was outside phase 5.
+The suite names and counts matched the combined inventory of #44 and #45.
+
+Local evidence for each build uses `logs/phase5-jenkins-<number>-` followed by `console.log`,
+`per-class.log`, `artifacts.zip` or `counts.csv`. The CSV lists actual case counts per report.
+This closes the regression check. Independent fencing, restored coordinator history and the
+45-second application recovery objective still require separate verification.
