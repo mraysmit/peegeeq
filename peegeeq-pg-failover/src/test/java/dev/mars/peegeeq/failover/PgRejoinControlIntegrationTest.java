@@ -297,7 +297,7 @@ class PgRejoinControlIntegrationTest {
         // The real base backup runs and is then reported as failed, as for a supervisor that ends after it. The data
         // path must not show a directory without the inhibitor, because PostgreSQL would start it writable.
         diverge().compose(ignored -> markConfiguration(WRITER)).compose(digest ->
-            endingAfter("pg_basebackup", WRITER).rebuild(endpoint(NEW_WRITER, WRITER), WRITER, BUDGET)
+            endingAfter(WRITER, "pg_basebackup").rebuild(endpoint(NEW_WRITER, WRITER), WRITER, BUDGET)
                 .transform(rebuild -> refused(rebuild, "pg_basebackup failed with exit 1"))
                 .compose(ignored -> process(WRITER).inspect()).compose(observed -> {
                     assertTrue(observed.isEmpty(), "An interrupted rebuild left a data directory");
@@ -312,10 +312,14 @@ class PgRejoinControlIntegrationTest {
     @Test void aRebuildRemovesWhatAnInterruptedOneLeft(VertxTestContext context) {
         // The old directory is renamed before its removal, so that an interrupted removal leaves no part of it at the
         // data path. Here the supervisor ends after the rename, and a part of an earlier copy is there as well.
-        String copy = NODES.dataDirectory() + ".rejoin-copy";
+        String directory = NODES.dataDirectory();
+        String old = directory + ".rejoin-old";
+        String copy = directory + ".rejoin-copy";
         process(FOLLOWER).stop(COMMAND_TIMEOUT)
-            .compose(ignored -> endingAfter("mv", FOLLOWER).rebuild(endpoint(WRITER, FOLLOWER), FOLLOWER, BUDGET))
+            .compose(ignored -> endingAfter(FOLLOWER, "mv", directory, old)
+                .rebuild(endpoint(WRITER, FOLLOWER), FOLLOWER, BUDGET))
             .transform(rebuild -> refused(rebuild, "Setting the data directory aside failed with exit 1"))
+            .compose(ignored -> checked(NODES.node(FOLLOWER).exec(runner, "test", "-f", old + "/PG_VERSION")))
             .compose(ignored -> process(FOLLOWER).inspect()).compose(observed -> {
                 assertTrue(observed.isEmpty(), "The renamed directory is still at the data path");
                 return checked(NODES.node(FOLLOWER).exec(runner, "sh", "-c",
@@ -395,11 +399,11 @@ class PgRejoinControlIntegrationTest {
         var writer = endpoint(WRITER, FOLLOWER);
         slotRow.observeSource(FOLLOWER, writer)
             .transform(source -> promotionRefused(source, "Malformed promotion observation: physical|0/3000000 "))
-            .compose(ignored -> recovery.observeSource(FOLLOWER, writer).transform(source -> {
-                promotionRefused(source, "Malformed promotion observation: physical|");
-                assertTrue(source.cause().getMessage().endsWith(" unknown"), source.cause().getMessage());
-                return Future.<Void>succeededFuture();
-            })).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+            .compose(ignored -> recovery.observeSource(FOLLOWER, writer).transform(source ->
+                promotionRefused(source, "Malformed promotion observation: physical|").map(v -> {
+                    assertTrue(source.cause().getMessage().endsWith(" unknown"), source.cause().getMessage());
+                    return null;
+                }))).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
     }
 
     @Test void aPromotionRunnerThatReturnsNoResultFailsTheObservationAndTheConfirmation(VertxTestContext context) {
@@ -428,11 +432,12 @@ class PgRejoinControlIntegrationTest {
         // After the takeover the follower is still on timeline 1 and does not stream from the new writer.
         diverge().compose(ignored -> {
             long started = System.nanoTime();
-            return hurried.confirmCaughtUp(FOLLOWER, endpoint(NEW_WRITER, FOLLOWER)).transform(confirmation -> {
-                promotionRefused(confirmation, "The standby has not caught up with");
-                assertTrue(System.nanoTime() - started < budget.plusSeconds(10).toNanos(), "The wait overran its budget");
-                return Future.<Void>succeededFuture();
-            });
+            return hurried.confirmCaughtUp(FOLLOWER, endpoint(NEW_WRITER, FOLLOWER))
+                .transform(confirmation -> promotionRefused(confirmation, "The standby has not caught up with"))
+                .map(v -> {
+                    assertTrue(System.nanoTime() - started < budget.plusSeconds(10).toNanos(), "The wait overran its budget");
+                    return null;
+                });
         }).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
     }
 
@@ -558,7 +563,7 @@ class PgRejoinControlIntegrationTest {
     }
 
     /** The node's process control when its supervisor ends right after {@code command}: it ran, and nothing follows. */
-    private PgProcessControl endingAfter(String command, String nodeId) {
+    private PgProcessControl endingAfter(String nodeId, String... command) {
         String directory = NODES.dataDirectory();
         var node = NODES.node(nodeId);
         return new PgCtlProcessControl(new FailsAfterRunningCommandRunner(runner, command), node.prefix(),
