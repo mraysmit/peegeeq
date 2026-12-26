@@ -12,6 +12,7 @@ import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
+import io.vertx.core.http.HttpClientOptions;
 import io.vertx.core.http.HttpServer;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
@@ -36,6 +37,7 @@ import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
 import org.testcontainers.containers.wait.strategy.Wait;
 import org.testcontainers.images.builder.Transferable;
+import java.net.SocketException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Base64;
@@ -43,6 +45,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
 import static dev.mars.peegeeq.failover.PgReplicationFixture.*;
 import static org.junit.jupiter.api.Assertions.*;
@@ -248,7 +251,7 @@ class PgNodeRuntimeIntegrationTest {
         child = new PgSupervisorProcess(vertx, directory, WRITER, point);
         provision(vertx, MEMBERS).compose(ignored -> current(SECOND)).compose(record -> {
             assertTrue(record.getBoolean("owned"));
-            return lostReply("/switchover", record).compose(ignored -> current(SECOND)).compose(after -> {
+            return lostReply(vertx, "/switchover", record).compose(ignored -> current(SECOND)).compose(after -> {
                     assertEquals(record, after);
                     return checkStopEvidence(vertx, record);
                 }).compose(ignored -> awaitUnowned(vertx, record.getJsonObject("intent")));
@@ -960,6 +963,8 @@ class PgNodeRuntimeIntegrationTest {
     private enum Interruption {
         BEFORE_PROMOTION("before:pg_ctl promote", 0, "WITHDRAWN", false, false, true),
         AFTER_PROMOTION("after:pg_ctl promote", 0, "WITHDRAWN", false, false, false),
+        BEFORE_CHECKPOINT("before:-c checkpoint", 0, "WITHDRAWN", false, false, false),
+        AFTER_CHECKPOINT("after:-c checkpoint", 0, "WITHDRAWN", false, false, false),
         BEFORE_INSTALLATION("before:alter system set synchronous_standby_names", 0, "WITHDRAWN", false, true, false),
         AFTER_INSTALLATION("after:alter system set synchronous_standby_names", 0, "WITHDRAWN", false, true, false),
         AFTER_CONFIRMATION("external", 2, "WITHDRAWN", true, false, false),
@@ -1011,8 +1016,9 @@ class PgNodeRuntimeIntegrationTest {
                 assertEquals(fault.pending, intent.containsKey("pendingDurabilityPolicy"));
                 return NODES.node(SECOND).sql(runner, "select pg_is_in_recovery()").compose(role -> {
                     assertEquals(fault.recovering ? "t" : "f", role.output().strip());
-                    return waitForRoute(vertx, null);
-                }).compose(ignored -> verifyTransactionRefused())
+                    return checkInterruptedPromotion(vertx, intent, fault);
+                }).compose(ignored -> waitForRoute(vertx, null))
+                    .compose(ignored -> verifyTransactionRefused())
                     .compose(ignored -> stopAfterRefusedStart(vertx, SECOND))
                     .compose(ignored -> startSupervisor(vertx, SECOND))
                     .compose(ignored -> refused(SECOND, "/takeover", request(SECOND, "/takeover", record), 409))
@@ -1020,9 +1026,36 @@ class PgNodeRuntimeIntegrationTest {
                     .compose(lapsed -> waitForRoute(vertx, null).compose(ignored -> fault.confirmed
                         ? command(SECOND, "/takeover", lapsed).<Void>mapEmpty()
                         : takeOverAndFollow(vertx, SECOND, THIRD, lapsed)))
-                    .compose(ignored -> verifyResumed(intent, fault.confirmed ? 3L : 2L));
+                    .compose(ignored -> verifyResumed(intent, fault.confirmed ? 3L : 2L))
+                    .compose(ignored -> checkInterruptedPromotion(vertx, intent, fault))
+                    .compose(ignored -> checkReceipt(vertx, intent, 3, PgFailoverMonitor.PROMOTE, PgActionResult.COMPLETED))
+                    .compose(ignored -> checkReceipt(vertx, intent, 3, PgFailoverMonitor.CHECKPOINT_AFTER_PROMOTE,
+                        PgActionResult.COMPLETED));
             }).compose(ignored -> waitForRoute(vertx, SECOND)).compose(ignored -> write(2))
             .onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    /** A new generation must leave the interrupted generation's evidence unchanged. */
+    private Future<Void> checkInterruptedPromotion(Vertx vertx, JsonObject intent, Interruption fault) {
+        if (fault == Interruption.BEFORE_PROMOTION || fault == Interruption.AFTER_PROMOTION) {
+            return checkReceipt(vertx, intent, 2, PgFailoverMonitor.PROMOTE, PgActionResult.PENDING);
+        }
+        var checkpoint = fault == Interruption.BEFORE_CHECKPOINT || fault == Interruption.AFTER_CHECKPOINT
+            ? PgActionResult.PENDING : PgActionResult.COMPLETED;
+        return checkReceipt(vertx, intent, 2, PgFailoverMonitor.PROMOTE, PgActionResult.COMPLETED)
+            .compose(ignored -> checkReceipt(vertx, intent, 2, PgFailoverMonitor.CHECKPOINT_AFTER_PROMOTE, checkpoint));
+    }
+
+    private Future<Void> checkReceipt(Vertx vertx, JsonObject intent, long generation, String action,
+                                      PgActionResult expected) {
+        String operation = intent.getString("operationId");
+        var file = directory.resolve(SECOND).resolve("receipts")
+            .resolve(generation + "+" + operation + "+" + action + "+" + SECOND + ".json");
+        return vertx.fileSystem().readFile(file.toString()).map(buffer -> {
+            assertEquals(new PgActionReceipt(generation, operation, action, SECOND, new JsonObject(), expected,
+                new JsonObject()), PgActionReceipt.fromJson(buffer.toJsonObject()));
+            return null;
+        });
     }
 
     /** The takeover of {@code intent} was finished in generation 3 under the same operation. */
@@ -1047,7 +1080,7 @@ class PgNodeRuntimeIntegrationTest {
 
     /** Commands the takeover that is interrupted, and points the peer at the new writer as an operator does. */
     private Future<JsonObject> interruptTakeover(Vertx vertx, JsonObject released) {
-        var attempt = lostReply("/takeover", released);
+        var attempt = lostReply(vertx, "/takeover", released);
         var followed = AsyncLoop.repeatWhile(() -> current(THIRD).compose(next -> {
             if (attempt.isComplete()) return Future.succeededFuture(false);
             var intent = next.getJsonObject("intent");
@@ -1145,7 +1178,7 @@ class PgNodeRuntimeIntegrationTest {
             .compose(released -> {
                 var takeover = client.post(editPort(SECOND), HOST, "/takeover").timeout(90000)
                     .sendJsonObject(request(SECOND, "/takeover", released));
-                var lost = awaitPendingTakeover(vertx).compose(next -> lostReply("/follow", next));
+                var lost = awaitPendingTakeover(vertx).compose(next -> lostReply(vertx, "/follow", next));
                 return Future.join(lost, takeover).map(ignored -> takeover.result());
             }).compose(reply -> {
                 assertEquals(503, reply.statusCode(), reply.bodyAsString());
@@ -1190,7 +1223,7 @@ class PgNodeRuntimeIntegrationTest {
             .compose(record -> command(WRITER, "/switchover", record)).compose(ignored -> current(SECOND))
             .compose(released -> {
                 var takeover = command(SECOND, "/takeover", released);
-                var lost = awaitPendingTakeover(vertx).compose(next -> lostReply("/follow", next));
+                var lost = awaitPendingTakeover(vertx).compose(next -> lostReply(vertx, "/follow", next));
                 return Future.join(lost, takeover);
             }).compose(ignored -> waitForRoute(vertx, SECOND)).compose(ignored -> write(2))
             .compose(ignored -> stopAfterRefusedStart(vertx, THIRD))
@@ -1260,7 +1293,7 @@ class PgNodeRuntimeIntegrationTest {
             .compose(record -> command(WRITER, "/switchover", record)).compose(ignored -> current(SECOND))
             .compose(released -> takeOverAndFollow(vertx, SECOND, THIRD, released))
             .compose(ignored -> writeOutsideSupervision(WRITER, point.endsWith("pg_basebackup")))
-            .compose(ignored -> current(SECOND)).compose(serving -> lostReply("/rejoin", serving)
+            .compose(ignored -> current(SECOND)).compose(serving -> lostReply(vertx, "/rejoin", serving)
                 .compose(ignored -> vertx.fileSystem().readFile(
                     directory.resolve(WRITER).resolve("quarantine.json").toString()))
                 .compose(quarantine -> {
@@ -1335,7 +1368,7 @@ class PgNodeRuntimeIntegrationTest {
             .compose(record -> command(WRITER, "/switchover", record)).compose(ignored -> current(THIRD))
             .compose(released -> takeOverAndFollow(vertx, SECOND, THIRD, released))
             .compose(ignored -> current(THIRD)).compose(serving -> command(WRITER, "/rejoin", serving)
-                .compose(ignored -> lostReply("/restore", serving)))
+                .compose(ignored -> lostReply(vertx, "/restore", serving)))
             .compose(ignored -> current(THIRD)).compose(record -> {
                 assertTrue(record.getBoolean("owned"));
                 var intent = record.getJsonObject("intent");
@@ -1776,7 +1809,9 @@ class PgNodeRuntimeIntegrationTest {
     }
 
     private Future<Void> refused(String id, String path, JsonObject body, int expected) {
-        return client.post(editPort(id), HOST, path).timeout(5000).sendJsonObject(body).map(reply -> {
+        var post = client.post(editPort(id), HOST, path).timeout(5000);
+        if (child != null && id.equals(child.nodeId())) post.putHeader("Connection", "close");
+        return post.sendJsonObject(body).map(reply -> {
             assertEquals(expected, reply.statusCode(), id + path + " " + reply.bodyAsString());
             return null;
         });
@@ -1791,7 +1826,9 @@ class PgNodeRuntimeIntegrationTest {
     }
 
     private Future<JsonObject> command(String id, String path, JsonObject observed) {
-        return client.post(editPort(id), HOST, path).timeout(100000).sendJsonObject(request(id, path, observed))
+        var post = client.post(editPort(id), HOST, path).timeout(100000);
+        if (child != null && id.equals(child.nodeId())) post.putHeader("Connection", "close");
+        return post.sendJsonObject(request(id, path, observed))
             .map(reply -> {
                 assertEquals(200, reply.statusCode(), id + path + " " + reply.bodyAsString());
                 return reply.bodyAsJsonObject();
@@ -1805,15 +1842,24 @@ class PgNodeRuntimeIntegrationTest {
         return "/rejoin".equals(path) ? body.put("allowRebuild", true) : body;
     }
 
-    /** Sends a command to the supervisor process that ends before it can answer. */
-    private Future<Void> lostReply(String path, JsonObject observed) {
+    /** Only this command loses its connection. Windows can report a reset separately from the failed request. */
+    private Future<Void> lostReply(Vertx vertx, String path, JsonObject observed) {
         String id = child.nodeId();
-        return client.post(editPort(id), HOST, path).timeout(90000).sendJsonObject(request(id, path, observed))
+        var disconnects = new ConcurrentLinkedQueue<Throwable>();
+        var options = new HttpClientOptions().setSsl(true).setVerifyHost(true)
+            .setTrustOptions(tls.trust("server")).setKeyCertOptions(tls.identity("operator"));
+        var http = vertx.httpClientBuilder().with(options)
+            .withConnectHandler(connection -> connection.exceptionHandler(disconnects::add)).build();
+        return Future.<Void>succeededFuture().compose(ignored -> WebClient.wrap(http).post(editPort(id), HOST, path)
+            .timeout(90000).sendJsonObject(request(id, path, observed)))
             .transform(reply -> {
                 assertTrue(reply.failed(), id + path + " returned an HTTP response");
                 assertInstanceOf(Exception.class, reply.cause());
                 assertFalse(reply.cause() instanceof java.util.concurrent.TimeoutException);
                 return child.verifyInterruption();
+            }).transform(TestCleanup.cleanup(http::close)).map(ignored -> {
+                for (Throwable error : disconnects) assertInstanceOf(SocketException.class, error);
+                return null;
             });
     }
 

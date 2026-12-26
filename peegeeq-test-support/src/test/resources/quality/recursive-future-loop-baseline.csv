@@ -131,7 +131,6 @@ peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgMemberPositionsCon
 peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgPlannedStopIntegrationTest.java,awaitRenewals,1
 peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgPlannedStopIntegrationTest.java,waitForLeader,1
 peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgPolicyInstallationIntegrationTest.java,waitForLeader,1
-peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgPromotionIntegrationTest.java,waitForLeader,1
 peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgRenewalLoopIntegrationTest.java,awaitRenewals,1
 peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgRenewalLoopIntegrationTest.java,waitForLeader,1
 peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgReplicationFixture.java,awaitSlotLost,1

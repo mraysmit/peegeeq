@@ -91,7 +91,10 @@ public final class PgSupervisorMain {
         String data = value(json, "dataDirectory");
         URI consul = URI.create(value(json, "consul"));
         String agent = value(json, "consulNode");
-        if (!state.isAbsolute() || !Path.of(data).isAbsolute() || state.normalize().startsWith(Path.of(data).normalize())
+        // The supervisor stores state on the host. PostgreSQL under docker exec uses a Unix path even on Windows.
+        boolean container = prefix.size() >= 2 && "docker".equals(prefix.get(0)) && "exec".equals(prefix.get(1));
+        boolean absoluteData = container ? data.startsWith("/") : Path.of(data).isAbsolute();
+        if (!state.isAbsolute() || !absoluteData || state.normalize().startsWith(Path.of(data).normalize())
                 || consul.getHost() == null || !Set.of("http", "https").contains(consul.getScheme())
                 || consul.getUserInfo() != null || consul.getQuery() != null || consul.getFragment() != null) {
             throw new IllegalArgumentException("Invalid directories or Consul address");

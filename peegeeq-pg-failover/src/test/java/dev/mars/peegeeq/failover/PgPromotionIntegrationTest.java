@@ -1,5 +1,6 @@
 package dev.mars.peegeeq.failover;
 
+import dev.mars.peegeeq.api.async.AsyncLoop;
 import dev.mars.peegeeq.failover.consul.ConsulLeaseCoordinator;
 import dev.mars.peegeeq.failover.consul.ConsulMemberPositions;
 import dev.mars.peegeeq.test.categories.TestCategories;
@@ -24,6 +25,8 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
 import java.net.URI;
@@ -389,45 +392,47 @@ class PgPromotionIntegrationTest {
             })).onFailure(context::failNow);
     }
 
-    @Test
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     @ExpectedErrorLog(
         logger = "dev.mars.peegeeq.failover.PgFailoverMonitor",
         message = "Local supervision operation failed on node pg-node-2",
         throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
         throwableType = PgPromotionException.class)
-    void aFailedPromotionRecordsAnUnknownReceiptAndLeavesTheNodeInRecoveryWithAdmissionClosed(
-            VertxTestContext context) {
+    void aRetryReconcilesAnUnknownPromotionWithTheLiveRole(boolean afterEffect, VertxTestContext context) {
         var target = NODES.node(TARGET);
-        var failing = monitor(new FailingPromotionControl(promotion));
+        var failure = new PgPromotionException("Promotion result unavailable");
+        var failing = monitor(new FailingPromotionControl(promotion, afterEffect, failure));
         takeover(elector, STANDBYS).compose(held -> failing.promoteStandby(held).transform(result -> {
             assertTrue(result.failed(), "A failed promotion was reported as success");
-            assertInstanceOf(PgPromotionException.class, result.cause());
+            assertSame(failure, result.cause());
             return store.receipt(held.generation(), operationId(held), PgFailoverMonitor.PROMOTE, config.nodeId());
         }).compose(receipt -> {
             assertEquals(PgActionResult.UNKNOWN, receipt.orElseThrow().result());
             return target.sql(runner, "select pg_is_in_recovery()");
         }).compose(recovery -> {
-            assertEquals("t", recovery.output().strip());
+            assertEquals(afterEffect ? "f" : "t", recovery.output().strip());
             return target.applicationSql(runner, "select 1");
-        })).onSuccess(application -> context.verify(() -> {
+        }).compose(application -> {
             assertNotEquals(0, application.exitCode(), "A failed promotion left admission open");
-            context.completeNow();
-        })).onFailure(context::failNow);
+            return retryPromotion(held);
+        })).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
     }
 
-    @Test
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     @ExpectedErrorLog(
         logger = "dev.mars.peegeeq.failover.PgFailoverMonitor",
         message = "Local supervision operation failed on node pg-node-2",
         throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
         throwableType = PgPromotionException.class)
-    void aFailedCheckpointFailsTheCallAfterPromotionAndLeavesTheNodeWritableWithAdmissionClosed(
-            VertxTestContext context) {
+    void aRetryRepeatsAnUnknownCheckpointOnThePromotedNode(boolean afterEffect, VertxTestContext context) {
         var target = NODES.node(TARGET);
-        var failing = monitor(new FailingCheckpointControl(promotion));
+        var failure = new PgPromotionException("Checkpoint result unavailable");
+        var failing = monitor(new FailingCheckpointControl(promotion, afterEffect, failure));
         takeover(elector, STANDBYS).compose(held -> failing.promoteStandby(held).transform(result -> {
             assertTrue(result.failed(), "A failed checkpoint was reported as success");
-            assertInstanceOf(PgPromotionException.class, result.cause());
+            assertSame(failure, result.cause());
             return store.receipt(held.generation(), operationId(held), PgFailoverMonitor.PROMOTE, config.nodeId());
         }).compose(promote -> {
             assertEquals(PgActionResult.COMPLETED, promote.orElseThrow().result());
@@ -439,10 +444,37 @@ class PgPromotionIntegrationTest {
         }).compose(recovery -> {
             assertEquals("f", recovery.output().strip());
             return target.applicationSql(runner, "select 1");
-        })).onSuccess(application -> context.verify(() -> {
+        }).compose(application -> {
             assertNotEquals(0, application.exitCode(), "A failed checkpoint left admission open");
-            context.completeNow();
-        })).onFailure(context::failNow);
+            return target.sql(runner, "select checkpoint_lsn from pg_control_checkpoint()");
+        }).compose(before -> retryPromotion(held)
+            .compose(ignored -> target.sql(runner, "select checkpoint_lsn from pg_control_checkpoint()"))
+            .map(after -> {
+                assertTrue(PgLsn.parse(after.output().strip()).compareTo(PgLsn.parse(before.output().strip())) > 0,
+                    "The retry did not advance the checkpoint");
+                return null;
+            }))).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    private Future<Void> retryPromotion(PgControlRecord held) {
+        var target = NODES.node(TARGET);
+        return monitor.promoteStandby(held)
+            .compose(ignored -> store.receipt(held.generation(), operationId(held), PgFailoverMonitor.PROMOTE, TARGET))
+            .compose(promote -> {
+                assertEquals(PgActionResult.COMPLETED, promote.orElseThrow().result());
+                return store.receipt(held.generation(), operationId(held), PgFailoverMonitor.CHECKPOINT_AFTER_PROMOTE,
+                    TARGET);
+            }).compose(checkpoint -> {
+                assertEquals(PgActionResult.COMPLETED, checkpoint.orElseThrow().result());
+                return target.sql(runner, "select timeline_id from pg_control_checkpoint()");
+            }).compose(timeline -> {
+                assertEquals("2", timeline.output().strip());
+                assertTrue(elector.holds(held));
+                return target.applicationSql(runner, "select 1");
+            }).map(application -> {
+                assertNotEquals(0, application.exitCode(), "The retry opened admission");
+                return null;
+            });
     }
 
     @Test
@@ -533,12 +565,14 @@ class PgPromotionIntegrationTest {
 
     // ---------------------------------------------------------------- fault wrappers over the real control
 
-    /** Wraps the real promotion control. The promotion fails and has no effect. */
-    private record FailingPromotionControl(PgPromotionControl real) implements PgPromotionControl {
+    /** Fails before promotion or loses the reply after PostgreSQL has promoted. */
+    private record FailingPromotionControl(PgPromotionControl real, boolean afterEffect, PgPromotionException failure)
+            implements PgPromotionControl {
         @Override public Future<Boolean> inRecovery() { return real.inRecovery(); }
 
         @Override public Future<Void> promote() {
-            return Future.failedFuture(new PgPromotionException("The promotion failed (injected)"));
+            return afterEffect ? real.promote().compose(ignored -> Future.failedFuture(failure))
+                : Future.failedFuture(failure);
         }
 
         @Override public Future<Void> checkpoint() { return real.checkpoint(); }
@@ -554,14 +588,16 @@ class PgPromotionIntegrationTest {
         }
     }
 
-    /** Wraps the real promotion control. The promotion takes effect and the checkpoint then fails. */
-    private record FailingCheckpointControl(PgPromotionControl real) implements PgPromotionControl {
+    /** Fails before the checkpoint or loses the reply after the checkpoint has advanced. */
+    private record FailingCheckpointControl(PgPromotionControl real, boolean afterEffect, PgPromotionException failure)
+            implements PgPromotionControl {
         @Override public Future<Boolean> inRecovery() { return real.inRecovery(); }
 
         @Override public Future<Void> promote() { return real.promote(); }
 
         @Override public Future<Void> checkpoint() {
-            return Future.failedFuture(new PgPromotionException("The checkpoint failed (injected)"));
+            return afterEffect ? real.checkpoint().compose(ignored -> Future.failedFuture(failure))
+                : Future.failedFuture(failure);
         }
 
         @Override public Future<Void> follow(String nodeId, PgWriterEndpoint writer) { return real.follow(nodeId, writer); }
@@ -700,10 +736,13 @@ class PgPromotionIntegrationTest {
     }
 
     private Future<Void> waitForLeader(long deadline) {
-        return admin.getAbs(endpoint() + "/v1/status/leader").timeout(1000).send().compose(response -> {
-            if (response.statusCode() == 200 && response.bodyAsString().length() > 2) return Future.succeededFuture();
-            if (System.nanoTime() >= deadline) return Future.failedFuture(new AssertionError("Consul has no leader"));
-            return vertx.timer(100).compose(ignored -> waitForLeader(deadline));
-        });
+        return AsyncLoop.repeatWhile(() -> admin.getAbs(endpoint() + "/v1/status/leader").timeout(1000).send()
+            .compose(response -> {
+                if (response.statusCode() == 200 && response.bodyAsString().length() > 2) {
+                    return Future.succeededFuture(false);
+                }
+                if (System.nanoTime() >= deadline) return Future.failedFuture(new AssertionError("Consul has no leader"));
+                return vertx.timer(100).map(true);
+            }));
     }
 }
