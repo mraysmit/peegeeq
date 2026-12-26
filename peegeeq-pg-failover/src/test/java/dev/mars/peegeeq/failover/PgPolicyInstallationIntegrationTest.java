@@ -1,5 +1,6 @@
 package dev.mars.peegeeq.failover;
 
+import dev.mars.peegeeq.api.async.AsyncLoop;
 import dev.mars.peegeeq.failover.consul.ConsulLeaseCoordinator;
 import dev.mars.peegeeq.failover.consul.ConsulMemberPositions;
 import dev.mars.peegeeq.test.categories.TestCategories;
@@ -23,6 +24,8 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
 import java.net.URI;
@@ -123,25 +126,8 @@ class PgPolicyInstallationIntegrationTest {
             VertxTestContext context) {
         elector.createInitialIntent(intent()).compose(held -> monitor.startPrimary(held)
             .compose(ignored -> startStandbys())
-            .compose(ignored -> monitor.installPendingPolicy(held))
-            .compose(ignored -> NODES.node(WRITER).sql(runner, "show synchronous_standby_names"))
-            .compose(effective -> {
-                assertEquals(0, effective.exitCode(), effective.output());
-                assertEquals(INSTALLED, effective.output().strip());
-                return store.receipt(held.generation(), operationId(held), PgFailoverMonitor.INSTALL_POLICY,
-                    config.nodeId());
-            }).compose(receipt -> {
-                assertEquals(PgActionResult.COMPLETED, receipt.orElseThrow().result());
-                assertEquals(pendingPolicy(held), receipt.orElseThrow().parameters());
-                return store.grant();
-            }).compose(grant -> {
-                assertTrue(grant.filter(open -> open.state() != PgGrantState.CLOSED).isEmpty(),
-                    "Installing a policy never opens admission");
-                return NODES.node(WRITER).applicationSql(runner, "select 1");
-            })).onSuccess(application -> context.verify(() -> {
-                assertNotEquals(0, application.exitCode(), "Policy installation admitted an application connection");
-                context.completeNow();
-            })).onFailure(context::failNow);
+            .compose(ignored -> installAndVerify(held)))
+            .onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
     }
 
     @Test void installationClosesAnOpenGrantAndAdmissionBeforeItChangesAnything(VertxTestContext context) {
@@ -369,46 +355,83 @@ class PgPolicyInstallationIntegrationTest {
         message = "Local supervision operation failed on node pg-node-1",
         throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
         throwableType = FileSystemException.class)
-    void aStorageFaultWhenTheResultIsRecordedFailsTheCallAfterTheEffectAndLeavesThePendingReceipt(
-            VertxTestContext context) {
-        var fault = new BlockReceiptWriteBeforeInstallDurabilityControl(vertx, durability(COMMAND_TIMEOUT));
-        var faulting = monitor(fault);
+    void aRetryCompletesThePendingReceiptAfterTheResultWriteFails(VertxTestContext context) {
+        var real = durability(COMMAND_TIMEOUT);
         elector.createInitialIntent(intent()).compose(held -> {
-            fault.blockReceiptFile(receiptTemporaryFile(held));
+            // Block only the result write, after the store has created the pending receipt.
+            String temporaryFile = receiptTemporaryFile(held).toString();
+            var faulting = monitor(new InstallationFaultControl(real, policy ->
+                vertx.fileSystem().mkdirs(temporaryFile).compose(ignored -> real.install(policy))));
             return faulting.startPrimary(held).compose(ignored -> startStandbys())
-                .compose(ignored -> faulting.installPendingPolicy(held)).transform(installation -> {
+                .compose(ignored -> faulting.installPendingPolicy(held).transform(installation -> {
                     assertTrue(installation.failed(), "The installation succeeded although its result could not be recorded");
                     assertInstanceOf(PgLocalStateException.class, installation.cause());
-                    return NODES.node(WRITER).sql(runner, "show synchronous_standby_names");
-                }).compose(effective -> {
-                    assertEquals(INSTALLED, effective.output().strip(), "The installation took effect before the fault");
-                    return store.receipt(held.generation(), operationId(held), PgFailoverMonitor.INSTALL_POLICY,
-                        config.nodeId());
-                }).compose(receipt -> {
-                    assertEquals(PgActionResult.PENDING, receipt.orElseThrow().result(),
-                        "The result was not recorded, so the receipt still needs local observation");
-                    return NODES.node(WRITER).applicationSql(runner, "select 1");
-                });
-        }).onSuccess(application -> context.verify(() -> {
-            assertNotEquals(0, application.exitCode(), "A storage fault left admission open");
-            context.completeNow();
-        })).onFailure(context::failNow);
+                    return assertInstallation(held, PgActionResult.PENDING, INSTALLED);
+                }))
+                .compose(ignored -> vertx.fileSystem().delete(temporaryFile))
+                .compose(ignored -> installAndVerify(held));
+        }).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
     }
 
-    @Test void aRerunAfterAnUnknownReceiptCompletesTheSameReceipt(VertxTestContext context) {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgFailoverMonitor",
+        message = "Local supervision operation failed on node pg-node-1",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgDurabilityException.class)
+    void aRetryResolvesAnUnknownInstallationWithOrWithoutTheSetting(boolean afterEffect, VertxTestContext context) {
+        var real = durability(COMMAND_TIMEOUT);
+        var failure = new PgDurabilityException("Installation result unavailable");
+        var failing = monitor(new InstallationFaultControl(real, policy -> afterEffect
+            ? real.install(policy).compose(ignored -> Future.failedFuture(failure))
+            : Future.failedFuture(failure)));
         elector.createInitialIntent(intent()).compose(held -> monitor.startPrimary(held)
             .compose(ignored -> startStandbys())
-            .compose(ignored -> store.begin(held.generation(), operationId(held), PgFailoverMonitor.INSTALL_POLICY,
-                config.nodeId(), pendingPolicy(held)))
-            .compose(begun -> store.record(held.generation(), operationId(held), PgFailoverMonitor.INSTALL_POLICY,
-                config.nodeId(), PgActionResult.UNKNOWN, new JsonObject()))
-            .compose(ignored -> monitor.installPendingPolicy(held))
-            .compose(ignored -> store.receipt(held.generation(), operationId(held), PgFailoverMonitor.INSTALL_POLICY,
-                config.nodeId())))
-            .onSuccess(receipt -> context.verify(() -> {
-                assertEquals(PgActionResult.COMPLETED, receipt.orElseThrow().result());
-                context.completeNow();
-            })).onFailure(context::failNow);
+            .compose(ignored -> failing.installPendingPolicy(held).transform(installation -> {
+                assertTrue(installation.failed(), "A failed installation was reported as success");
+                assertSame(failure, installation.cause());
+                return assertInstallation(held, PgActionResult.UNKNOWN, afterEffect ? INSTALLED : "");
+            }))
+            .compose(ignored -> installAndVerify(held)))
+            .onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    private Future<Void> installAndVerify(PgControlRecord held) {
+        return monitor.installPendingPolicy(held)
+            .compose(ignored -> assertInstallation(held, PgActionResult.COMPLETED, INSTALLED))
+            .compose(ignored -> durability(COMMAND_TIMEOUT).peers())
+            .map(peers -> {
+                for (String standby : STANDBYS) {
+                    assertTrue(peers.stream().anyMatch(peer -> standby.equals(peer.role())
+                        && "quorum".equals(peer.syncState())), standby + " is not a quorum peer: " + peers);
+                }
+                return null;
+            });
+    }
+
+    private Future<Void> assertInstallation(PgControlRecord held, PgActionResult result, String setting) {
+        return store.receipt(held.generation(), operationId(held), PgFailoverMonitor.INSTALL_POLICY, config.nodeId())
+            .compose(receipt -> {
+                assertEquals(result, receipt.orElseThrow().result());
+                assertEquals(pendingPolicy(held), receipt.orElseThrow().parameters());
+                return NODES.node(WRITER).sql(runner, "show synchronous_standby_names");
+            }).compose(effective -> {
+                assertEquals(0, effective.exitCode(), effective.output());
+                assertEquals(setting, effective.output().strip());
+                return elector.read();
+            }).compose(current -> {
+                assertEquals(held, current.orElseThrow());
+                assertTrue(elector.holds(held), "The writer lost ownership during installation");
+                return store.grant();
+            }).compose(grant -> {
+                assertTrue(grant.filter(open -> open.state() != PgGrantState.CLOSED).isEmpty(),
+                    "Installing a policy never opens admission");
+                return NODES.node(WRITER).applicationSql(runner, "select 1");
+            }).map(application -> {
+                assertNotEquals(0, application.exitCode(), "Policy installation admitted an application connection");
+                return null;
+            });
     }
 
     @Test void installingTwiceIsIdempotent(VertxTestContext context) {
@@ -434,7 +457,11 @@ class PgPolicyInstallationIntegrationTest {
         throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
         throwableType = PgLeaseProtocolException.class)
     void ownershipLostWhileThePolicyIsInstalledFailsTheCallAndKeepsAdmissionClosed(VertxTestContext context) {
-        var losing = monitor(new OwnershipLosingDurabilityControl(durability(COMMAND_TIMEOUT), elector));
+        var real = durability(COMMAND_TIMEOUT);
+        var losing = monitor(new InstallationFaultControl(real, policy -> real.install(policy).map(installed -> {
+            elector.retire();
+            return installed;
+        })));
         elector.createInitialIntent(intent()).compose(held -> losing.startPrimary(held)
             .compose(ignored -> startStandbys())
             .compose(ignored -> losing.installPendingPolicy(held)).transform(installation -> {
@@ -452,9 +479,9 @@ class PgPolicyInstallationIntegrationTest {
             })).onFailure(context::failNow);
     }
 
-    /** Wraps the real durability control. The installation takes effect, then ownership is lost. */
-    private record OwnershipLosingDurabilityControl(PgDurabilityControl real, PgPrimaryElector elector)
-            implements PgDurabilityControl {
+    /** Only installation changes for each fault. Coverage and peer observations use PostgreSQL. */
+    private record InstallationFaultControl(PgDurabilityControl real,
+            java.util.function.Function<PgDurabilityPolicy, Future<Void>> installation) implements PgDurabilityControl {
         @Override public Future<PgLsn> flushBoundary() { return real.flushBoundary(); }
 
         @Override public Future<List<PgReplicationPeer>> peers() { return real.peers(); }
@@ -462,49 +489,7 @@ class PgPolicyInstallationIntegrationTest {
         @Override public Future<Void> confirmCovered(PgDurabilityPolicy policy) { return real.confirmCovered(policy); }
 
         @Override public Future<Void> install(PgDurabilityPolicy policy) {
-            return real.install(policy).map(installed -> {
-                elector.retire();
-                return installed;
-            });
-        }
-
-        @Override public Future<Void> ensureSlots(List<String> nodeIds) { return real.ensureSlots(nodeIds); }
-
-        @Override public Future<Void> replaceLostSlot(String nodeId) { return real.replaceLostSlot(nodeId); }
-
-        @Override public Future<PgMemberPosition> position(String nodeId) { return real.position(nodeId); }
-
-        @Override public Future<PgMemberPosition> candidatePosition(String nodeId) { return real.candidatePosition(nodeId); }
-
-        @Override public Future<java.util.Set<String>> advanceSlots(java.util.Map<String, PgMemberPosition> positions) {
-            return real.advanceSlots(positions);
-        }
-    }
-
-    /**
-     * Wraps the real durability control. Just before the installation runs, it creates a directory where
-     * the node-local store must write its temporary receipt file, so the write that records the result fails.
-     */
-    private static final class BlockReceiptWriteBeforeInstallDurabilityControl implements PgDurabilityControl {
-        private final Vertx vertx;
-        private final PgDurabilityControl real;
-        private volatile Path blockedFile;
-
-        BlockReceiptWriteBeforeInstallDurabilityControl(Vertx vertx, PgDurabilityControl real) {
-            this.vertx = vertx;
-            this.real = real;
-        }
-
-        void blockReceiptFile(Path file) { blockedFile = file; }
-
-        @Override public Future<PgLsn> flushBoundary() { return real.flushBoundary(); }
-
-        @Override public Future<List<PgReplicationPeer>> peers() { return real.peers(); }
-
-        @Override public Future<Void> confirmCovered(PgDurabilityPolicy policy) { return real.confirmCovered(policy); }
-
-        @Override public Future<Void> install(PgDurabilityPolicy policy) {
-            return vertx.fileSystem().mkdirs(blockedFile.toString()).compose(ignored -> real.install(policy));
+            return installation.apply(policy);
         }
 
         @Override public Future<Void> ensureSlots(List<String> nodeIds) { return real.ensureSlots(nodeIds); }
@@ -567,10 +552,13 @@ class PgPolicyInstallationIntegrationTest {
     }
 
     private Future<Void> waitForLeader(long deadline) {
-        return admin.getAbs(endpoint() + "/v1/status/leader").timeout(1000).send().compose(response -> {
-            if (response.statusCode() == 200 && response.bodyAsString().length() > 2) return Future.succeededFuture();
-            if (System.nanoTime() >= deadline) return Future.failedFuture(new AssertionError("Consul has no leader"));
-            return vertx.timer(100).compose(ignored -> waitForLeader(deadline));
-        });
+        return AsyncLoop.repeatWhile(() -> admin.getAbs(endpoint() + "/v1/status/leader").timeout(1000).send()
+            .compose(response -> {
+                if (response.statusCode() == 200 && response.bodyAsString().length() > 2) {
+                    return Future.succeededFuture(false);
+                }
+                if (System.nanoTime() >= deadline) return Future.failedFuture(new AssertionError("Consul has no leader"));
+                return vertx.timer(100).map(true);
+            }));
     }
 }

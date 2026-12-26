@@ -48,7 +48,7 @@ OD-5).
 | 5. Transactional REST API | REJECTED 2026-09-15 | `docs-design/_archived/superseded-designs/` | None |
 | 6. Partitioned consumption pre-GA gates | COMPLETE, Jenkins build #11, 2026-09-17 | `docs-design/consumer-groups/PEEGEEQ_PARTITIONED_CONSUMPTION_DESIGN.md` | Open defects of this engine are Task 9 work (finding 4, P-1) |
 | 7. Jenkins UI test-result publishing | COMPLETE, Jenkins build #48, 2026-09-05 | Archived register, Task 7 | None |
-| 8. Connection management and PostgreSQL failover | ACTIVE | `docs-design/failover and resilience/PEEGEEQ_PG_CONNECTION_MANAGEMENT_HAPROXY_IMPLEMENTATION_PLAN.md` | Phase 5 complete in Jenkins #46 (§9.56). Phase 8b covered invalid Consul lease data, namespace isolation and recovery after interrupted promotion, checkpoint and standby follow (§§9.57–9.60). Continue with other interrupted operations, restored history, other invalid records and independent sidecar loss. |
+| 8. Connection management and PostgreSQL failover | ACTIVE | `docs-design/failover and resilience/PEEGEEQ_PG_CONNECTION_MANAGEMENT_HAPROXY_IMPLEMENTATION_PLAN.md` | Phase 5 complete in Jenkins #46 (§9.56). Phase 8b covered invalid Consul lease data, namespace isolation and recovery after interrupted promotion, checkpoint, standby follow and policy installation (§§9.57–9.61). Continue with other interrupted operations, restored history, other invalid records and independent sidecar loss. |
 | 9. Delivery-outcome redesign (finding 20) | ACTIVE, waits for Task 8 | `docs-design/consumer-groups/PEEGEEQ_DELIVERY_OUTCOME_REDESIGN_PROPOSAL.md` and its appendix | Owner review of increment 1b corrections (below) |
 | 10. Reduce `docs/` from 24 files to 11 and correct it against the code | COMPLETE 2026-11-26; released ahead of Task 8. Phases 1 to 6 committed as `75313be6`. OD-5 (owner, 2026-11-26): no links in documents; documents refer to each other by name | `docs-design/tasks/PEEGEEQ_DOCUMENTATION_REDUCTION_PLAN.md` (section 12) | The OD-5 change is committed as `282a1726` (2026-11-27). Owner decision whether OD-5 also applies to the 92 other tracked Markdown files that hold links |
 
@@ -207,6 +207,13 @@ after ST1 to ST4, CB1, and CB2").
   streamed through its own slot with application access closed. All ten `PgFollowIntegrationTest`
   cases passed locally on rerun. All 22 guard tests passed. The first full run had one Windows
   command timeout. The cause remains unknown. See plan §9.60.
+
+**Phase 8b interrupted policy installation, 2026-12-26**
+
+- After an installation failure, a lost reply or a failed result write, the writer completed
+  the original receipt on retry. Both standbys reported quorum and application access stayed
+  closed. All 15 `PgPolicyInstallationIntegrationTest` cases and 22 guard tests passed locally.
+  See plan §9.61.
 
 **Pending, in order**
 
