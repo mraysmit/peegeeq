@@ -1,5 +1,6 @@
 package dev.mars.peegeeq.failover;
 
+import dev.mars.peegeeq.api.async.AsyncLoop;
 import dev.mars.peegeeq.failover.consul.ConsulLeaseCoordinator;
 import dev.mars.peegeeq.failover.consul.ConsulMemberPositions;
 import dev.mars.peegeeq.test.categories.TestCategories;
@@ -24,6 +25,8 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
 import java.net.URI;
@@ -164,7 +167,6 @@ class PgFollowIntegrationTest {
     }
 
     @Test void followingTheNewWriterStreamsFromItWithAdmissionClosedAndACompletedReceipt(VertxTestContext context) {
-        var follower = NODES.node(FOLLOWER);
         monitor.followWriter(held, writerEndpoint()).compose(ignored -> assertStreamingFromTheNewWriter())
             .compose(ignored -> store.receipt(held.generation(), operationId(), PgFailoverMonitor.FOLLOW_WRITER,
                 FOLLOWER))
@@ -172,16 +174,8 @@ class PgFollowIntegrationTest {
                 assertEquals(PgActionResult.COMPLETED, receipt.orElseThrow().result());
                 assertEquals(new JsonObject().put("host", NEW_WRITER).put("port", 5432),
                     receipt.orElseThrow().parameters());
-                return store.grant();
-            }).compose(grant -> {
-                assertTrue(grant.filter(open -> open.state() != PgGrantState.CLOSED).isEmpty(),
-                    "Following never opens admission");
-                return follower.applicationSql(runner, "select 1");
-            }).onSuccess(application -> context.verify(() -> {
-                assertNotEquals(0, application.exitCode(), "Following admitted an application connection");
-                assertFalse(followerElector.hasFreshOwnership(), "A follower holds no lease");
-                context.completeNow();
-            })).onFailure(context::failNow);
+                return assertAdmissionClosed();
+            }).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
     }
 
     @Test void followingClosesAnOpenGrantAndAdmissionBeforeItChangesAnything(VertxTestContext context) {
@@ -252,25 +246,38 @@ class PgFollowIntegrationTest {
         })).onFailure(context::failNow);
     }
 
-    @Test
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     @ExpectedErrorLog(
         logger = "dev.mars.peegeeq.failover.PgFailoverMonitor",
         message = "Local supervision operation failed on node pg-node-3",
         throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
         throwableType = PgPromotionException.class)
-    void aFailedFollowRecordsAnUnknownReceiptAndLeavesAdmissionClosed(VertxTestContext context) {
-        var failing = monitorWith(new FailingFollowControl(promotion));
+    void aRetryReconcilesAnUnknownFollowWithTheLiveReceiver(boolean afterEffect, VertxTestContext context) {
+        var failure = new PgPromotionException("Follow result unavailable");
+        var failing = monitorWith(new FailingFollowControl(promotion, afterEffect, failure));
+        var parameters = new JsonObject().put("host", NEW_WRITER).put("port", 5432);
         failing.followWriter(held, writerEndpoint()).transform(follow -> {
             assertTrue(follow.failed(), "A failed follow was reported as success");
-            assertInstanceOf(PgPromotionException.class, follow.cause());
+            assertSame(failure, follow.cause());
             return store.receipt(held.generation(), operationId(), PgFailoverMonitor.FOLLOW_WRITER, FOLLOWER);
         }).compose(receipt -> {
             assertEquals(PgActionResult.UNKNOWN, receipt.orElseThrow().result());
-            return NODES.node(FOLLOWER).applicationSql(runner, "select 1");
-        }).onSuccess(application -> context.verify(() -> {
-            assertNotEquals(0, application.exitCode(), "A failed follow left admission open");
-            context.completeNow();
-        })).onFailure(context::failNow);
+            assertEquals(parameters, receipt.orElseThrow().parameters());
+            return countReceiversFrom(NEW_WRITER);
+        }).compose(count -> {
+            assertEquals(afterEffect ? "1" : "0", count, "Unexpected receiver state before retry");
+            return assertAdmissionClosed();
+        }).compose(ignored -> monitor.followWriter(held, writerEndpoint()))
+            .compose(ignored -> assertStreamingFromTheNewWriter())
+            .compose(ignored -> store.receipt(held.generation(), operationId(), PgFailoverMonitor.FOLLOW_WRITER,
+                FOLLOWER))
+            .compose(receipt -> {
+                assertEquals(PgActionResult.COMPLETED, receipt.orElseThrow().result());
+                assertEquals(parameters, receipt.orElseThrow().parameters());
+                assertTrue(writerElector.holds(held));
+                return assertAdmissionClosed();
+            }).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
     }
 
     @Test
@@ -332,24 +339,11 @@ class PgFollowIntegrationTest {
             })).onFailure(context::failNow);
     }
 
-    @Test void aRerunAfterAnUnknownReceiptCompletesTheSameReceipt(VertxTestContext context) {
-        var params = new JsonObject().put("host", NEW_WRITER).put("port", 5432);
-        store.begin(held.generation(), operationId(), PgFailoverMonitor.FOLLOW_WRITER, FOLLOWER, params)
-            .compose(begun -> store.record(held.generation(), operationId(), PgFailoverMonitor.FOLLOW_WRITER,
-                FOLLOWER, PgActionResult.UNKNOWN, new JsonObject()))
-            .compose(ignored -> monitor.followWriter(held, writerEndpoint()))
-            .compose(ignored -> store.receipt(held.generation(), operationId(), PgFailoverMonitor.FOLLOW_WRITER,
-                FOLLOWER))
-            .onSuccess(receipt -> context.verify(() -> {
-                assertEquals(PgActionResult.COMPLETED, receipt.orElseThrow().result());
-                context.completeNow();
-            })).onFailure(context::failNow);
-    }
-
     // ---------------------------------------------------------------- fault wrapper over the real control
 
-    /** Wraps the real promotion control. Following fails and has no effect. */
-    private record FailingFollowControl(PgPromotionControl real) implements PgPromotionControl {
+    /** Fails before the follow or loses the reply after PostgreSQL confirms streaming. */
+    private record FailingFollowControl(PgPromotionControl real, boolean afterEffect, PgPromotionException failure)
+            implements PgPromotionControl {
         @Override public Future<Boolean> inRecovery() { return real.inRecovery(); }
 
         @Override public Future<Void> promote() { return real.promote(); }
@@ -357,7 +351,8 @@ class PgFollowIntegrationTest {
         @Override public Future<Void> checkpoint() { return real.checkpoint(); }
 
         @Override public Future<Void> follow(String nodeId, PgWriterEndpoint writer) {
-            return Future.failedFuture(new PgPromotionException("Following failed (injected)"));
+            return afterEffect ? real.follow(nodeId, writer).compose(ignored -> Future.failedFuture(failure))
+                : Future.failedFuture(failure);
         }
 
         @Override public Future<PgReplicationSource> observeSource(String nodeId, PgWriterEndpoint source) {
@@ -371,9 +366,22 @@ class PgFollowIntegrationTest {
 
     // ---------------------------------------------------------------- helpers
 
+    private Future<Void> assertAdmissionClosed() {
+        return store.grant().compose(grant -> {
+            assertTrue(grant.filter(open -> open.state() != PgGrantState.CLOSED).isEmpty(),
+                "Following never opens admission");
+            assertFalse(followerElector.hasFreshOwnership(), "A follower holds no lease");
+            return NODES.node(FOLLOWER).applicationSql(runner, "select 1");
+        }).map(application -> {
+            assertNotEquals(0, application.exitCode(), "Following admitted an application connection");
+            return null;
+        });
+    }
+
     private Future<Void> assertStreamingFromTheNewWriter() {
         return NODES.node(FOLLOWER).sql(runner, "select status || '|' || sender_host || '|' || sender_port || '|' "
             + "|| slot_name from pg_stat_wal_receiver").map(receiver -> {
+                assertEquals(0, receiver.exitCode(), receiver.output());
                 assertEquals("streaming|" + NEW_WRITER + "|5432|" + PgNodeConfig.slotName(FOLLOWER),
                     receiver.output().strip(), "The follower does not stream from the new writer through its own slot");
                 return null;
@@ -394,7 +402,10 @@ class PgFollowIntegrationTest {
     private Future<String> countReceiversFrom(String host) {
         return NODES.node(FOLLOWER).sql(runner,
             "select count(*) from pg_stat_wal_receiver where sender_host = '" + host + "'")
-            .map(count -> count.output().strip());
+            .map(count -> {
+                assertEquals(0, count.exitCode(), count.output());
+                return count.output().strip();
+            });
     }
 
     private PgFailoverMonitor monitorWith(PgPromotionControl control) {
@@ -468,10 +479,13 @@ class PgFollowIntegrationTest {
     }
 
     private Future<Void> waitForLeader(long deadline) {
-        return admin.getAbs(endpoint() + "/v1/status/leader").timeout(1000).send().compose(response -> {
-            if (response.statusCode() == 200 && response.bodyAsString().length() > 2) return Future.succeededFuture();
-            if (System.nanoTime() >= deadline) return Future.failedFuture(new AssertionError("Consul has no leader"));
-            return vertx.timer(100).compose(ignored -> waitForLeader(deadline));
-        });
+        return AsyncLoop.repeatWhile(() -> admin.getAbs(endpoint() + "/v1/status/leader").timeout(1000).send()
+            .compose(response -> {
+                if (response.statusCode() == 200 && response.bodyAsString().length() > 2) {
+                    return Future.succeededFuture(false);
+                }
+                if (System.nanoTime() >= deadline) return Future.failedFuture(new AssertionError("Consul has no leader"));
+                return vertx.timer(100).map(true);
+            }));
     }
 }

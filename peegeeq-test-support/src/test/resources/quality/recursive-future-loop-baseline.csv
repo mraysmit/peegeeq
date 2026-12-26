@@ -122,7 +122,6 @@ peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgCandidacyIntegrati
 peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgCandidacyIntegrationTest.java,awaitReplay,1
 peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgCandidacyIntegrationTest.java,waitForLeader,1
 peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgCtlProcessControlIntegrationTest.java,waitForBackend,1
-peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgFollowIntegrationTest.java,waitForLeader,1
 peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgHbaAdmissionGateIntegrationTest.java,waitForBackend,1
 peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgLeaseCoordinatorContract.java,observeLapse,1
 peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgLeaseCoordinatorContract.java,waitForExpiry,1
