@@ -127,8 +127,6 @@ peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgLeaseCoordinatorCo
 peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgLeaseCoordinatorContract.java,waitForExpiry,1
 peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgMemberPositionsContract.java,awaitAbsent,1
 peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgMemberPositionsContract.java,keepPublishing,1
-peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgPlannedStopIntegrationTest.java,awaitRenewals,1
-peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgPlannedStopIntegrationTest.java,waitForLeader,1
 peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgRenewalLoopIntegrationTest.java,awaitRenewals,1
 peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgRenewalLoopIntegrationTest.java,waitForLeader,1
 peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgReplicationFixture.java,awaitSlotLost,1

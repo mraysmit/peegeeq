@@ -1,5 +1,6 @@
 package dev.mars.peegeeq.failover;
 
+import dev.mars.peegeeq.api.async.AsyncLoop;
 import dev.mars.peegeeq.failover.consul.ConsulLeaseCoordinator;
 import dev.mars.peegeeq.failover.consul.ConsulMemberPositions;
 import dev.mars.peegeeq.test.categories.TestCategories;
@@ -22,6 +23,8 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
 import java.net.URI;
@@ -29,6 +32,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import static dev.mars.peegeeq.failover.PgReplicationFixture.STANDBYS;
@@ -36,8 +40,8 @@ import static dev.mars.peegeeq.failover.PgReplicationFixture.WRITER;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * Planned stop with release (plan §9.30, OD-15): a real writer under its own supervisor stops its PostgreSQL, the stop
- * is confirmed, and only then is the lease released, so a real successor acquires before the lease could expire.
+ * A planned stop must confirm that PostgreSQL stopped before releasing the lease. If the release result
+ * is unknown, the successor must observe an unowned record before acquiring the lease (plan §9.30, OD-15).
  */
 @Tag(TestCategories.INTEGRATION)
 @ExtendWith(VertxExtension.class)
@@ -181,7 +185,8 @@ class PgPlannedStopIntegrationTest {
             })).onFailure(context::failNow);
     }
 
-    @Test
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     @ExpectedErrorLog(
         logger = "dev.mars.peegeeq.failover.PgFailoverMonitor",
         message = "Local writer stop is unconfirmed on node pg-node-1",
@@ -192,32 +197,72 @@ class PgPlannedStopIntegrationTest {
         message = "Local supervision operation failed on node pg-node-1",
         throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
         throwableType = PgProcessControlException.class)
-    void anUnconfirmedStopQuarantinesTheNodeAndKeepsTheLease(VertxTestContext context) {
-        // This supervisor's stop command cannot run. PostgreSQL keeps running.
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgFailoverMonitor",
+        message = "Local supervision operation rejected on node pg-node-1",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgLeaseProtocolException.class)
+    void localDemotionResolvesAnUnconfirmedStopWithoutReleasingTheLease(boolean afterEffect, VertxTestContext context) {
         var node = NODES.node(WRITER);
         String directory = NODES.dataDirectory();
-        var broken = new PgCtlProcessControl(runner, node.prefix(), "/nonexistent/pg_ctl", directory,
-            node.logFile(directory), COMMAND_TIMEOUT);
+        String reason = "planned maintenance";
+        var quarantine = Optional.of(new PgQuarantine(WRITER, "Writer stop unconfirmed: " + reason));
+        var lostReply = new PgProcessControlException("Stop reply unavailable");
+        PgProcessControl broken = afterEffect
+            ? new LostStopReplyControl(NODES.control(runner, WRITER), lostReply)
+            : new PgCtlProcessControl(runner, node.prefix(), "/nonexistent/pg_ctl", directory,
+                node.logFile(directory), COMMAND_TIMEOUT);
         var brokenMonitor = monitorOf(writerConfig, writerElector, writerStore, WRITER, broken);
-        serving().compose(held -> brokenMonitor.stopAndRelease(held, "planned maintenance").transform(stop -> {
-            assertTrue(stop.failed(), "An unconfirmed stop was reported as a completed planned stop");
-            assertInstanceOf(PgProcessControlException.class, stop.cause());
-            assertFalse(writerElector.hasFreshOwnership(), "An unconfirmed stop must retire ownership, so it cannot renew");
-            return observer().read();
-        }).compose(read -> {
-            assertNotNull(read.orElseThrow().leaseHolder(), "The lease was released after an unconfirmed stop");
-            assertEquals(held.generation(), read.orElseThrow().generation());
+        writerCoordinator.onRelease(record -> Future.failedFuture(new AssertionError("Unexpected lease release")));
+        serving().compose(held -> writerStore.prepare(PgFailoverMode.MANUAL, held.generation(), operationId(held), 1)
+            .compose(writerStore::activate)
+            .compose(open -> brokenMonitor.stopAndRelease(held, reason).transform(stop -> {
+                assertTrue(stop.failed(), "An unconfirmed stop was reported as a completed planned stop");
+                assertInstanceOf(PgProcessControlException.class, stop.cause());
+                if (afterEffect) assertSame(lostReply, stop.cause());
+                assertFalse(writerElector.hasFreshOwnership(), "An unconfirmed stop must retire ownership");
+                return observer().read();
+            })).compose(read -> {
+                assertEquals(held, read.orElseThrow(), "An unconfirmed stop changed the control record");
+                return writerMonitor.stopAndRelease(held, reason).transform(retry -> {
+                    assertTrue(retry.failed(), "A retired writer retried the release");
+                    assertInstanceOf(PgLeaseProtocolException.class, retry.cause());
+                    return assertStopState(held, reason, PgActionResult.UNKNOWN, quarantine);
+                });
+            }).compose(ignored -> NODES.control(runner, WRITER).status())
+            .compose(status -> {
+                assertEquals(afterEffect ? PgProcessState.STOPPED : PgProcessState.RUNNING, status);
+                return node.applicationSql(runner, "select 1");
+            }).compose(application -> {
+                assertNotEquals(0, application.exitCode(), "An unconfirmed stop left admission open");
+                return writerMonitor.demote(held, reason);
+            }).compose(ignored -> assertStopState(held, reason, PgActionResult.COMPLETED, quarantine))
+            .compose(ignored -> NODES.control(runner, WRITER).status())
+            .compose(status -> {
+                assertEquals(PgProcessState.STOPPED, status);
+                assertFalse(writerElector.hasFreshOwnership(), "Local demotion restored ownership");
+                return node.exec(runner, "test", "-f", directory + "/standby.signal");
+            })).onSuccess(inhibitor -> context.verify(() -> {
+                assertEquals(0, inhibitor.exitCode(), "The writable restart inhibitor is missing");
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    private Future<Void> assertStopState(PgControlRecord held, String reason, PgActionResult result,
+                                         Optional<PgQuarantine> expectedQuarantine) {
+        return writerStore.grant().compose(grant -> {
+            assertEquals(PgGrantState.CLOSED, grant.orElseThrow().state());
             return writerStore.quarantine();
         }).compose(quarantine -> {
-            assertTrue(quarantine.isPresent(), "An unconfirmed stop must quarantine the node");
+            assertEquals(expectedQuarantine, quarantine);
             return writerStore.receipt(held.generation(), operationId(held), PgFailoverMonitor.STOP_WRITER, WRITER);
-        }).compose(receipt -> {
-            assertEquals(PgActionResult.UNKNOWN, receipt.orElseThrow().result());
-            return NODES.control(runner, WRITER).status();
-        })).onSuccess(status -> context.verify(() -> {
-            assertEquals(PgProcessState.RUNNING, status, "The precondition failed: the broken stop stopped PostgreSQL");
-            context.completeNow();
-        })).onFailure(context::failNow);
+        }).map(receipt -> {
+            JsonObject effect = new JsonObject();
+            if (result == PgActionResult.COMPLETED) effect.put("processState", PgProcessState.STOPPED.name());
+            assertEquals(new PgActionReceipt(held.generation(), operationId(held), PgFailoverMonitor.STOP_WRITER,
+                WRITER, new JsonObject().put("reason", reason), result, effect), receipt.orElseThrow());
+            return null;
+        });
     }
 
     @Test
@@ -247,7 +292,8 @@ class PgPlannedStopIntegrationTest {
         })).onFailure(context::failNow);
     }
 
-    @Test
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     @ExpectedErrorLog(
         logger = "dev.mars.peegeeq.failover.PgPrimaryElector",
         message = "Coordinator operation failed",
@@ -258,23 +304,109 @@ class PgPlannedStopIntegrationTest {
         message = "Local supervision operation failed on node pg-node-1",
         throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
         throwableType = PgLeaseProtocolException.class)
-    void aFailedReleaseLeavesPostgreSQLStoppedAndTheLeaseToExpire(VertxTestContext context) {
-        writerCoordinator.onRelease(held -> Future.failedFuture(new PgLeaseProtocolException("injected release failure")));
-        serving().compose(held -> writerMonitor.stopAndRelease(held, "planned maintenance").transform(stop -> {
-            assertTrue(stop.failed(), "A planned stop reported a release that failed");
-            assertInstanceOf(PgLeaseProtocolException.class, stop.cause());
-            assertFalse(writerElector.hasFreshOwnership(), "A failed release must retire ownership");
-            return observer().read();
-        }).compose(read -> {
-            assertNotNull(read.orElseThrow().leaseHolder(), "The precondition failed: the release reached the coordinator");
-            return NODES.control(runner, WRITER).status();
-        })).onSuccess(status -> context.verify(() -> {
-            assertEquals(PgProcessState.STOPPED, status, "PostgreSQL must stay stopped when the release fails");
-            context.completeNow();
-        })).onFailure(context::failNow);
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgTakeover",
+        message = "Takeover acquisition failed on node pg-node-2",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgLeaseProtocolException.class)
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgFailoverMonitor",
+        message = "Local supervision operation rejected on node pg-node-1",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgLeaseProtocolException.class)
+    void anUncertainReleaseRequiresFreshUnownedHistory(boolean afterEffect, VertxTestContext context) {
+        var failure = new PgLeaseProtocolException("Release result unavailable");
+        var reader = observer();
+        var takeover = new PgTakeover(successorConfig, successorElector, successorStore, successorMonitor);
+        String reason = "planned maintenance";
+        writerCoordinator.onRelease(held -> afterEffect
+            ? writerCoordinator.realRelease(held).compose(released -> Future.failedFuture(failure))
+            : Future.failedFuture(failure));
+        serving().compose(held -> writerStore.prepare(PgFailoverMode.MANUAL, held.generation(), operationId(held), 1)
+            .compose(writerStore::activate)
+            .compose(open -> writerMonitor.stopAndRelease(held, reason).transform(stop -> {
+                assertTrue(stop.failed(), "A planned stop reported a release that failed");
+                assertSame(failure, stop.cause());
+                assertFalse(writerElector.hasFreshOwnership(), "A failed release must retire ownership");
+                return reader.read();
+            })).compose(read -> {
+                var observed = read.orElseThrow();
+                if (afterEffect) assertNull(observed.leaseHolder(), "Consul did not apply the release");
+                else assertEquals(held, observed, "A failed release changed the control record");
+                return takeover.acquire(held, PgFailoverMode.MANUAL).transform(refused -> {
+                    assertTrue(refused.failed(), "The successor used the old writer's record");
+                    assertInstanceOf(PgLeaseProtocolException.class, refused.cause());
+                    assertFalse(successorElector.hasFreshOwnership());
+                    return assertConfirmedStop(held, reason);
+                }).compose(ignored -> afterEffect ? Future.succeededFuture(observed) : awaitExpiry(reader, held));
+            }).compose(unowned -> {
+                assertNull(unowned.leaseHolder());
+                assertEquals(held.generation(), unowned.generation());
+                assertTrue(unowned.revision() > held.revision());
+                assertEquals(held.intent(), unowned.intent());
+                return takeover.acquire(unowned, PgFailoverMode.MANUAL);
+            }).compose(acquired -> {
+                assertTrue(acquired.generation() > held.generation());
+                assertEquals(NEW_WRITER, acquired.intent().getString("writerNodeId"));
+                assertEquals(WRITER, acquired.intent().getString("previousWriterNodeId"));
+                assertEquals("WITHDRAWN", acquired.intent().getString("phase"));
+                assertEquals(held.intent().getJsonObject("durabilityPolicy"),
+                    acquired.intent().getJsonObject("durabilityPolicy"));
+                return writerMonitor.stopAndRelease(held, reason).transform(retry -> {
+                    assertTrue(retry.failed(), "The retired writer retried the release");
+                    assertInstanceOf(PgLeaseProtocolException.class, retry.cause());
+                    return reader.read();
+                }).compose(read -> {
+                    assertEquals(acquired, read.orElseThrow());
+                    assertTrue(successorElector.holds(acquired));
+                    return assertConfirmedStop(held, reason);
+                });
+            })).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    private Future<Void> assertConfirmedStop(PgControlRecord held, String reason) {
+        return NODES.control(runner, WRITER).status().compose(status -> {
+            assertEquals(PgProcessState.STOPPED, status);
+            return assertStopState(held, reason, PgActionResult.COMPLETED, Optional.empty());
+        });
+    }
+
+    private Future<PgControlRecord> awaitExpiry(PgPrimaryElector reader, PgControlRecord held) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+        return AsyncLoop.repeatWhile(() -> reader.read().compose(read -> {
+            var record = read.orElseThrow();
+            if (record.leaseHolder() == null) return Future.succeededFuture(false);
+            assertEquals(held, record);
+            if (System.nanoTime() >= deadline) return Future.failedFuture(new AssertionError("Lease did not expire"));
+            return vertx.timer(250).map(true);
+        })).compose(ignored -> reader.read()).map(read -> read.orElseThrow());
     }
 
     // ---------------------------------------------------------------- helpers
+
+    /** The real process control confirms the stop before the caller loses the reply. */
+    private record LostStopReplyControl(PgProcessControl real, PgProcessControlException failure)
+            implements PgProcessControl {
+        @Override public Future<PgProcessState> status() { return real.status(); }
+
+        @Override public Future<Void> startInRecovery() { return real.startInRecovery(); }
+
+        @Override public Future<Void> startPrimary() { return real.startPrimary(); }
+
+        @Override public Future<Void> stop(Duration budget) {
+            return real.stop(budget).compose(ignored -> Future.failedFuture(failure));
+        }
+
+        @Override public Future<Optional<PgDataDirectory>> inspect() { return real.inspect(); }
+
+        @Override public Future<Void> rewind(PgWriterEndpoint source, String nodeId, Duration budget) {
+            return real.rewind(source, nodeId, budget);
+        }
+
+        @Override public Future<Void> rebuild(PgWriterEndpoint source, String nodeId, Duration budget) {
+            return real.rebuild(source, nodeId, budget);
+        }
+    }
 
     /** The writer acquires the lease and confirms revision 1 of the policy for both standbys. */
     private Future<PgControlRecord> serving() {
@@ -295,15 +427,14 @@ class PgPlannedStopIntegrationTest {
     }
 
     private Future<Void> awaitRenewals(int count) {
-        return awaitRenewals(count, System.nanoTime() + TimeUnit.SECONDS.toNanos(30));
-    }
-
-    private Future<Void> awaitRenewals(int count, long deadline) {
-        if (writerCoordinator.renewStarts().size() >= count) return Future.succeededFuture();
-        if (System.nanoTime() >= deadline) {
-            return Future.failedFuture(new AssertionError("The writer did not renew " + count + " times"));
-        }
-        return vertx.timer(100).compose(ignored -> awaitRenewals(count, deadline));
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        return AsyncLoop.repeatWhile(() -> {
+            if (writerCoordinator.renewStarts().size() >= count) return Future.succeededFuture(false);
+            if (System.nanoTime() >= deadline) {
+                return Future.failedFuture(new AssertionError("The writer did not renew " + count + " times"));
+            }
+            return vertx.timer(100).map(true);
+        });
     }
 
     private long lastRenewalStart() {
@@ -363,10 +494,13 @@ class PgPlannedStopIntegrationTest {
     }
 
     private Future<Void> waitForLeader(long deadline) {
-        return admin.getAbs(endpoint() + "/v1/status/leader").timeout(1000).send().compose(response -> {
-            if (response.statusCode() == 200 && response.bodyAsString().length() > 2) return Future.succeededFuture();
-            if (System.nanoTime() >= deadline) return Future.failedFuture(new AssertionError("Consul has no leader"));
-            return vertx.timer(100).compose(ignored -> waitForLeader(deadline));
-        });
+        return AsyncLoop.repeatWhile(() -> admin.getAbs(endpoint() + "/v1/status/leader").timeout(1000).send()
+            .compose(response -> {
+                if (response.statusCode() == 200 && response.bodyAsString().length() > 2) {
+                    return Future.succeededFuture(false);
+                }
+                if (System.nanoTime() >= deadline) return Future.failedFuture(new AssertionError("Consul has no leader"));
+                return vertx.timer(100).map(true);
+            }));
     }
 }

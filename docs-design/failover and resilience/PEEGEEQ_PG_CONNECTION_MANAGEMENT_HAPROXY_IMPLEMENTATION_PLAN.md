@@ -1,7 +1,8 @@
 # PeeGeeQ Connection Management and HAProxy Failover — Implementation Plan
 
-**Document revision** 2026-12-26. Verified recovery after interrupted policy installation (§9.61)
-and standby follow (§9.60).
+**Document revision** 2026-12-27. Verified takeover after uncertain lease release on the Jenkins host (§9.63).
+2026-12-26. Verified recovery after interrupted planned stops (§9.62),
+policy installation (§9.61) and standby follow (§9.60).
 2026-12-25. Verified recovery after interrupted promotion and checkpoint (§9.59).
 2026-12-24. Verified cluster and incarnation isolation on a shared Consul quorum (§9.58).
 2026-12-24. Verified rejection of malformed Consul lease data in phase 8b (§9.57).
@@ -567,7 +568,7 @@ on zero executed tests or swallowed teardown failure.
 | 7b.2 | The coordinator port, the Consul adapter, acquisition after release, guarded release, the watchdog timing correction, local persistent contracts, supervisor-owned start and lease-loss shutdown, local admission, and the renewal loop with queued ownership operations are implemented and tested (§8.1, §9.11, §9.12). Optional watchdog modes are implemented with no-device tests (§9.13). Bootstrap scope A is implemented and tested (§9.14). Scope B increment B1, the durability boundary, is implemented and tested (§9.15). Scope B increment B2 is implemented and tested (§9.16 to §9.19, complete 2026-10-25). The Linux softdog run passed in isolated guests (§9.47). Complete G-7 incrementally. Machine-reset qualification is not an implementation prerequisite. |
 | 7b.3 | Manual takeover and re-join through HAProxy tested 2026-12-20. See §8.1 and §§9.40–9.44 for policy restoration, supervision, PP4, authenticated access and node startup. Restart coverage and two-node unavailability passed (§9.45). Interrupted effects remain open. |
 | 8a | Opt-in standby polling and automatic takeover tested on the Jenkins host (§9.46). Two supervisors contested one revision through a Consul quorum. The writer isolation test covered demotion before expiry. Failed activation closed the grant. Interrupted release left the writer stopped until expiry. See §9.53 for process death during service and revocation with the watchdog off. |
-| 8b | Verified peer checks, bootstrap recovery, supervisor loss with the watchdog off, loss of one Consul follower, and manual and automatic recovery after quorum loss (§§9.49–9.55). Verified malformed Consul lease data, namespace isolation and recovery after interrupted promotion, checkpoint, standby follow and policy installation (§§9.57–9.61). Verify other interrupted effects, restored history, other invalid records and independent sidecar loss. |
+| 8b | Verified peer checks, bootstrap recovery, supervisor loss with the watchdog off, loss of one Consul follower, and manual and automatic recovery after quorum loss (§§9.49–9.55). Verified malformed Consul lease data, namespace isolation and recovery after interrupted promotion, checkpoint, standby follow, policy installation, planned stops and uncertain lease release (§§9.57–9.63). Verify other interrupted effects, restored history, other invalid records and independent sidecar loss. |
 | 8c | Verify automatic infrastructure failover: host loss, asymmetric partition, supervisor death, pauses/resume, delayed ownership/keepalive, in-flight effects, and unreachable-host takeover. No remote stop receipt requirement. |
 | 8d | Verify automatic database transition safety with three PostgreSQL nodes, Consul quorum, supervisors, selected watchdog mode, proxies, and confirmed policies. Use the production-manager commit path. Full application timing waits for phases 10 to 14. Qualify independent protection separately before claiming supervisor-death or whole-VM pause safety. |
 | 9 | Complete operation and statement deadlines, millisecond precision, lifetime at idle, context-aware discard, and observed cleanup. Retain the verified phase 7 commit boundary and its required bounded failure observation. Add loader, defaults, property-contract, and guide changes for proposed keys. |
@@ -593,7 +594,7 @@ old-writer exclusion. Optional watchdog mode alone is not exclusion evidence.
 This reconciliation records completed implementation slices. It does not close any new
 runtime or production qualification obligation. Task 8 carries the same status and next scope.
 
-### 8.1 Current Implementation and Recorded Evidence, 2026-10-08 to 2026-12-26
+### 8.1 Current Implementation and Recorded Evidence, 2026-10-08 to 2026-12-27
 
 Source inventory and saved logs were checked for the 2026-10-08 reconciliation. The runs dated
 2026-10-08 are recorded runs, not new test executions. The runs dated 2026-10-09 were executed
@@ -609,6 +610,8 @@ for that day's revision. The rows dated 2026-10-21 and 2026-10-22 have their run
 | 8b interrupted promotion and checkpoint (S22, S24) | Tested on the Jenkins host | The monitor reconciled unknown results under the same lease. A restarted supervisor preserved earlier receipts across ten takeover interruptions. Windows runs had command timeouts (§9.59). |
 | 8b interrupted standby follow | Tested locally | Both retries completed the same receipt and confirmed streaming with admission closed. All ten cases passed on rerun after one command timeout (§9.60). |
 | 8b interrupted policy installation | Tested locally | All three retries completed the original receipt. Both standbys reported quorum and the writer refused application connections (§9.61). |
+| 8b interrupted planned stop | Tested locally | After a failed command or a lost stop reply, local demotion confirmed the stop and completed the original receipt. The grant stayed closed and the node remained quarantined (§9.62). |
+| 8b uncertain lease release | Tested on the Jenkins host | The successor acquired after expiry or confirmed release. A retry by the retired writer left the successor's record unchanged (§9.63). |
 | 7a architecture | Complete | Dedicated local-supervisor architecture. The mandatory-watchdog decision is superseded by §5.2.1. No deployment qualification follows from this status. |
 | 7b.1 managed commit boundary | Complete | `PgConnectionManager` owns begin/commit/rollback and observed close, restores transaction-local `synchronous_commit=on`, checks caller-completed transactions, and reports uncertain commits through `PgCommitOutcomeUnknownException`. The fixture uses HAProxy, a primary, and two physical synchronous standbys. Direct-pool callers and post-promotion durability remain unqualified. |
 | 7b.2 coordinator port (P-38, S59) | Implemented and component-tested, 2026-10-08 | `PgLeaseCoordinator` is the port with seven operations. `PgControlRecord` carries `controlName`, `generation`, `revision`, `leaseHolder`, and `intent`. `PgPrimaryElector(PgNodeConfig, PgLeaseCoordinator)` holds intent validation, the freshness deadline, retirement, late-reply rejection, and one ownership operation at a time (queued since OD-4); it makes no product call. `ConsulLeaseCoordinator` in package `dev.mars.peegeeq.failover.consul` holds every Consul HTTP call and the Consul TTL range check. A search of `peegeeq-pg-failover/src` outside `consul/` for `/v1/`, `X-Consul`, `session`, `LockIndex`, `ModifyIndex`, and `consul` returns no match. |
@@ -820,6 +823,8 @@ Where the records of each increment are:
 | §9.59 (phase 8b interrupted promotion and checkpoint) | Below |
 | §9.60 (phase 8b interrupted standby follow) | Below |
 | §9.61 (phase 8b interrupted policy installation) | Below |
+| §9.62 (phase 8b interrupted planned stop) | Below |
+| §9.63 (phase 8b uncertain lease release) | Below |
 
 ### 9.28 Owner Decisions of 2026-11-13, and Increment P7: Session-Bound Member Positions, Their Contract, the Monitor Builder, and Candidate Ranking (design)
 
@@ -3097,3 +3102,73 @@ Logs use `logs/8b-policy-<run>-20261226.log`.
 All 22 core guard tests passed with the per-class counts in §9.54 (`guards`).
 The fixture used one Consul agent with the watchdog off. It did not restart the
 supervisor, route traffic through HAProxy or restore coordinator history.
+
+### 9.62 Phase 8b. Interrupted planned stop, 2026-12-26
+
+Consul holds the lease record. The writer stores its grant, quarantine and `stop-writer`
+receipt locally. The generation, operation ID, action and node identify the receipt.
+The stop reason is immutable. The process control reports whether PostgreSQL is running.
+No production code or stored fields changed.
+
+In `PgPlannedStopIntegrationTest`, an unavailable `pg_ctl` left the writer running.
+Discarding the reply after a real stop left it stopped. In both cases the monitor
+retired ownership and an independent Consul read returned the original record.
+A second `stopAndRelease` failed with `PgLeaseProtocolException`. The receipt was
+`UNKNOWN` with no recorded effect. An application connection failed.
+
+The test then called `demote` with the original record and reason. Both calls completed
+the original receipt with effect `STOPPED`. A separate status check confirmed the stop
+and the test found `standby.signal` in the data directory. The grant stayed closed and
+the quarantine remained in place. The Consul leader and lease renewal polls now use
+`AsyncLoop`. Both entries were removed from the recursive loop baseline.
+
+**Local verification on Windows.** Both reactor builds passed (`build-red` and `build-final`).
+The integration profile ran two overlapping selections of `PgPlannedStopIntegrationTest`.
+Logs use `logs/8b-stop-<run>-20261226.log`.
+
+| Run | Scope | Tests | Failures | Errors | Skipped | Observation |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| `red` | Both interruption cases | 2 | 2 | 0 | 0 | Both used the unavailable command. The lost-reply check expected `STOPPED` and observed `RUNNING`. Both cases also logged admission command timeouts. |
+| `final` | Full class | 5 | 0 | 0 | 0 | The lost-reply case ran the real stop first. Both interruption cases passed with unchanged deadlines. |
+
+All 22 core guard tests passed with the per-class counts in §9.54 (`guards`).
+The initial run timed out during a `pg_conf_load_time()` query and a `pg_ctl status`
+check. The cause remains unknown. The fixture used one Consul agent with the watchdog
+off. The interruption cases did not wait for lease expiry, restart the supervisor or
+test successor acquisition after an unconfirmed stop.
+
+### 9.63 Phase 8b. Uncertain lease release after a confirmed stop, 2026-12-27
+
+Consul holds the authoritative lease record. A completed local stop receipt confirms the
+PostgreSQL stop. It cannot establish whether Consul released the lease. No stored fields
+or production code changed.
+
+`PgPlannedStopIntegrationTest` now checks two outcomes. In the first case the release
+fails before reaching Consul. An independent reader must see the unchanged record,
+then observe expiry. In the second case the coordinator releases the lease and the
+test discards its reply. The first independent read must show no holder.
+
+Both cases require the successor to refuse the old record and acquire only from a
+newer unowned revision with the same generation and intent. A retry by the retired
+writer must leave the successor's record unchanged. The test checks the stopped
+process, closed grant, completed receipt and absence of quarantine before and after
+acquisition. It ends before promotion.
+
+**Jenkins host verification.** Both rebuilds passed in an isolated checkout of
+`64d436e8` with the working tree test changes. Logs use
+`logs/8b-release-host-<run>-20261227.log` with `build-red`, `red`, `build-green`,
+`green` and `guards`. The integration runs overlap.
+
+| Run | Scope | Tests | Failures | Errors | Skipped |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `red` | Both release cases with the request withheld in both | 2 | 1 | 0 | 0 |
+| `green` | Full `PgPlannedStopIntegrationTest` with both release outcomes | 6 | 0 | 0 | 0 |
+| `guards` | All seven `peegeeq-test-support` guard classes | 22 | 0 | 0 | 0 |
+
+The initial lost-reply case detected that Consul still had a lease holder.
+With the real release applied before discarding the reply, the first read showed
+no holder. When the request never reached Consul, the reader observed the original
+record and then expiry. In both cases the successor refused the old record and
+acquired a new generation. The retired writer's retry left that record unchanged.
+The fixture used one Consul agent with the watchdog off. This run tested manual
+acquisition only. It did not exercise promotion, HAProxy routing or a full pipeline.
