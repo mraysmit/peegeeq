@@ -28,68 +28,40 @@ class PeeGeeQDatabaseSetupServiceLifecycleTest {
 
             worker.executeBlocking(() -> "ok", false)
                     .compose(ok -> service.close())
-                    .onSuccess(v -> {
-                        try {
-                            worker.executeBlocking(() -> "after-close", false)
-                                    .onSuccess(result -> {
-                                        ctx.failNow(new AssertionError("Expected worker to be rejected after close"));
-                                    })
-                                    .onFailure(err -> {
-                                        Throwable effective = err;
-                                        if (err instanceof CompletionException && err.getCause() != null) {
-                                            effective = err.getCause();
-                                        }
-                                        if (effective instanceof RejectedExecutionException) {
-                                            ctx.completeNow();
-                                        } else {
-                                            ctx.failNow(new AssertionError(
-                                                    "Expected RejectedExecutionException but got: " + effective.getClass().getName(),
-                                                    effective));
-                                        }
-                                    });
-                        } catch (RejectedExecutionException e) {
-                            // Caught inline
-                            ctx.completeNow();
-                        } catch (IllegalStateException e) {
-                            if (e.getMessage() != null && e.getMessage().contains("close")) {
+                    .onSuccess(v -> Future.succeededFuture()
+                            .compose(closed -> worker.executeBlocking(() -> "after-close", false))
+                            .onComplete(ctx.failing(error -> ctx.verify(() -> {
+                                Throwable cause = error instanceof CompletionException && error.getCause() != null
+                                        ? error.getCause() : error;
+                                if (cause instanceof IllegalStateException) {
+                                    assertTrue(cause.getMessage() != null && cause.getMessage().contains("close"),
+                                            () -> "Unexpected worker failure: " + cause);
+                                } else {
+                                    assertInstanceOf(RejectedExecutionException.class, cause);
+                                }
                                 ctx.completeNow();
-                            } else {
-                                ctx.failNow(e);
-                            }
-                        } catch (Exception e) {
-                            ctx.failNow(e);
-                        }
-                    })
+                            }))))
                     .onFailure(ctx::failNow);
         });
     }
 
-    /**
-     * A service that created its OWN Vert.x must still deliver the result of {@code close()} to a
-     * caller whose continuation lives on that same Vert.x.
-     *
-     * <p>The service is constructed on the JUnit thread — where {@code Vertx.currentContext()} is
-     * null — so it owns its Vert.x. The chain then hops onto that owned Vert.x (via the service's
-     * own worker executor) before calling {@code close()}, which is how real callers reach it:
-     * {@code .eventually(() -> service.close())} from inside a request chain.
-     *
-     * <p>Before the fix, {@code close()} closed the owned Vert.x as the last step of the returned
-     * chain, so the caller's continuation was dispatched to an event loop that no longer existed.
-     * It was dropped, {@code completeNow()} never ran, and the only trace was an uncaught
-     * {@code RejectedExecutionException: event executor terminated} on a Vert.x thread — the test
-     * simply timed out with no cause attached. The two sibling tests above construct the service
-     * inside {@code runOnContext}, so they exercise only the external-Vert.x path; nothing covered
-     * self-owned teardown, which is why the defect survived.
-     */
+    /** The caller on the service's own Vert.x must receive the close result before that Vert.x shuts down. */
     @Test
     void closeShouldCompleteForCallerOnItsOwnVertx(VertxTestContext ctx) {
-        // Constructed OFF any Vert.x context => the service creates and owns its own Vert.x.
+        assertNull(Vertx.currentContext(), "The service must create its own Vert.x");
         PeeGeeQDatabaseSetupService service = new PeeGeeQDatabaseSetupService();
+        Promise<Void> listenersReady = Promise.promise();
 
-        service.setupWorkerExecutor().executeBlocking(() -> "on-owned-vertx", false)
-                .compose(ignored -> service.close())
-                .onSuccess(v -> ctx.completeNow())
+        // A fast close can terminate the caller's event loop between the two listener registrations.
+        service.setupWorkerExecutor().executeBlocking(() -> Vertx.currentContext().owner(), false)
+                .compose(owner -> listenersReady.future().map(owner))
+                .compose(owner -> service.close().map(owner))
+                .onSuccess(owner -> ctx.verify(() -> {
+                    assertSame(owner, Vertx.currentContext().owner());
+                    ctx.completeNow();
+                }))
                 .onFailure(ctx::failNow);
+        listenersReady.complete();
     }
 
     @Test
