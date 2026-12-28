@@ -41,6 +41,7 @@ import org.slf4j.LoggerFactory;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -52,7 +53,7 @@ import java.util.Set;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Outbox pattern message consumer implementation.
@@ -78,12 +79,21 @@ public class OutboxConsumer<T> implements dev.mars.peegeeq.api.messaging.Message
     private final PeeGeeQConfiguration configuration;
     private final OutboxConsumerConfig consumerConfig;
     private final AtomicBoolean subscribed = new AtomicBoolean(false);
-    private final AtomicBoolean closed = new AtomicBoolean(false);
+    private volatile boolean closed;
     private final AtomicBoolean claimInProgress = new AtomicBoolean(false);
     private final AtomicInteger processingInFlight = new AtomicInteger(0);
-    // Per-consumer scan position, not an acknowledgement: rejected rows stay PENDING.
-    // Wrap after an empty scan so changed filters can accept older rows later.
-    private final AtomicLong filteredScanPosition = new AtomicLong(0);
+    // Rejected rows stay PENDING. An empty scan lets the next poll revisit them.
+    private final AtomicReference<ScanPosition> filteredScanPosition = new AtomicReference<>();
+
+    /** Concurrent resets can finish in any order. Keep the furthest position in the claim's order. */
+    private record ScanPosition(Instant createdAt, long id) {
+        private static final Comparator<ScanPosition> ORDER =
+                Comparator.comparing(ScanPosition::createdAt).thenComparingLong(ScanPosition::id);
+
+        private static ScanPosition later(ScanPosition current, ScanPosition next) {
+            return current == null || ORDER.compare(current, next) < 0 ? next : current;
+        }
+    }
 
     // Client ID for pool lookup - null means use default pool (resolved by
     // PgClientFactory)
@@ -214,7 +224,7 @@ public class OutboxConsumer<T> implements dev.mars.peegeeq.api.messaging.Message
 
     @Override
     public Future<Void> subscribe(MessageHandler<T> handler) {
-        if (closed.get()) {
+        if (closed) {
             return Future.failedFuture(new IllegalStateException("Consumer is closed"));
         }
 
@@ -259,9 +269,9 @@ public class OutboxConsumer<T> implements dev.mars.peegeeq.api.messaging.Message
     private void scheduledProcessMessages() {
         Future<Void> processing;
         synchronized (lifecycleLock) {
-            if (!subscribed.get() || closed.get()) {
+            if (!subscribed.getAcquire() || closed) {
                 logger.debug("Skipping message processing - subscribed: {}, closed: {} for topic {}",
-                        subscribed.get(), closed.get(), topic);
+                        subscribed.getAcquire(), closed, topic);
                 return;
             }
             logger.debug("Processing available messages for topic {}", topic);
@@ -302,7 +312,7 @@ public class OutboxConsumer<T> implements dev.mars.peegeeq.api.messaging.Message
     private Future<Void> processAvailableMessages() {
         logger.debug("OUTBOX-DEBUG: processAvailableMessages() called for topic: {}", topic);
         // Check if consumer is closed to prevent infinite retry loops during shutdown
-        if (closed.get()) {
+        if (closed) {
             logger.debug("OUTBOX-DEBUG: Skipping message processing - consumer closed for topic {}", topic);
             return Future.succeededFuture();
         }
@@ -325,7 +335,7 @@ public class OutboxConsumer<T> implements dev.mars.peegeeq.api.messaging.Message
             if (reservedCapacity == 0) {
                 claimInProgress.set(false);
                 logger.debug("No remaining handler capacity for topic {} ({}/{})",
-                        topic, processingInFlight.get(), maxThreads);
+                        topic, processingInFlight.intValue(), maxThreads);
                 return Future.succeededFuture();
             }
             int admittedCapacity = reservedCapacity;
@@ -368,11 +378,12 @@ public class OutboxConsumer<T> implements dev.mars.peegeeq.api.messaging.Message
                 logger.debug("OUTBOX-DEBUG: Using server-side filter: {}, SQL filter: {}", filter, filterCondition);
             }
 
-            long scanPosition = filteredScanPosition.get();
-            if (scanPosition > 0) {
-                additionalConditions.append(" AND outbox_message.id > $")
-                        .append(nextParameter).append('\n');
-                queryParams.add(scanPosition);
+            ScanPosition scanPosition = filteredScanPosition.getAcquire();
+            if (scanPosition != null) {
+                additionalConditions.append(" AND (outbox_message.created_at, outbox_message.id) > ($")
+                        .append(nextParameter).append(", $").append(nextParameter + 1).append(")\n");
+                queryParams.add(scanPosition.createdAt().atOffset(ZoneOffset.UTC));
+                queryParams.add(scanPosition.id());
             }
 
             String sql = """
@@ -411,7 +422,7 @@ public class OutboxConsumer<T> implements dev.mars.peegeeq.api.messaging.Message
                         }
                         releaseProcessingCapacity(admittedCapacity - claimedMessages);
                         if (rowSet.size() == 0) {
-                            filteredScanPosition.compareAndSet(scanPosition, 0);
+                            filteredScanPosition.compareAndSet(scanPosition, null);
                             logger.debug("No pending messages found for topic {}", topic);
                             return Future.<Void>succeededFuture();
                         }
@@ -454,7 +465,7 @@ public class OutboxConsumer<T> implements dev.mars.peegeeq.api.messaging.Message
 
     private int reserveProcessingCapacity(int maxThreads, int batchSize) {
         while (true) {
-            int current = processingInFlight.get();
+            int current = processingInFlight.intValue();
             int remaining = maxThreads - current;
             if (remaining <= 0) {
                 return 0;
@@ -476,7 +487,7 @@ public class OutboxConsumer<T> implements dev.mars.peegeeq.api.messaging.Message
         }
 
         while (true) {
-            int current = processingInFlight.get();
+            int current = processingInFlight.intValue();
             if (current < capacity) {
                 throw new IllegalStateException(
                         "Cannot release " + capacity + " handler slots when only " + current
@@ -508,7 +519,7 @@ public class OutboxConsumer<T> implements dev.mars.peegeeq.api.messaging.Message
             // is for idle scans; it must not throttle every individual message.
             // Queue the continuation to avoid recursive completion on the event loop.
             synchronized (lifecycleLock) {
-                if (subscribed.get() && !closed.get()) {
+                if (subscribed.getAcquire() && !closed) {
                     vertx.runOnContext(ignored -> scheduledProcessMessages());
                 }
             }
@@ -554,7 +565,7 @@ public class OutboxConsumer<T> implements dev.mars.peegeeq.api.messaging.Message
     }
 
     private boolean isShutdownRelatedError(Throwable error) {
-        return isExpectedShutdownFailure(closed.get(), error);
+        return isExpectedShutdownFailure(closed, error);
     }
 
     /**
@@ -599,7 +610,7 @@ public class OutboxConsumer<T> implements dev.mars.peegeeq.api.messaging.Message
             }
 
             Message<T> message = new OutboxMessage<>(messageId, payload,
-                    row.getLocalDateTime("created_at").toInstant(java.time.ZoneOffset.UTC), headers);
+                    row.getOffsetDateTime("created_at").toInstant(), headers);
 
             // Extract traceparent from message headers for proper trace propagation
             String traceparent = headers.get("traceparent");
@@ -774,14 +785,14 @@ public class OutboxConsumer<T> implements dev.mars.peegeeq.api.messaging.Message
                 if (rootCause instanceof RejectedMessageException) {
                     logger.debug("Message {} rejected by consumer group filter, resetting to PENDING: {}",
                             messageId, rootCause.getMessage());
-                    return resetFilteredMessageToPending(messageId);
+                    return resetFilteredMessageToPending(message);
                 }
 
                 // Filtered messages should be reset to PENDING, not treated as failures
                 if (rootCause instanceof MessageFilteredException) {
                     logger.debug("Message {} filtered by consumer group, resetting to PENDING: {}",
                             messageId, rootCause.getMessage());
-                    return resetFilteredMessageToPending(messageId);
+                    return resetFilteredMessageToPending(message);
                 }
 
                 logger.warn("Message processing failed for {} in consumer group {}: {}",
@@ -839,20 +850,22 @@ public class OutboxConsumer<T> implements dev.mars.peegeeq.api.messaging.Message
      * message the message is not completed or failed, just not relevant to
      * this group.
      */
-    private Future<Void> resetFilteredMessageToPending(String messageId) {
+    private Future<Void> resetFilteredMessageToPending(Message<T> message) {
+        long messageId = Long.parseLong(message.getId());
         String sql = "UPDATE %s SET status = 'PENDING', processed_at = NULL WHERE id = $1"
                 .formatted(qualifyTable("outbox"));
 
         return getReactivePoolFuture()
                 .compose(pool -> pool.preparedQuery(sql)
-                        .execute(Tuple.of(Long.parseLong(messageId))))
+                        .execute(Tuple.of(messageId)))
                 .compose(result -> {
-                    filteredScanPosition.accumulateAndGet(Long.parseLong(messageId), Math::max);
+                    filteredScanPosition.accumulateAndGet(
+                            new ScanPosition(message.getCreatedAt(), messageId), ScanPosition::later);
                     logger.debug("Reset filtered message {} to PENDING", messageId);
                     return Future.succeededFuture();
                 })
                 .onFailure(error -> {
-                    if (closed.get()) {
+                    if (closed) {
                         logger.debug("Pool closed during filtered message reset for {} - expected during shutdown",
                                 messageId);
                     } else {
@@ -1074,7 +1087,7 @@ public class OutboxConsumer<T> implements dev.mars.peegeeq.api.messaging.Message
                 return closeFuture;
             }
 
-            closed.set(true);
+            closed = true;
             unsubscribe();
 
             // Cancel Vert.x periodic timer

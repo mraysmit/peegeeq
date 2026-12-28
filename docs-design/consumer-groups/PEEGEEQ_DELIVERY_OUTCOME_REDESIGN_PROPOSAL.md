@@ -1240,9 +1240,25 @@ Every item was found by reading on 2026-10-11 unless the evidence column says Ru
 
 ### Shared-status path, outbox `QUEUE`
 
+**Q-1 verification, 2026-12-27.** PostgreSQL supplies the creation timestamp and ID.
+The consumer keeps the latest filtered pair in memory in the same order as the claim.
+An empty scan clears only the position used by that scan. No stored field changed.
+Filtered rows remain pending and can be considered again. Durable rejection (Q-2)
+remains open.
+
+On the Jenkins host at `cbb78a12`, three cases timed out when the accepted row had
+the lowest ID and a timestamp one microsecond later than the rejected rows. The
+equal-timestamp control passed. With the change, all four cases in
+`OutboxFilteredScanOrderIntegrationTest` and all seven in
+`OutboxConsumerGroupIntegrationTest` passed, including the method that timed out in
+build #47. The original build did not capture row order. The focused runs also passed
+27 lifecycle and schema checks and 22 guards. Logs use
+`logs/jenkins-47-outbox-<run>-20261227.log` with `red`, `green`, `lifecycle` and
+`guards-green`.
+
 | ID | Defect | Location | Evidence |
 |---|---|---|---|
-| Q-1 | A rejected row with an earlier `created_at` and a higher id stops delivery of an acceptable row. The scan position is an id. The scan order is `created_at, id`. | `OutboxConsumer` 373 to 378, 388, 416, 851 | Run: `logs/probe-outbox-filtered-scan-order-20261010.log`, `logs/probe-outbox-filtered-scan-order-batch-20261010.log` |
+| Q-1 | Fixed 2026-12-27. Resuming by ID alone skipped eligible rows with later timestamps and lower IDs. | `OutboxConsumer.ScanPosition` and `processAvailableMessages` | See Q-1 verification above. |
 | Q-2 | A rejection is not recorded. The row is claimed and reset on every pass with no bound: 21 passes in 10 s in the first run. | `OutboxConsumer` 775 to 786, 843 to 865 | Run: same logs |
 | Q-3 | A thrown group predicate is turned into the rejection type and takes the same reset. No retry count, no dead letter. An ERROR is logged on every pass. | `OutboxConsumerGroup` 850 to 862 | Read. Three tests of `OutboxConsumerGroupCoreTest` assert it as intended. |
 | Q-4 | The group name scopes no durable state. The claim does not test `subscription_status`, so a paused or cancelled group keeps claiming. | `OutboxConsumer` 347 to 363, 380 to 394 | Read Run 2026-11-28, Jenkins host: a running outbox group whose subscription was `PAUSED` received a message sent while paused (`logs/verify-cg-probes-host-20261128.log`, `logs/verify-cg-probes2-host-20261128.log`). |

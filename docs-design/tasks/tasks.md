@@ -256,6 +256,10 @@ phase 6 (`DeliveryOutcome`, `queue_message_group_exclusions`, claim delay throug
 three callers; defect D1 below). Asked whether D1 should start ahead of Task 8 and the 1b review, the owner answered
 "start D1 now" (2026-11-28).
 
+**Outbox scan order, 2026-12-27.** Fixed Q-1 after the Jenkins #47 timeout.
+Filtered claims now resume in `(created_at, id)` order. Focused Jenkins host tests
+passed. Durable group rejection (Q-2) and the rest of finding 20 remain open.
+
 **Pending, in order:** owner review of correction 1 (subscription store); corrections 2, 3, 4, 6, 7, 8, and 9 of
 increment 1b (correction 5 is done in code: `TestCleanup` and its guard exist); increments 1c and 1e; then phases
 2 to 8 of the proposal. Two rulings are open:
