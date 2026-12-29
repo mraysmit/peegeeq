@@ -91,11 +91,11 @@ public class PgConnectionManagerSharedPoolIsolationIntegrationTest extends BaseI
 
     @AfterEach
     void tearDownSharedVertx(VertxTestContext testContext) {
-        Future<Void> closeA = cmA != null ? cmA.close() : Future.succeededFuture();
-        Future<Void> closeB = cmB != null ? cmB.close() : Future.<Void>succeededFuture();
-        closeA.transform(TestCleanup.cleanup(() -> closeB))
-                .transform(TestCleanup.cleanup(() -> isolatedVertx != null ? isolatedVertx.close() : Future.<Void>succeededFuture()))
-                .onComplete(ar -> testContext.completeNow());
+        TestCleanup.run(
+                () -> cmB == null ? Future.succeededFuture() : cmB.close(),
+                () -> cmA == null ? Future.succeededFuture() : cmA.close(),
+                () -> isolatedVertx == null ? Future.succeededFuture() : isolatedVertx.close())
+            .onSuccess(ignored -> testContext.completeNow()).onFailure(testContext::failNow);
     }
 
     /**

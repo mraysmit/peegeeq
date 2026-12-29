@@ -98,8 +98,7 @@ public class PgQueueConfiguration implements QueueConfiguration {
 
     @Override
     public Duration getMaxLifetime() {
-        // Not applicable in Vert.x reactive pools; no enforced connection lifetime
-        return Duration.ZERO;
+        return configuration.getPoolConfig().getMaxLifetime();
     }
     
     @Override

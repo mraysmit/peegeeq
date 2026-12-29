@@ -72,10 +72,10 @@ public class PgConnectionManagerCoreTest extends BaseIntegrationTest {
     }
 
     @Test
-    void testPgConnectionManagerCreationWithoutMeterRegistry() {
+    void testPgConnectionManagerCreationWithoutMeterRegistry(VertxTestContext testContext) {
         PgConnectionManager cm = new PgConnectionManager(manager.getVertx());
         assertNotNull(cm);
-        cm.close();
+        cm.close().onSuccess(ignored -> testContext.completeNow()).onFailure(testContext::failNow);
     }
 
     @Test

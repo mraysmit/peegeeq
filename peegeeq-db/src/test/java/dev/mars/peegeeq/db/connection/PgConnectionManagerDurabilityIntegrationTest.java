@@ -4,8 +4,12 @@ package dev.mars.peegeeq.db.connection;
  * Copyright 2026 Mark Andrew Ray-Smith Cityline Ltd
  */
 
+import dev.mars.peegeeq.api.async.AsyncLoop;
 import dev.mars.peegeeq.db.config.PgConnectionConfig;
+import dev.mars.peegeeq.db.config.PeeGeeQConfiguration;
+import dev.mars.peegeeq.test.vertx.TestCleanup;
 import dev.mars.peegeeq.db.config.PgPoolConfig;
+import dev.mars.peegeeq.db.resilience.CircuitBreakerManager;
 import dev.mars.peegeeq.test.PostgreSQLTestConstants;
 import dev.mars.peegeeq.test.categories.TestCategories;
 import dev.mars.peegeeq.test.containers.TestContainerImages;
@@ -13,6 +17,7 @@ import dev.mars.peegeeq.test.logging.ExpectedErrorLog;
 import dev.mars.peegeeq.test.schema.PeeGeeQTestSchemaInitializer;
 import dev.mars.peegeeq.test.schema.PeeGeeQTestSchemaInitializer.SchemaComponent;
 import io.vertx.core.Future;
+import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.junit5.VertxTestContext;
 import io.vertx.junit5.VertxExtension;
@@ -42,7 +47,9 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
 
 import java.time.Duration;
 import java.util.UUID;
+import java.util.Properties;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -62,6 +69,7 @@ class PgConnectionManagerDurabilityIntegrationTest {
     private static GenericContainer<?> standby2;
     private static GenericContainer<?> standby3;
     private PgConnectionManager connectionManager;
+    private CircuitBreakerManager breakers;
     private Pool observer;
     private Vertx vertx;
     private String topic;
@@ -109,7 +117,11 @@ class PgConnectionManagerDurabilityIntegrationTest {
     void setUpDurability(Vertx vertx, VertxTestContext testContext) {
         this.vertx = vertx;
         topic = "durability-" + UUID.randomUUID();
-        connectionManager = new PgConnectionManager(vertx);
+        var properties = new Properties();
+        properties.setProperty("peegeeq.circuit-breaker.enabled", "true");
+        breakers = new CircuitBreakerManager(
+            new PeeGeeQConfiguration("default", properties).getCircuitBreakerConfig(), null);
+        connectionManager = new PgConnectionManager(vertx, null, null, null, breakers);
         PgPoolConfig poolConfig = new PgPoolConfig.Builder()
             .maxSize(3).shared(false)
             .connectionTimeout(Duration.ofSeconds(2))
@@ -188,6 +200,235 @@ class PgConnectionManagerDurabilityIntegrationTest {
                 });
         }).onSuccess(ignored -> testContext.completeNow())
             .onFailure(testContext::failNow);
+    }
+
+    private Pool timedPool(int operation, int statement, int lifetime, int acquisition) {
+        var properties = new Properties();
+        properties.setProperty("peegeeq.database.pool.shared", "false");
+        properties.setProperty("peegeeq.database.pool.max-size", "1");
+        properties.setProperty("peegeeq.database.operation-timeout-ms", Integer.toString(operation));
+        properties.setProperty("peegeeq.database.statement-timeout-ms", Integer.toString(statement));
+        properties.setProperty("peegeeq.database.pool.max-lifetime-ms", Integer.toString(lifetime));
+        properties.setProperty("peegeeq.database.pool.connection-timeout-ms", Integer.toString(acquisition));
+        var settings = new PeeGeeQConfiguration("default", properties);
+        return connectionManager.getOrCreateReactivePool("timed",
+            config(haproxy.getHost(), haproxy.getMappedPort(5400)), settings.getPoolConfig());
+    }
+
+    private Future<Integer> backend() {
+        return connectionManager.withConnection("timed", connection ->
+            connection.query("select pg_backend_pid()").execute().map(rows -> rows.iterator().next().getInteger(0)));
+    }
+
+    @Test
+    void readOnlyBusinessErrorDoesNotCountAgainstAvailability(VertxTestContext context) {
+        var metrics = breakers.getCircuitBreaker("db.pool." + SERVICE).getMetrics();
+        connectionManager.withConnection(SERVICE, connection ->
+            connection.query("do $$ begin raise sqlstate '25006'; end $$").execute())
+            .onComplete(context.failing(error -> context.verify(() -> {
+                assertEquals("25006", assertInstanceOf(PgException.class, error).getSqlState());
+                assertEquals(0, metrics.getNumberOfFailedCalls());
+                assertEquals(1, metrics.getNumberOfSuccessfulCalls());
+                context.completeNow();
+            })));
+    }
+
+    @Test
+    void requiredWriterChecksTheBackendBeforeInvokingWork(VertxTestContext context) {
+        connectionManager.withTransaction("standby2", connection ->
+            Future.failedFuture(new AssertionError("Writer work reached a standby")))
+            .onComplete(context.failing(error -> context.verify(() -> {
+                assertEquals("25006", assertInstanceOf(PgException.class, error).getSqlState());
+                context.completeNow();
+            })));
+    }
+
+    @Test
+    void idleTimeoutRetiresAnUnusedSession(VertxTestContext context) {
+        var config = new PgPoolConfig.Builder().shared(false).maxSize(1)
+            .idleTimeout(Duration.ofMillis(250)).build();
+        var pool = connectionManager.getOrCreateReactivePool("timed", config(primary), config);
+        backend().compose(before -> {
+            long start = System.nanoTime();
+            return AsyncLoop.repeatWhile(() -> {
+                long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+                if (pool.size() == 0) {
+                    assertTrue(elapsed >= 200, "The idle connection closed early");
+                    return Future.succeededFuture(false);
+                }
+                assertTrue(elapsed < 4000, "The idle connection was never removed");
+                return vertx.timer(25).map(true);
+            }).compose(ignored -> backend()).map(after -> {
+                assertNotEquals(before, after);
+                return null;
+            });
+        }).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    @Test
+    void serverBoundsTheStatementAndRollsBack(VertxTestContext context) {
+        timedPool(3000, 250, 60000, 1500);
+        connectionManager.withTransaction("timed", connection -> insert(connection, topic)
+            .compose(ignored -> connection.query("select pg_sleep(4)").execute()))
+            .transform(result -> {
+                assertEquals("57014", assertInstanceOf(PgException.class, result.cause()).getSqlState());
+                return countRows();
+            }).onSuccess(count -> context.verify(() -> {
+                assertEquals(0L, count);
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false", "true"})
+    void frozenProxyCannotKeepTheSessionAfterDeadline(boolean stalledRollback, VertxTestContext context) {
+        timedPool(2000, 1200, 60000, 1500);
+        var original = new IllegalStateException("Caller rejected the transaction");
+        var docker = haproxy.getDockerClient();
+        String id = haproxy.getContainerId();
+        backend().compose(before -> connectionManager.withTransaction("timed", connection ->
+            vertx.executeBlocking(() -> docker.pauseContainerCmd(id).exec())
+                .compose(ignored -> stalledRollback ? Future.failedFuture(original)
+                    : connection.query("select 1").execute()))
+            .timeout(6, TimeUnit.SECONDS).transform(result -> {
+                Throwable failure = result.cause();
+                if (stalledRollback) {
+                    assertSame(original, failure);
+                    assertTrue(original.getSuppressed().length > 0);
+                    failure = original.getSuppressed()[0];
+                }
+                assertInstanceOf(TimeoutException.class, failure);
+                assertTrue(failure.getMessage().contains("timed"), failure.toString());
+                return Future.<Void>succeededFuture();
+            }).transform(TestCleanup.cleanup(() -> vertx.executeBlocking(() -> {
+                if (docker.inspectContainerCmd(id).exec().getState().getPaused()) {
+                    docker.unpauseContainerCmd(id).exec();
+                }
+                return null;
+            }))).compose(ignored -> backend()).map(after -> {
+                assertNotEquals(before, after);
+                return null;
+            })).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    @Test
+    void lateCallerCannotCommitOrRetainCapacity(VertxTestContext context) {
+        timedPool(1500, 1000, 60000, 1200);
+        Promise<Void> resume = Promise.promise();
+        backend().compose(before -> connectionManager.withTransaction("timed", connection ->
+            insert(connection, topic).compose(ignored -> resume.future()))
+            .timeout(5, TimeUnit.SECONDS).transform(outcome -> {
+                var failure = assertInstanceOf(TimeoutException.class, outcome.cause());
+                assertTrue(failure.getMessage().contains("timed"), failure.toString());
+                return backend();
+            }).compose(after -> {
+                assertNotEquals(before, after);
+                resume.complete();
+                return countRows();
+            })).transform(TestCleanup.cleanup(() -> {
+                resume.tryComplete();
+                return Future.succeededFuture();
+            })).onSuccess(count -> context.verify(() -> {
+                assertEquals(0L, count);
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"25006,true,true", "25006,false,false", "08006,false,true", "57P01,true,true",
+        "57P02,false,true", "57P03,false,true", "22012,true,false"})
+    void discardDependsOnSqlStateAndWriterIntent(String state, boolean writer, boolean discard,
+                                                 VertxTestContext context) {
+        timedPool(5000, 4000, 60000, 3000);
+        backend().compose(before -> {
+            // A real 57P01 ends the session. Raising it on a live session violates the driver protocol.
+            java.util.function.Function<SqlConnection, Future<Void>> rejected = connection ->
+                "57P01".equals(state) ? Future.failedFuture(new PgException("shutdown", "FATAL", state, null))
+                : connection.query("do $$ begin raise sqlstate '" + state + "'; end $$").execute().mapEmpty();
+            var attempt = writer ? connectionManager.withTransaction("timed", rejected)
+                : connectionManager.withConnection("timed", rejected);
+            return attempt.transform(outcome -> {
+                assertEquals(state, assertInstanceOf(PgException.class, outcome.cause()).getSqlState());
+                assertEquals(0, outcome.cause().getSuppressed().length, "Unexpected cleanup failure");
+                return backend();
+            }).map(after -> {
+                assertEquals(discard, !before.equals(after), "Unexpected reuse for " + state);
+                return null;
+            });
+        }).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    @Test
+    void lifetimeDoesNotInterruptWorkAndRetiresTheIdleBackend(VertxTestContext context) {
+        timedPool(5000, 4000, 250, 3000);
+        connectionManager.withTransaction("timed", connection -> connection
+            .query("select pg_backend_pid(), pg_sleep(0.5)").execute()
+            .map(rows -> rows.iterator().next().getInteger(0)))
+            .compose(before -> backend().map(after -> {
+                assertNotEquals(before, after);
+                return null;
+            })).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"3000,250", "750,5000"})
+    void acquisitionUsesTheEarlierDeadline(int operation, int acquisition, VertxTestContext context) {
+        var pool = timedPool(operation, 500, 60000, acquisition);
+        pool.getConnection().compose(borrowed -> {
+            long start = System.nanoTime();
+            return backend().timeout(4, TimeUnit.SECONDS).transform(result -> {
+                long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+                assertTrue(result.failed());
+                assertTrue(elapsed >= Math.min(operation, acquisition) - 25, "Premature failure after " + elapsed + "ms");
+                assertTrue(elapsed < 2500, "Deadline missed after " + elapsed + "ms");
+                if (operation < acquisition) {
+                    assertInstanceOf(TimeoutException.class, result.cause());
+                } else {
+                    assertInstanceOf(io.vertx.core.VertxException.class, result.cause());
+                }
+                return Future.<Void>succeededFuture();
+            }).transform(TestCleanup.cleanup(borrowed::close));
+        }).compose(ignored -> backend()).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    @Test
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.db.connection.PgConnectionManager",
+        message = "Commit outcome unknown for service 'timed'",
+        messageMatch = ExpectedErrorLog.MessageMatch.PREFIX,
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgCommitOutcomeUnknownException.class)
+    void deadlineDuringCommitReportsUnknownOnce(VertxTestContext context) {
+        timedPool(2500, 2000, 60000, 1200);
+        vertx.<Void>executeBlocking(() -> {
+            requireSuccess(standby3.execInContainer("su-exec", "postgres", "pg_ctl",
+                "-D", REPLICA_DATA, "-m", "fast", "-w", "stop"));
+            return null;
+        }).compose(ignored -> {
+            int[] pid = {0};
+            var write = connectionManager.withTransaction("timed", connection ->
+                connection.query("select pg_backend_pid()").execute().compose(rows -> {
+                    pid[0] = rows.iterator().next().getInteger(0);
+                    return insert(connection, topic);
+                })).onFailure(failure -> logger.debug("Interrupted synchronous commit", failure));
+            return waitForCommitWait(pid, write, System.nanoTime() + TimeUnit.SECONDS.toNanos(5))
+                .compose(waiting -> write.timeout(6, TimeUnit.SECONDS).transform(result -> {
+                    var unknown = assertInstanceOf(PgCommitOutcomeUnknownException.class, result.cause());
+                    assertInstanceOf(TimeoutException.class, unknown.getCause());
+                    // Cancellation uses a second connection. Wait for the committing backend to exit.
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                    return AsyncLoop.repeatWhile(() -> observer.preparedQuery(
+                        "select exists(select from pg_stat_activity where pid = $1)")
+                        .execute(Tuple.of(pid[0])).compose(rows -> {
+                            if (!rows.iterator().next().getBoolean(0)) return Future.succeededFuture(false);
+                            assertTrue(System.nanoTime() < deadline, "Expired backend remained connected");
+                            return vertx.timer(25).map(true);
+                        })).compose(v -> countRows());
+                }));
+        }).onSuccess(count -> context.verify(() -> {
+            assertEquals(1L, count);
+            context.completeNow();
+        })).onFailure(context::failNow);
     }
 
     @Test

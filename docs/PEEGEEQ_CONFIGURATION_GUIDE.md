@@ -25,7 +25,7 @@ support is established by the production call site and a non-default test—not 
   `peegeeq.connection.*` and similar spellings that the loader does not read.
 - `peegeeq-demo.properties` and `peegeeq-staging.properties` use canonical keys and the
   circuit-breaker compatibility aliases, plus keys the loader does not read. Among them are
-  `peegeeq.database.pool.max-lifetime-ms`, `peegeeq.database.pool.auto-commit`, and keys of the
+  `peegeeq.database.pool.auto-commit` and keys of the
   `migration.*`, `performance.*`, `backpressure.*` and `maintenance.*` families listed as
   UNSUPPORTED below.
 
@@ -143,6 +143,9 @@ queue-prefetch, or invented outbox property namespace.
 | `peegeeq.database.pool.max-wait-queue-size` | OK | `PgPoolConfig -> PgConnectionManager`; not used by the bitemporal pool | `PgPoolConfigPropertyBindingTest` |
 | `peegeeq.database.pool.connection-timeout-ms` | OK | `PgPoolConfig -> PgConnectionManager`; not used by the bitemporal pool | exact binding across all 11 profiles |
 | `peegeeq.database.pool.idle-timeout-ms` | OK | `PgPoolConfig -> PgConnectionManager`; not used by the bitemporal pool | exact binding across all 11 profiles |
+| `peegeeq.database.pool.max-lifetime-ms` | OK | Vert.x pool and managed connection retirement | `PgConnectionManagerDurabilityIntegrationTest` |
+| `peegeeq.database.operation-timeout-ms` | OK | `PgConnectionManager` managed call | acquisition, frozen proxy and commit deadline tests |
+| `peegeeq.database.statement-timeout-ms` | OK | transaction-local PostgreSQL statement timeout | server cancellation and rollback test |
 | `peegeeq.database.pool.shared` | OK | `PgPoolConfig -> PgConnectionManager`; not used by the bitemporal pool | `PgPoolConfigPropertyBindingTest` |
 | `peegeeq.database.pool.wait-queue-multiplier` | EXTERNAL | `PgBiTemporalEventStore` pool: maximum wait queue = `pool.max-size` × multiplier | `BiTemporalPerformanceParityTest` and `PgBiTemporalEventStorePerformanceTest` (`peegeeq-benchmarking`) set 64 but do not assert the wait-queue size; no test asserts the effect |
 | `peegeeq.database.pipelining.enabled` | NO PRODUCTION EFFECT | `VertxPerformanceOptimizer` only; the bitemporal pool sets its pipelining limit whatever this value is | optimizer tests |
@@ -161,8 +164,35 @@ class is called, and no production code calls it. The bitemporal pool applies no
 `SystemInfoCollector` also reads `pool.wait-queue-multiplier` and `pipelining.limit` (defaults 10
 and 1024), for its system-information report only.
 
-`PgConnectionManager` converts the two `-ms` pool timeouts to whole seconds before it passes
-them to Vert.x, so a value below 1000 ms becomes 0 (read in code, not run; D40).
+#### Managed database deadlines
+
+| Setting under `peegeeq.database.` | Default in milliseconds | Scope |
+| --- | ---: | --- |
+| `pool.connection-timeout-ms` | 30000 | Waiting for a pool connection and opening a TCP connection |
+| `pool.idle-timeout-ms` | 600000 | Idle eviction. Zero disables this check. |
+| `pool.max-lifetime-ms` | 1800000 | Retire an aged connection when idle. An active transaction can finish. |
+| `operation-timeout-ms` | 30000 | One deadline across acquisition, setup, caller work, commit and release |
+| `statement-timeout-ms` | 25000 | Server execution limit per statement, applied locally to each managed transaction |
+
+Use whole milliseconds. The pool passes millisecond values directly to Vert.x. Pool
+cleanup runs periodically. The manager also checks connection age at checkout and release.
+Set the statement timeout below the operation timeout. Lower both when configuring
+a shorter call budget.
+
+These deadlines apply to `PgConnectionManager.withTransaction` and
+`PgConnectionManager.withConnection`. A caller borrowing a raw connection owns its
+operation deadline and release. Use `withTransaction` for writes. Each writer call
+checks recovery and transaction read-only status before invoking the caller.
+SQLSTATE `25006` on the writer path retires that connection. A read-only business
+rejection through `withConnection` counts as successful contact with the database
+for the pool breaker. The caller still receives the error. Connection failures
+in class `08` and server shutdown states `57P01`, `57P02` and `57P03` retire either
+kind of connection.
+
+On expiry the manager attempts cancellation and closes the borrowed transport.
+Cancellation can fail or arrive too late. A timeout during commit produces
+`PgCommitOutcomeUnknownException`. Reconcile the operation against durable application
+state before retrying. The manager never retries a transaction.
 
 The `PgBiTemporalEventStore` pool takes its size from `peegeeq.database.pool.max-size`. It sets
 `shared=false` and calls `setConnectionTimeout(30000)` and `setIdleTimeout(600000)` without a
@@ -295,7 +325,7 @@ not be presented as live deployment controls.
 
 | Classification | Exact keys |
 |---|---|
-| UNSUPPORTED pool/database aliases | `peegeeq.database.database`, `database.user`, `database.ssl-mode`, `database.batch.size`, `database.pool.name`, `pool.auto-commit`, `pool.min-idle`, `pool.max-lifetime`, `pool.max-lifetime-ms` |
+| UNSUPPORTED pool/database aliases | `peegeeq.database.database`, `database.user`, `database.ssl-mode`, `database.batch.size`, `database.pool.name`, `pool.auto-commit`, `pool.min-idle`, `pool.max-lifetime` |
 | EXTERNAL/TEST metadata, not a core runtime control | `peegeeq.database.url` |
 | UNSUPPORTED queue parser-only values | `peegeeq.queue.dead-letter.enabled`, `queue.priority.default`, `queue.prefetch-count`, `queue.concurrent-consumers`, `queue.buffer-size`, `queue.retention-period` |
 | UNSUPPORTED stale spelling | `peegeeq.queue.consumer-threads` (use `peegeeq.consumer.threads`) |
@@ -339,7 +369,8 @@ Range and presence rules:
 - Database host, name, username and schema are required. An empty password is permitted and
   logs a warning. Database and nonblank proxy ports must be 1–65535. A nonblank proxy port that
   is not an integer is one of the aggregated errors, not an `IllegalArgumentException`.
-- Pool connection timeout must be positive; idle timeout must be non-negative.
+- Pool and managed database durations must fit in 2,147,483,647 milliseconds.
+  Only the idle timeout permits zero. Statement timeout must be shorter than operation timeout.
 - Queue retries must be non-negative; visibility must be at least one second; batch size must
   be 1–1000.
 - Enabled recovery requires processing/check intervals of at least one minute and the check

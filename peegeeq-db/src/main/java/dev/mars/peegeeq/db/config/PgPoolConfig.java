@@ -28,7 +28,7 @@ import java.util.Objects;
  * Key differences from JDBC pools:
  * - Uses Duration for timeouts (not long milliseconds)
  * - Includes maxWaitQueueSize to prevent memory exhaustion
- * - Removes JDBC-only concepts (minimumIdle, maxLifetime, autoCommit)
+ * - Applies the maximum lifetime only when the connection becomes idle
  * - Shared pools work across verticles with matching configurations
  *
  * @author Mark Andrew Ray-Smith Cityline Ltd
@@ -40,6 +40,9 @@ public final class PgPoolConfig {
     private final int maxWaitQueueSize;
     private final Duration connectionTimeout;
     private final Duration idleTimeout;
+    private final Duration maxLifetime;
+    private final Duration operationTimeout;
+    private final Duration statementTimeout;
     private final boolean shared;
 
     private PgPoolConfig(Builder builder) {
@@ -47,6 +50,9 @@ public final class PgPoolConfig {
         this.maxWaitQueueSize = builder.maxWaitQueueSize;
         this.connectionTimeout = builder.connectionTimeout;
         this.idleTimeout = builder.idleTimeout;
+        this.maxLifetime = builder.maxLifetime;
+        this.operationTimeout = builder.operationTimeout;
+        this.statementTimeout = builder.statementTimeout;
         this.shared = builder.shared;
     }
 
@@ -83,6 +89,10 @@ public final class PgPoolConfig {
         return idleTimeout;
     }
 
+    public Duration getMaxLifetime() { return maxLifetime; }
+    public Duration getOperationTimeout() { return operationTimeout; }
+    public Duration getStatementTimeout() { return statementTimeout; }
+
     /**
      * Whether the pool should be shared across verticles.
      * When true, verticles with matching pool configurations will share
@@ -99,13 +109,17 @@ public final class PgPoolConfig {
         return maxSize == other.maxSize
             && maxWaitQueueSize == other.maxWaitQueueSize
             && shared == other.shared
+            && maxLifetime.equals(other.maxLifetime)
+            && operationTimeout.equals(other.operationTimeout)
+            && statementTimeout.equals(other.statementTimeout)
             && Objects.equals(connectionTimeout, other.connectionTimeout)
             && Objects.equals(idleTimeout, other.idleTimeout);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(maxSize, maxWaitQueueSize, connectionTimeout, idleTimeout, shared);
+        return Objects.hash(maxSize, maxWaitQueueSize, connectionTimeout, idleTimeout, shared,
+            maxLifetime, operationTimeout, statementTimeout);
     }
 
     @Override
@@ -115,6 +129,9 @@ public final class PgPoolConfig {
             ", maxWaitQueueSize=" + maxWaitQueueSize +
             ", connectionTimeout=" + connectionTimeout +
             ", idleTimeout=" + idleTimeout +
+            ", maxLifetime=" + maxLifetime +
+            ", operationTimeout=" + operationTimeout +
+            ", statementTimeout=" + statementTimeout +
             ", shared=" + shared +
             '}';
     }
@@ -128,6 +145,9 @@ public final class PgPoolConfig {
         private int maxWaitQueueSize = 128; // Prevent memory exhaustion under backpressure
         private Duration connectionTimeout = Duration.ofSeconds(30);
         private Duration idleTimeout = Duration.ofMinutes(10);
+        private Duration maxLifetime = Duration.ofMinutes(30);
+        private Duration operationTimeout = Duration.ofSeconds(30);
+        private Duration statementTimeout = Duration.ofSeconds(25);
         private boolean shared = true; // Share pool across verticles with matching configs
 
         /**
@@ -161,11 +181,7 @@ public final class PgPoolConfig {
          * Maps directly to Vert.x PoolOptions.setConnectionTimeout().
          */
         public Builder connectionTimeout(Duration connectionTimeout) {
-            Duration safeDuration = Objects.requireNonNull(connectionTimeout, "connectionTimeout");
-            if (safeDuration.isNegative() || safeDuration.isZero()) {
-                throw new IllegalArgumentException("connectionTimeout must be > 0, got: " + safeDuration);
-            }
-            this.connectionTimeout = safeDuration;
+            this.connectionTimeout = milliseconds(connectionTimeout, "connectionTimeout", false);
             return this;
         }
 
@@ -174,12 +190,33 @@ public final class PgPoolConfig {
          * Maps directly to Vert.x PoolOptions.setIdleTimeout().
          */
         public Builder idleTimeout(Duration idleTimeout) {
-            Duration safeDuration = Objects.requireNonNull(idleTimeout, "idleTimeout");
-            if (safeDuration.isNegative()) {
-                throw new IllegalArgumentException("idleTimeout must be >= 0, got: " + safeDuration);
-            }
-            this.idleTimeout = safeDuration;
+            this.idleTimeout = milliseconds(idleTimeout, "idleTimeout", true);
             return this;
+        }
+
+        public Builder maxLifetime(Duration value) {
+            maxLifetime = milliseconds(value, "maxLifetime", false);
+            return this;
+        }
+
+        public Builder operationTimeout(Duration value) {
+            operationTimeout = milliseconds(value, "operationTimeout", false);
+            return this;
+        }
+
+        public Builder statementTimeout(Duration value) {
+            statementTimeout = milliseconds(value, "statementTimeout", false);
+            return this;
+        }
+
+        private static Duration milliseconds(Duration value, String name, boolean allowZero) {
+            Objects.requireNonNull(value, name);
+            if (value.isNegative() || (!allowZero && value.isZero()) || value.getNano() % 1_000_000 != 0
+                    || value.compareTo(Duration.ofMillis(Integer.MAX_VALUE)) > 0) {
+                throw new IllegalArgumentException(name + " requires whole milliseconds in the range "
+                    + (allowZero ? 0 : 1) + " to " + Integer.MAX_VALUE);
+            }
+            return value;
         }
 
         /**
@@ -192,6 +229,9 @@ public final class PgPoolConfig {
         }
 
         public PgPoolConfig build() {
+            if (statementTimeout.compareTo(operationTimeout) >= 0) {
+                throw new IllegalArgumentException("statementTimeout must be shorter than operationTimeout");
+            }
             return new PgPoolConfig(this);
         }
     }

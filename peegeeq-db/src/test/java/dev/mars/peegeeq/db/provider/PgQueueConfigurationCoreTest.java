@@ -44,6 +44,7 @@ public class PgQueueConfigurationCoreTest {
         testProps.setProperty("peegeeq.database.pool.max-size", "32");
         testProps.setProperty("peegeeq.database.pool.connection-timeout-ms", "30000");
         testProps.setProperty("peegeeq.database.pool.idle-timeout-ms", "600000");
+        testProps.setProperty("peegeeq.database.pool.max-lifetime-ms", "4321");
         testProps.setProperty("peegeeq.metrics.instance-id", "test-instance");
         testProps.setProperty("peegeeq.metrics.enabled", "true");
         testProps.setProperty("peegeeq.health.enabled", "true");
@@ -123,8 +124,7 @@ public class PgQueueConfigurationCoreTest {
     @Test
     void testGetMaxLifetime() {
         PgQueueConfiguration config = new PgQueueConfiguration(peeGeeQConfig);
-        // Not applicable in Vert.x reactive pools
-        assertEquals(Duration.ZERO, config.getMaxLifetime());
+        assertEquals(Duration.ofMillis(4321), config.getMaxLifetime());
     }
 
     @Test

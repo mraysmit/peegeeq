@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.nio.file.Files;
@@ -23,6 +24,7 @@ import java.util.stream.Stream;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.params.provider.Arguments.arguments;
 
 /**
@@ -73,8 +75,28 @@ class PgPoolConfigPropertyBindingTest {
             "Property " + key + " = " + sentinel + " must be reflected in PgPoolConfig");
     }
 
+    @ParameterizedTest
+    @CsvSource({"operation-timeout-ms,0", "statement-timeout-ms,-1", "statement-timeout-ms,30000",
+        "operation-timeout-ms,24000", "pool.max-lifetime-ms,0", "pool.max-lifetime-ms,2147483648",
+        "pool.connection-timeout-ms,2147483648", "pool.idle-timeout-ms,2147483648"})
+    void invalidDeadlinesFailAtConstruction(String suffix, String value) {
+        var overrides = validDatabaseOverrides();
+        overrides.setProperty("peegeeq.database." + suffix, value);
+        assertThrows(IllegalStateException.class, () -> new PeeGeeQConfiguration("default", overrides));
+    }
+
+    @Test
+    void malformedDeadlineFailsAtConstruction() {
+        var overrides = validDatabaseOverrides();
+        overrides.setProperty("peegeeq.database.operation-timeout-ms", "PT5S");
+        assertThrows(IllegalArgumentException.class, () -> new PeeGeeQConfiguration("default", overrides));
+    }
+
     static Stream<Arguments> poolPropertyKeys() {
         return Stream.of(
+            arguments("peegeeq.database.pool.max-lifetime-ms", "3210", (Function<PgPoolConfig, Object>) c -> c.getMaxLifetime().toMillis(), 3210L),
+            arguments("peegeeq.database.operation-timeout-ms", "26543", (Function<PgPoolConfig, Object>) c -> c.getOperationTimeout().toMillis(), 26543L),
+            arguments("peegeeq.database.statement-timeout-ms", "987", (Function<PgPoolConfig, Object>) c -> c.getStatementTimeout().toMillis(), 987L),
             arguments("peegeeq.database.pool.max-size",              "17",    (Function<PgPoolConfig, Object>) PgPoolConfig::getMaxSize,                  17),
             arguments("peegeeq.database.pool.connection-timeout-ms", "1234",  (Function<PgPoolConfig, Object>) c -> c.getConnectionTimeout().toMillis(),   1234L),
             arguments("peegeeq.database.pool.idle-timeout-ms",       "5678",  (Function<PgPoolConfig, Object>) c -> c.getIdleTimeout().toMillis(),         5678L),
@@ -92,6 +114,9 @@ class PgPoolConfigPropertyBindingTest {
 
         assertEquals(Duration.ofMillis(expectedConnectionTimeoutMs),cfg.getPoolConfig().getConnectionTimeout());
         assertEquals(Duration.ofMillis(expectedIdleTimeoutMs), cfg.getPoolConfig().getIdleTimeout());
+        assertEquals(Duration.ofMinutes(30), cfg.getPoolConfig().getMaxLifetime());
+        assertEquals(Duration.ofSeconds(30), cfg.getPoolConfig().getOperationTimeout());
+        assertEquals(Duration.ofSeconds(25), cfg.getPoolConfig().getStatementTimeout());
         assertEquals(Long.toString(expectedConnectionTimeoutMs), cfg.getString("peegeeq.database.pool.connection-timeout-ms"));
         assertEquals(Long.toString(expectedIdleTimeoutMs), cfg.getString("peegeeq.database.pool.idle-timeout-ms"));
         assertFalse(cfg.getProperties().containsKey("peegeeq.database.pool.connection-timeout"));

@@ -288,6 +288,17 @@ public class PeeGeeQConfiguration {
         if (idleTimeoutMs < 0) {
             errors.add("Idle timeout must be greater than or equal to 0ms");
         }
+        long operation = getLong("peegeeq.database.operation-timeout-ms", 30000);
+        long statement = getLong("peegeeq.database.statement-timeout-ms", 25000);
+        long lifetime = getLong("peegeeq.database.pool.max-lifetime-ms", 1800000);
+        if (operation <= 0 || statement <= 0 || statement >= operation) {
+            errors.add("Database statement timeout must be positive and shorter than the operation timeout");
+        }
+        if (lifetime <= 0) errors.add("Database pool maximum lifetime must be positive");
+        if (connectionTimeoutMs > Integer.MAX_VALUE || idleTimeoutMs > Integer.MAX_VALUE
+                || lifetime > Integer.MAX_VALUE || operation > Integer.MAX_VALUE || statement > Integer.MAX_VALUE) {
+            errors.add("Database deadlines and pool durations must fit in " + Integer.MAX_VALUE + " milliseconds");
+        }
     }
     
     private void validateQueueConfig(List<String> errors) {
@@ -515,6 +526,9 @@ public class PeeGeeQConfiguration {
             .maxWaitQueueSize(getInt("peegeeq.database.pool.max-wait-queue-size", 128))
             .connectionTimeout(java.time.Duration.ofMillis(getLong("peegeeq.database.pool.connection-timeout-ms", 30000)))
             .idleTimeout(java.time.Duration.ofMillis(getLong("peegeeq.database.pool.idle-timeout-ms", 600000)))
+            .maxLifetime(Duration.ofMillis(getLong("peegeeq.database.pool.max-lifetime-ms", 1800000)))
+            .operationTimeout(Duration.ofMillis(getLong("peegeeq.database.operation-timeout-ms", 30000)))
+            .statementTimeout(Duration.ofMillis(getLong("peegeeq.database.statement-timeout-ms", 25000)))
             .shared(getBoolean("peegeeq.database.pool.shared", true))
             .build();
     }

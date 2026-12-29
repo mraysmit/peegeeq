@@ -12,6 +12,14 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 class PgPoolConfigTest {
 
     @Test
+    void rejectsLossyPoolDurations() {
+        var builder = new PgPoolConfig.Builder();
+        assertThrows(IllegalArgumentException.class, () -> builder.connectionTimeout(Duration.ofNanos(1)));
+        assertThrows(IllegalArgumentException.class, () -> builder.idleTimeout(Duration.ofMillis(2).plusNanos(1)));
+        assertThrows(IllegalArgumentException.class, () -> builder.connectionTimeout(Duration.ofDays(30)));
+    }
+
+    @Test
     void testConnectionTimeoutMustBePositive() {
         PgPoolConfig.Builder builder = new PgPoolConfig.Builder();
         assertThrows(IllegalArgumentException.class, () -> builder.connectionTimeout(Duration.ZERO));

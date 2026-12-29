@@ -29,6 +29,7 @@ import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
+import io.vertx.core.net.NetClientOptions;
 import io.vertx.pgclient.PgBuilder;
 import io.vertx.pgclient.PgConnection;
 import io.vertx.pgclient.PgConnectOptions;
@@ -75,8 +76,8 @@ public class PgConnectionManager {
 
     private final MeterRegistry meter;
 
-    private final Map<String, Pool> reactivePools = new ConcurrentHashMap<>();
-    private final Map<String, String> serviceSchemas = new ConcurrentHashMap<>();
+    private record ManagedPool(Pool pool, String schema, PgPoolConfig config) {}
+    private final Map<String, ManagedPool> reactivePools = new ConcurrentHashMap<>();
 
     private final Vertx vertx;
     private final NoticeHandlerConfig noticeConfig;
@@ -164,7 +165,6 @@ public class PgConnectionManager {
                 // The schema is always present: PgConnectionConfig requires it at build
                 // (PeeGeeQ has no default schema), so there is no fallback branch.
                 String normalized = normalizeSearchPath(connectionConfig.getSchema());
-                serviceSchemas.put(id, normalized);
                 logger.info("PgConnectionManager@{}: Service '{}' configured with search_path={}, host={}, db={}",
                            instanceId, id, normalized, connectionConfig.getHost(), connectionConfig.getDatabase());
                 logger.info("PgConnectionManager@{}: Service '{}' created reactive pool (maxSize={}, shared={})",
@@ -175,7 +175,7 @@ public class PgConnectionManager {
                         .register(meter)
                         .increment();
                 }
-                return pool;
+                return new ManagedPool(pool, normalized, poolConfig);
             } catch (Exception e) {
                 logger.error("Failed to create pool for {}: {}", id, e.getMessage());
                 // Note: do NOT call reactivePools.remove(id) here we are inside
@@ -189,7 +189,7 @@ public class PgConnectionManager {
                 }
                 throw e;
             }
-        });
+        }).pool();
     }
 
     /**
@@ -201,7 +201,7 @@ public class PgConnectionManager {
      */
     public Future<SqlConnection> getReactiveConnection(String serviceId) {
         String resolvedId = resolveServiceId(serviceId);
-        Pool pool = reactivePools.get(resolvedId);
+        Pool pool = getExistingPool(resolvedId);
         if (pool == null) {
             return Future.failedFuture(new IllegalStateException("No reactive pool found for service: " + resolvedId));
         }
@@ -220,7 +220,8 @@ public class PgConnectionManager {
      */
     public Pool getExistingPool(String serviceId) {
         String resolvedId = resolveServiceId(serviceId);
-        return reactivePools.get(resolvedId);
+        var service = reactivePools.get(resolvedId);
+        return service == null ? null : service.pool();
     }
 
     /**
@@ -235,7 +236,7 @@ public class PgConnectionManager {
      * @param serviceId The service ID, or null/blank for the default pool
      */
     public <T> Future<T> withConnection(String serviceId, Function<SqlConnection, Future<T>> operation) {
-        return withTransaction(serviceId, operation);
+        return managed(serviceId, operation, false);
     }
 
     /**
@@ -248,52 +249,53 @@ public class PgConnectionManager {
      * @param serviceId The service ID, or null/blank for the default pool
      */
     public <T> Future<T> withTransaction(String serviceId, Function<SqlConnection, Future<T>> operation) {
-        String resolvedId = resolveServiceId(serviceId);
-        Pool pool = reactivePools.get(resolvedId);
-        if (pool == null) {
-            return Future.failedFuture(new IllegalStateException("No reactive pool found for service: " + resolvedId));
+        return managed(serviceId, operation, true);
+    }
+
+    private <T> Future<T> managed(String serviceId, Function<SqlConnection, Future<T>> operation, boolean writer) {
+        String id = resolveServiceId(serviceId);
+        var service = reactivePools.get(id);
+        if (service == null) {
+            return Future.failedFuture(new IllegalStateException("No reactive pool found for service: " + id));
         }
-        return executeWithPoolCircuitBreaker(resolvedId, ignored -> pool.getConnection()
-            .compose(connection -> {
-                Future<T> result = Future.<Void>succeededFuture()
-                    .compose(v -> connection.begin())
-                    .compose(transaction -> executeOwnedTransaction(
-                        resolvedId, connection, transaction, operation));
-                return result.transform(outcome -> connection.close().compose(
-                    v -> outcome.succeeded()
-                        ? Future.succeededFuture(outcome.result())
-                        : Future.failedFuture(outcome.cause()),
-                    closeFailure -> {
-                        logger.warn("Failed to release transaction connection for service '{}'",
-                            resolvedId, closeFailure);
-                        if (outcome.failed()) {
-                            if (outcome.cause() != closeFailure) {
-                                outcome.cause().addSuppressed(closeFailure);
-                            }
-                            return Future.failedFuture(outcome.cause());
-                        }
-                        return Future.failedFuture(closeFailure);
-                    }));
-            }));
+        return executeWithPoolCircuitBreaker(id, writer, ignored -> {
+            var call = new PgOperation<T>(id, service.config(), writer);
+            return call.run(vertx, service.pool(), connection -> connection.begin()
+                .compose(tx -> executeOwnedTransaction(service, call, connection, tx, operation)))
+                .andThen(outcome -> {
+                    if (outcome.cause() instanceof PgCommitOutcomeUnknownException unknown) {
+                        logger.error("Commit outcome unknown for service '{}': the write may or may not be durable: {}",
+                            id, unknown.getMessage(), unknown);
+                    }
+                });
+        });
     }
 
     private <T> Future<T> executeOwnedTransaction(
-            String serviceId, SqlConnection connection, Transaction transaction,
+            ManagedPool service, PgOperation<T> call, SqlConnection connection, Transaction transaction,
             Function<SqlConnection, Future<T>> operation) {
-        return Future.<Void>succeededFuture()
+        return call.checkDeadline()
             .compose(v -> {
                 setupNoticeHandler(connection);
-                return applyTransactionSearchPath(serviceId, connection);
+                if (service.schema().isBlank()) {
+                    return Future.failedFuture(new IllegalStateException("No schema configured for service"));
+                }
+                return connection.preparedQuery("""
+                    SELECT set_config('search_path', $1, true), set_config('statement_timeout', $2, true)
+                    """).execute(Tuple.of(service.schema(), Long.toString(service.config().getStatementTimeout().toMillis())));
             })
             .compose(v -> connection.query("""
                 SELECT CASE WHEN pg_is_in_recovery() THEN NULL
-                            ELSE pg_current_xact_id()::text END AS transaction_id
+                            ELSE pg_current_xact_id()::text END AS transaction_id,
+                       pg_is_in_recovery() OR current_setting('transaction_read_only')::boolean AS read_only
                 """).execute())
             .compose(rows -> {
-                String transactionId = rows.iterator().next().getString("transaction_id");
-                return Future.<Void>succeededFuture()
+                var backend = rows.iterator().next();
+                String transactionId = backend.getString("transaction_id");
+                return call.checkBackend(backend.getBoolean("read_only"))
                     .compose(v -> Objects.requireNonNull(operation.apply(connection),
                         "Transaction operation returned null Future"))
+                    .compose(value -> call.checkDeadline().map(value))
                     .compose(value -> {
                         if (transaction.completion().isComplete()
                                 || connection.transaction() != transaction) {
@@ -315,73 +317,39 @@ public class PgConnectionManager {
                             });
                     });
             })
-            .compose(value -> commitOwnedTransaction(serviceId, connection, transaction, value), failure -> {
-                if (transaction.completion().isComplete()) {
+            .compose(value -> commitOwnedTransaction(call, connection, transaction, value), failure -> {
+                if (call.expired() || call.mustDiscard(failure) || transaction.completion().isComplete()) {
                     return Future.failedFuture(failure);
                 }
-                return transaction.rollback().transform(rollback -> {
-                    if (rollback.failed()) {
-                        logger.warn("Rollback failed for service '{}'", serviceId, rollback.cause());
-                        if (failure != rollback.cause()) {
-                            failure.addSuppressed(rollback.cause());
-                        }
-                    }
-                    return Future.failedFuture(failure);
-                });
+                return call.rollback(transaction::rollback, failure).mapEmpty();
             });
     }
 
     private <T> Future<T> commitOwnedTransaction(
-            String serviceId, SqlConnection connection, Transaction transaction, T value) {
+            PgOperation<T> call, SqlConnection connection, Transaction transaction, T value) {
         AtomicReference<PgNotice> commitWarning = new AtomicReference<>();
         setupNoticeHandler(connection, notice -> {
             if ("WARNING".equalsIgnoreCase(notice.getSeverity())) {
                 commitWarning.compareAndSet(null, notice);
             }
         });
-        return transaction.commit().compose(v -> {
+        return call.commit(transaction::commit).map(v -> {
             PgNotice warning = commitWarning.getAndSet(null);
             if (warning != null) {
-                // PostgreSQL can warn and acknowledge a locally committed, unreplicated write.
-                // Any commit warning denies a successful durability acknowledgement.
-                return commitOutcomeUnknown(serviceId, new PgCommitOutcomeUnknownException(
-                    new IllegalStateException("PostgreSQL warning during commit: " + warning.getMessage())));
+                // PostgreSQL can acknowledge a locally committed, unreplicated write with a warning.
+                throw new PgCommitOutcomeUnknownException(
+                    new IllegalStateException("PostgreSQL warning during commit: " + warning.getMessage()));
             }
-            return Future.succeededFuture(value);
-        }, failure -> commitOutcomeUnknown(serviceId, new PgCommitOutcomeUnknownException(failure)));
-    }
-
-    /**
-     * Reports a commit whose outcome is unknown and fails with it. The write may or may not be
-     * durable, so an operator must see it whatever the caller does with the failure (finding 10).
-     * The line is logged before the Future fails, so it precedes every handler of the caller.
-     */
-    private <T> Future<T> commitOutcomeUnknown(String serviceId, PgCommitOutcomeUnknownException unknown) {
-        logger.error("Commit outcome unknown for service '{}': the write may or may not be durable: {}",
-            serviceId, unknown.getMessage(), unknown);
-        return Future.failedFuture(unknown);
-    }
-
-    private Future<Void> applyTransactionSearchPath(
-            String serviceId, SqlConnection connection) {
-        String searchPath = serviceSchemas.get(serviceId);
-        if (searchPath == null || searchPath.isBlank()) {
-            return Future.failedFuture(
-                new IllegalStateException("No schema configured for service: " + serviceId));
-        }
-        return connection.preparedQuery(
-                "SELECT set_config('search_path', $1, true)")
-            .execute(Tuple.of(searchPath))
-            .mapEmpty();
+            return value;
+        });
     }
 
     /**
      * Brackets the complete pooled operation with one breaker named for the logical pool.
-     * Acquisition and the caller operation share one terminal signal, so both connection
-     * failures and operation failures contribute to the configured breaker policy.
+     * A read-only rejection on a deliberate read still proves the server was reachable.
      */
     private <T> Future<T> executeWithPoolCircuitBreaker(
-            String serviceId, Function<Void, Future<T>> pooledOperation) {
+            String serviceId, boolean writer, Function<Void, Future<T>> pooledOperation) {
         CircuitBreaker breaker = circuitBreakerManager == null
             ? null
             : circuitBreakerManager.getCircuitBreaker("db.pool." + serviceId);
@@ -404,11 +372,15 @@ public class PgConnectionManager {
             return Future.failedFuture(failure);
         }
 
-        return result
-            .onSuccess(value -> breaker.onSuccess(
-                System.nanoTime() - startNanos, TimeUnit.NANOSECONDS))
-            .onFailure(failure -> breaker.onError(
-                System.nanoTime() - startNanos, TimeUnit.NANOSECONDS, failure));
+        return result.andThen(outcome -> {
+            long duration = System.nanoTime() - startNanos;
+            if (outcome.succeeded() || (!writer && !(outcome.cause() instanceof PgCommitOutcomeUnknownException)
+                    && "25006".equals(PgOperation.sqlState(outcome.cause())))) {
+                breaker.onSuccess(duration, TimeUnit.NANOSECONDS);
+            } else {
+                breaker.onError(duration, TimeUnit.NANOSECONDS, outcome.cause());
+            }
+        });
     }
 
     /**
@@ -467,10 +439,12 @@ public class PgConnectionManager {
         PoolOptions poolOptions = new PoolOptions()
             .setMaxSize(poolConfig.getMaxSize())
             .setMaxWaitQueueSize(poolConfig.getMaxWaitQueueSize())
-            .setConnectionTimeout((int) poolConfig.getConnectionTimeout().toSeconds())
-            .setConnectionTimeoutUnit(java.util.concurrent.TimeUnit.SECONDS)
-            .setIdleTimeout((int) poolConfig.getIdleTimeout().toSeconds())
-            .setIdleTimeoutUnit(java.util.concurrent.TimeUnit.SECONDS)
+            .setConnectionTimeout(Math.toIntExact(poolConfig.getConnectionTimeout().toMillis()))
+            .setConnectionTimeoutUnit(TimeUnit.MILLISECONDS)
+            .setIdleTimeout(Math.toIntExact(poolConfig.getIdleTimeout().toMillis()))
+            .setIdleTimeoutUnit(TimeUnit.MILLISECONDS)
+            .setMaxLifetime(Math.toIntExact(poolConfig.getMaxLifetime().toMillis()))
+            .setMaxLifetimeUnit(TimeUnit.MILLISECONDS)
             .setShared(poolConfig.isShared())
             // Vert.x shared pools are keyed by (Vert.x instance, pool name). A shared pool with NO
             // name uses one default name, so every shared pool built on the same Vert.x collapses onto
@@ -481,10 +455,13 @@ public class PgConnectionManager {
             // so pools to distinct targets never collide, while genuine same-target callers still
             // share connections as intended.
             .setName("peegeeq-pool-" + connectionConfig.getHost() + ":" + connectionConfig.getPort()
-                    + "/" + connectionConfig.getDatabase() + "?search_path=" + normalized);
+                    + "/" + connectionConfig.getDatabase() + "?search_path=" + normalized
+                    + "&user=" + connectionConfig.getUsername() + "&ssl=" + connectionConfig.isSslEnabled()
+                    + "&pool=" + poolConfig);
 
         Pool pool = PgBuilder.pool()
             .with(poolOptions)
+            .with(new NetClientOptions().setConnectTimeout(poolOptions.getConnectionTimeout()))
             .connectingTo(connectOptions)
             .using(vertx)
             .build();
@@ -537,7 +514,7 @@ public class PgConnectionManager {
      */
     public Future<Boolean> checkHealth(String serviceId) {
         String resolvedId = resolveServiceId(serviceId);
-        Pool pool = reactivePools.get(resolvedId);
+        Pool pool = getExistingPool(resolvedId);
         if (pool == null) {
             return Future.succeededFuture(false);
         }
@@ -565,7 +542,7 @@ public class PgConnectionManager {
             return true; // No pools to check
         }
 
-        for (Pool pool : reactivePools.values()) {
+        for (ManagedPool pool : reactivePools.values()) {
             if (pool == null) {
                 return false;
             }
@@ -599,15 +576,14 @@ public class PgConnectionManager {
      * @return Future<Void> that completes when the pool is closed
      */
     public Future<Void> closePool(String serviceId) {
-        Pool pool = reactivePools.remove(serviceId);
-        serviceSchemas.remove(serviceId);
-        if (pool == null) {
+        ManagedPool service = reactivePools.remove(serviceId);
+        if (service == null) {
             logger.debug("No pool found for service: {}", serviceId);
             return Future.succeededFuture();
         }
 
         logger.debug("Closing reactive pool for service: {}", serviceId);
-        return pool.close()
+        return service.pool().close()
             .onSuccess(v -> {
                 logger.debug("Closed reactive pool for service: {}", serviceId);
                 if (meter != null) {
