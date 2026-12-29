@@ -47,6 +47,10 @@ public final class PgDeviceWatchdog implements PgWatchdog {
         this.timeoutFile = Objects.requireNonNull(timeoutFile, "timeoutFile");
     }
 
+    synchronized boolean active() {
+        return channel != null && channel.isOpen();
+    }
+
     @Override public Future<Duration> activate() {
         return blocking("activate", () -> {
             synchronized (this) {

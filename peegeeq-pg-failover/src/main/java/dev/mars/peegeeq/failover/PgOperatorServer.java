@@ -56,6 +56,22 @@ public final class PgOperatorServer {
                     error(request, 401, "Authentication required");
                     return;
                 }
+                if ("/writer".equals(request.path())) {
+                    if (request.method() != HttpMethod.GET) {
+                        request.response().putHeader("Allow", "GET");
+                        error(request, 405, "GET required");
+                        return;
+                    }
+                    Future.succeededFuture().compose(ignored -> Objects.requireNonNull(actions.writerStatus()))
+                        .map(answer -> Objects.requireNonNull(answer, "Missing writer observation"))
+                        .timeout(2, TimeUnit.SECONDS)
+                        .onSuccess(answer -> reply(request, 200, answer))
+                        .onFailure(cause -> {
+                            logger.warn("Writer check failed ({})", cause.getClass().getSimpleName());
+                            error(request, 503, "Writer unavailable");
+                        });
+                    return;
+                }
                 status.handle(request);
             });
             HttpServer edits = vertx.createHttpServer(options(identity).setTrustOptions(operators)

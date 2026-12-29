@@ -39,6 +39,7 @@ public final class PgNodeRuntime implements PgOperatorActions {
     private final PgSqlDurabilityControl durability;
     private final PgSqlPromotionControl promotion;
     private final PgDeviceWatchdog watchdog;
+    private final PgWriterObservation observation;
     private final Function<PgNodeConfig, PgLeaseCoordinator> leases;
     private final PgLeaseCoordinator reader;
     private final PgPrimaryElector observer;
@@ -75,6 +76,7 @@ public final class PgNodeRuntime implements PgOperatorActions {
         positions = new ConsulMemberPositions(vertx, config, consul, agent, token);
         records = new ConsulClusterConfiguration(vertx, config, consul, token);
         observer = new PgPrimaryElector(config, reader);
+        observation = new PgWriterObservation(config, mode, runner, prefix, durability, store, observer);
         standby = controls().config(config).elector(observer).store(store).build();
     }
 
@@ -98,6 +100,18 @@ public final class PgNodeRuntime implements PgOperatorActions {
 
     public int readPort() { return server.readPort(); }
     public int editPort() { return server.editPort(); }
+
+    @Override
+    public synchronized Future<JsonObject> writerStatus() {
+        PgSupervisorLoop loop = writer;
+        if (loop == null || !eligible(loop, loop.serving())) return Future.failedFuture(new PgOperatorServer.Conflict());
+        return observation.read(loop.serving(), record -> eligible(loop, record));
+    }
+
+    private synchronized boolean eligible(PgSupervisorLoop loop, PgControlRecord record) {
+        return closing == null && active == null && writer == loop && loop.ownsServing(record)
+            && (config.watchdogMode() != PgWatchdogMode.REQUIRED || watchdog.active());
+    }
 
     @Override
     public synchronized Future<JsonObject> execute(String path, JsonObject request) {

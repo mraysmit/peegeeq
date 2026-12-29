@@ -729,6 +729,49 @@ class PgStatusServerIntegrationTest {
             })).onFailure(context::failNow);
     }
 
+    @Test void writerStatusRequiresAuthenticationAndNeverReusesAnEarlierAnswer(VertxTestContext context) {
+        var tls = new PgTlsFixture(stateDirectory);
+        var answer = new JsonObject().put("nodeId", NODE);
+        var actions = new PgOperatorActions() {
+            int calls;
+            public Future<JsonObject> execute(String path, JsonObject body) {
+                return Future.failedFuture(new AssertionError("A read attempted an edit"));
+            }
+            public Future<JsonObject> writerStatus() {
+                return switch (++calls) {
+                    case 1 -> Future.succeededFuture(answer);
+                    case 2 -> throw new IllegalStateException("unavailable");
+                    case 3 -> Future.failedFuture(new IllegalStateException("unavailable"));
+                    case 4 -> null;
+                    case 5 -> Future.succeededFuture(null);
+                    case 6 -> io.vertx.core.Promise.<JsonObject>promise().future();
+                    default -> Future.succeededFuture(answer);
+                };
+            }
+        };
+        openRemote(tls, actions)
+            .compose(ignored -> reader.get(remote.readPort(), "127.0.0.1", "/writer").send())
+            .compose(unauthorized -> {
+                assertEquals(401, unauthorized.statusCode());
+                return reader.post(remote.readPort(), "127.0.0.1", "/writer")
+                    .bearerTokenAuthentication(tls.token).send();
+            }).compose(post -> {
+                assertEquals(405, post.statusCode());
+                Future<Void> reads = Future.succeededFuture();
+                for (int expected : List.of(200, 503, 503, 503, 503, 503, 200)) {
+                    reads = reads.compose(ignored -> reader.get(remote.readPort(), "127.0.0.1", "/writer")
+                        .timeout(5000).bearerTokenAuthentication(tls.token).send().map(reply -> {
+                            assertEquals(expected, reply.statusCode(), reply.bodyAsString());
+                            assertEquals("no-store", reply.getHeader("Cache-Control"));
+                            if (expected == 200) assertEquals(answer, reply.bodyAsJsonObject());
+                            else assertFalse(reply.bodyAsJsonObject().containsKey("nodeId"));
+                            return null;
+                        }));
+                }
+                return reads;
+            }).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
     @Test void remoteEditsRejectBadInputAndSurfaceFailedCommands(VertxTestContext context) {
         var tls = new PgTlsFixture(stateDirectory);
         openRemote(tls, (path, body) -> {

@@ -199,6 +199,11 @@ public final class PgSupervisorLoop {
         return serving;
     }
 
+    synchronized boolean ownsServing(PgControlRecord observed) {
+        return !stopping && !restarting && restoring == null && serving.equals(observed)
+            && !renewal.completion().isComplete() && elector.holds(observed);
+    }
+
     public synchronized Future<Void> scheduleRestart(PgRestartRequest request, Instant due) {
         if (stopping || !elector.holds(serving)) {
             var refusal = new PgLeaseProtocolException("Scheduling a restart requires a serving writer");
