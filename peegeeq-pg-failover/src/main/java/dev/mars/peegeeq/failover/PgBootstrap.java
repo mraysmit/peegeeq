@@ -10,7 +10,7 @@ import java.util.Objects;
 /**
  * First-start bootstrap of the initial writer, up to a guarded primary start with application
  * admission closed. The request file is the provisioning evidence. The order is: verify the
- * request; refuse a node with a stored grant or quarantine; refuse when a control record exists;
+ * request; require an accessible local store with no history; refuse when a control record exists;
  * write the cluster settings from this node's deployment timing, or accept equal ones (plan §9.34);
  * create the withdrawn initial intent through the conditional initial acquisition; start the
  * renewal loop; record the bootstrap receipt with the request as its immutable parameters; start
@@ -137,14 +137,10 @@ public final class PgBootstrap {
     }
 
     private Future<Void> requireNoLocalHistory() {
-        return store.quarantine().compose(quarantine -> {
-            if (quarantine.isPresent()) {
-                throw new PgBootstrapException("The node is quarantined: " + quarantine.orElseThrow().reason());
-            }
-            return store.grant();
-        }).map(grant -> {
-            if (grant.isPresent()) {
-                throw new PgBootstrapException("The node has a stored writer grant, so it has admitted a writer before");
+        return store.hasLocalHistory().map(found -> {
+            if (found) {
+                throw new PgBootstrapException("Local state records a previous or interrupted operation. "
+                    + "Reconcile the node before starting a new incarnation.");
             }
             return null;
         });

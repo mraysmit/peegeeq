@@ -113,7 +113,6 @@ peegeeq-pg-failover/src/main/java/dev/mars/peegeeq/failover/PgSqlPromotionContro
 peegeeq-pg-failover/src/main/java/dev/mars/peegeeq/failover/PgSqlPromotionControl.java,awaitPromoted,1
 peegeeq-pg-failover/src/main/java/dev/mars/peegeeq/failover/PgSqlPromotionControl.java,awaitStreaming,1
 peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/LocalCommandRunnerTest.java,interruptWaitingWorker,1
-peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgBootstrapIntegrationTest.java,waitForLeader,1
 peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgBootstrapServingIntegrationTest.java,awaitCommitWait,1
 peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgBootstrapServingIntegrationTest.java,awaitPeerGone,1
 peegeeq-pg-failover/src/test/java/dev/mars/peegeeq/failover/PgBootstrapServingIntegrationTest.java,awaitStale,1

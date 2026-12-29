@@ -1,11 +1,13 @@
 package dev.mars.peegeeq.failover;
 
+import dev.mars.peegeeq.api.async.AsyncLoop;
 import dev.mars.peegeeq.failover.consul.ConsulClusterConfiguration;
 import dev.mars.peegeeq.failover.consul.ConsulLeaseCoordinator;
 import dev.mars.peegeeq.failover.consul.ConsulMemberPositions;
 import dev.mars.peegeeq.test.categories.TestCategories;
 import dev.mars.peegeeq.test.containers.TestContainerImages;
 import dev.mars.peegeeq.test.logging.ExpectedErrorLog;
+import dev.mars.peegeeq.test.vertx.TestCleanup;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.core.file.FileSystemException;
@@ -24,6 +26,8 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
 import java.io.IOException;
@@ -31,12 +35,12 @@ import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.*;
-import dev.mars.peegeeq.test.vertx.TestCleanup;
 
 /**
  * First-start bootstrap up to the guarded primary start: a real coordinator, a real PostgreSQL
@@ -111,21 +115,16 @@ class PgBootstrapIntegrationTest {
     }
 
     @AfterEach void tearDown(VertxTestContext context) {
-        Future<Void> stopped = Future.succeededFuture();
-        for (PgRenewalLoop loop : loops) stopped = stopped.compose(ignored -> loop.stop());
-        stopped.compose(ignored -> POSTGRES.forceStop(runner, dataDirectory))
-            .transform(TestCleanup.cleanup(() -> {
-                Future<Void> closed = Future.succeededFuture();
-                for (PgPrimaryElector elector : electors) closed = closed.compose(ignored -> elector.close());
-                return closed;
-            })).transform(TestCleanup.cleanup(() -> Future.join(positionAdapters.stream()
-                .map(PgMemberPositions::close).toList()).mapEmpty()))
-            .transform(TestCleanup.cleanup(() -> Future.join(settingsAdapters.stream()
-                .map(PgClusterConfiguration::close).toList()).mapEmpty()))
-            .transform(TestCleanup.cleanup(() -> {
-                admin.close();
-                return Future.<Void>succeededFuture();
-            })).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+        TestCleanup.run(() -> Future.join(loops.stream().map(PgRenewalLoop::stop).toList()),
+                () -> dataDirectory == null ? Future.succeededFuture() : POSTGRES.forceStop(runner, dataDirectory),
+                () -> Future.join(positionAdapters.stream().map(PgMemberPositions::close).toList()),
+                () -> Future.join(electors.stream().map(PgPrimaryElector::close).toList()),
+                () -> Future.join(settingsAdapters.stream().map(PgClusterConfiguration::close).toList()),
+                () -> {
+                    if (admin != null) admin.close();
+                    return Future.succeededFuture();
+                })
+            .onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
     }
 
     @Test void aValidRequestStartsAWritablePrimaryWithAdmissionClosedUnderWithdrawnIntent(VertxTestContext context)
@@ -221,9 +220,11 @@ class PgBootstrapIntegrationTest {
                 .compose(ignored -> bootstrap(config, process).start(requestFile).transform(rerun -> {
                     assertTrue(rerun.failed(), "A rerun bootstrapped over its own earlier operation");
                     assertInstanceOf(PgBootstrapException.class, rerun.cause());
-                    assertTrue(rerun.cause().getMessage().contains("interrupted"), rerun.cause().getMessage());
+                    return readRecord();
+                })).compose(record -> {
+                    assertEquals(held, record, "The interrupted operation must remain unchanged");
                     return process.status();
-                })).compose(status -> {
+                }).compose(status -> {
                     assertEquals(PgProcessState.STOPPED, status);
                     return store.receipt(held.generation(), operationId, PgBootstrap.BOOTSTRAP, config.nodeId());
                 })).onSuccess(receipt -> context.verify(() -> {
@@ -263,6 +264,75 @@ class PgBootstrapIntegrationTest {
                 assertInstanceOf(PgBootstrapException.class, start.cause());
                 return assertNothingCreatedOrStarted();
             }).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    @Test
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgBootstrap",
+        message = "Bootstrap refused on node pg-node-1",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgBootstrapException.class)
+    void aFreshIncarnationCannotReplaceAnInterruptedBootstrap(VertxTestContext context) throws IOException {
+        writeRequest(request());
+        String previous = UUID.randomUUID().toString();
+        var prior = request().put("incarnation", "previous").put("operationId", previous);
+        store.begin(1, previous, PgBootstrap.BOOTSTRAP, config.nodeId(), prior).compose(receipt ->
+            refuseFreshStart().compose(ignored -> store.receipt(1, previous, PgBootstrap.BOOTSTRAP, config.nodeId()))
+                .map(found -> {
+                    assertEquals(receipt, found.orElseThrow());
+                    return null;
+                })).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"grant.json.tmp", "quarantine.json.tmp", "scheduled-restart.json.tmp", "scheduled-restart.json"})
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgBootstrap",
+        message = "Bootstrap refused on node pg-node-1",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgBootstrapException.class)
+    void anEmptyNamespaceCannotOverrideLocalState(String name, VertxTestContext context) throws IOException {
+        writeRequest(request());
+        String file = stateDirectory.resolve(name).toString();
+        Future<Void> recorded = name.equals("scheduled-restart.json")
+            ? store.scheduleRestart(new PgScheduledRestart(config.nodeId(), PgRestartRequest.now(), Instant.now(), 1))
+            : vertx.fileSystem().createFile(file);
+        recorded.compose(ignored -> vertx.fileSystem().readFile(file))
+            .compose(before -> refuseFreshStart().compose(ignored -> vertx.fileSystem().readFile(file)).map(after -> {
+                assertEquals(before, after, "Bootstrap changed " + name);
+                return null;
+            })).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    private Future<Void> refuseFreshStart() {
+        return bootstrap(config, process).start(requestFile).transform(start -> {
+            assertInstanceOf(PgBootstrapException.class, start.cause(), "Bootstrap accepted prior local history");
+            return assertNothingCreatedOrStarted();
+        });
+    }
+
+    @Test
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgLocalStateStore",
+        message = "Node-local storage failed",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = FileSystemException.class)
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgBootstrap",
+        message = "Bootstrap failed on node pg-node-1",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgLocalStateException.class)
+    void losingLocalStorageCannotEstablishAnEmptyHistory(VertxTestContext context) throws IOException {
+        writeRequest(request());
+        Path storage = Files.createDirectory(stateDirectory.resolve("storage"));
+        PgLocalStateStore.open(vertx, storage, config.nodeId()).compose(opened -> {
+            store = opened;
+            return vertx.fileSystem().move(storage.toString(), stateDirectory.resolve("offline").toString());
+        }).compose(ignored -> bootstrap(config, process).start(requestFile).transform(start -> {
+            var failure = assertInstanceOf(PgLocalStateException.class, start.cause());
+            assertInstanceOf(FileSystemException.class, failure.getCause());
+            return assertNothingCreatedOrStarted();
+        })).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
     }
 
     // ---------------------------------------------------------------- cluster settings (plan §9.34, contract 5)
@@ -465,10 +535,13 @@ class PgBootstrapIntegrationTest {
     }
 
     private Future<Void> waitForLeader(long deadline) {
-        return admin.getAbs(endpoint() + "/v1/status/leader").timeout(1000).send().compose(response -> {
-            if (response.statusCode() == 200 && response.bodyAsString().length() > 2) return Future.succeededFuture();
-            if (System.nanoTime() >= deadline) return Future.failedFuture(new AssertionError("Consul has no leader"));
-            return vertx.timer(100).compose(ignored -> waitForLeader(deadline));
-        });
+        return AsyncLoop.repeatWhile(() -> admin.getAbs(endpoint() + "/v1/status/leader").timeout(1000).send()
+            .compose(response -> {
+                if (response.statusCode() == 200 && response.bodyAsString().length() > 2) {
+                    return Future.succeededFuture(false);
+                }
+                if (System.nanoTime() >= deadline) return Future.failedFuture(new AssertionError("Consul has no leader"));
+                return vertx.timer(100).map(true);
+            }));
     }
 }
