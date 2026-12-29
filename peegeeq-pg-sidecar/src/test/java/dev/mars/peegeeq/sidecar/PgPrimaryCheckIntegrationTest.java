@@ -24,6 +24,7 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
 import java.util.concurrent.CountDownLatch;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Integration test for {@link PgPrimaryCheckVerticle}.
@@ -36,9 +37,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  *   <li>The endpoint returns HTTP 503 when PostgreSQL is unreachable.</li>
  * </ul>
  *
- * <p>Note: testing the replica case (pg_is_in_recovery() = true) requires a full
- * streaming replication setup. That scenario is covered by the HAProxy failover
- * integration test in peegeeq-db.
+ * <p>{@link PgPrimaryCheckReplicaIntegrationTest} covers a streaming standby.
  *
  * @author Mark Andrew Ray-Smith Cityline Ltd
  * @since 2026-05-10
@@ -85,7 +84,7 @@ class PgPrimaryCheckIntegrationTest {
     }
 
     @AfterEach
-    void tearDown(Vertx vertx, VertxTestContext ctx) {
+    void tearDown(VertxTestContext ctx) {
         if (webClient != null) {
             webClient.close();
         }
@@ -94,7 +93,7 @@ class PgPrimaryCheckIntegrationTest {
 
     @Test
     @DisplayName("GET /primary returns 200 for a standalone (non-replica) PostgreSQL node")
-    void primaryReturns200ForStandaloneNode(Vertx vertx, VertxTestContext ctx) {
+    void primaryReturns200ForStandaloneNode(VertxTestContext ctx) {
         webClient.get(SIDECAR_HTTP_PORT, "localhost", "/primary")
                 .send()
                 .onSuccess(response -> ctx.verify(() -> {
@@ -108,12 +107,13 @@ class PgPrimaryCheckIntegrationTest {
     }
 
     @Test
-    @DisplayName("GET /primary returns 404 for unknown paths")
-    void unknownPathReturns404(Vertx vertx, VertxTestContext ctx) {
+    @DisplayName("An unknown path returns an empty 404 response")
+    void unknownPathReturns404(VertxTestContext ctx) {
         webClient.get(SIDECAR_HTTP_PORT, "localhost", "/health")
                 .send()
                 .onSuccess(response -> ctx.verify(() -> {
                     assertEquals(404, response.statusCode());
+                    assertTrue(response.body() == null || response.body().length() == 0);
                     ctx.completeNow();
                 }))
                 .onFailure(ctx::failNow);
@@ -143,7 +143,7 @@ class PgPrimaryCheckIntegrationTest {
                     "Unreachable PostgreSQL should return HTTP 503");
             // Finding 8: the body separates an unreachable node from a replica, which also answers 503.
             String body = response.bodyAsString();
-            org.junit.jupiter.api.Assertions.assertTrue(body != null && body.startsWith("unavailable: "),
+            assertTrue(body != null && body.startsWith("unavailable: "),
                     "the body must say the check failed and why: " + body);
             ctx.completeNow();
         })).onFailure(ctx::failNow);
@@ -151,7 +151,7 @@ class PgPrimaryCheckIntegrationTest {
 
     @Test
     @DisplayName("Concurrent /primary requests (simulating HAProxy polling frequency) all return 200")
-    void concurrentRequestsAllReturn200(Vertx vertx, VertxTestContext ctx) {
+    void concurrentRequestsAllReturn200(VertxTestContext ctx) {
         int requestCount = 10;
         CountDownLatch checkpoint = ctx.checkpoint().asLatch(requestCount);
 
@@ -169,7 +169,7 @@ class PgPrimaryCheckIntegrationTest {
 
     @Test
     @DisplayName("GET / (root path) returns 404")
-    void rootPathReturns404(Vertx vertx, VertxTestContext ctx) {
+    void rootPathReturns404(VertxTestContext ctx) {
         webClient.get(SIDECAR_HTTP_PORT, "localhost", "/")
                 .send()
                 .onSuccess(response -> ctx.verify(() -> {
@@ -181,7 +181,7 @@ class PgPrimaryCheckIntegrationTest {
 
     @Test
     @DisplayName("GET /replica returns 404  only /primary is a recognised path")
-    void replicaPathReturns404(Vertx vertx, VertxTestContext ctx) {
+    void replicaPathReturns404(VertxTestContext ctx) {
         webClient.get(SIDECAR_HTTP_PORT, "localhost", "/replica")
                 .send()
                 .onSuccess(response -> ctx.verify(() -> {
@@ -193,7 +193,7 @@ class PgPrimaryCheckIntegrationTest {
 
     @Test
     @DisplayName("GET /patroni returns 404  sidecar does not expose Patroni-compatible paths")
-    void patroniPathReturns404(Vertx vertx, VertxTestContext ctx) {
+    void patroniPathReturns404(VertxTestContext ctx) {
         webClient.get(SIDECAR_HTTP_PORT, "localhost", "/patroni")
                 .send()
                 .onSuccess(response -> ctx.verify(() -> {

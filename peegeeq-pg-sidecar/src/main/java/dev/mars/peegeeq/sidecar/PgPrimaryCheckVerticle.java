@@ -68,7 +68,8 @@ public class PgPrimaryCheckVerticle extends AbstractVerticle {
                     if ("/primary".equals(req.path())) {
                         handlePrimaryCheck(req.response());
                     } else {
-                        req.response().setStatusCode(404).end();
+                        req.response().setStatusCode(404).end()
+                                .onFailure(PgPrimaryCheckVerticle::deliveryFailed);
                     }
                 })
                 .listen(httpPort)
@@ -107,7 +108,11 @@ public class PgPrimaryCheckVerticle extends AbstractVerticle {
         response.setStatusCode(statusCode)
                 .putHeader("content-type", "text/plain")
                 .end(body)
-                .onFailure(err -> logger.debug("Primary check response not delivered: {}", err.getMessage()));
+                .onFailure(PgPrimaryCheckVerticle::deliveryFailed);
+    }
+
+    private static void deliveryFailed(Throwable failure) {
+        logger.debug("Primary check response not delivered", failure);
     }
 
     @Override

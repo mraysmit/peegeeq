@@ -1,10 +1,14 @@
 package dev.mars.peegeeq.sidecar;
 
+import dev.mars.peegeeq.api.lifecycle.CloseSteps;
 import io.vertx.core.DeploymentOptions;
+import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.core.json.JsonObject;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import java.util.function.Supplier;
 
 /**
  * Standalone launcher for {@link PgPrimaryCheckVerticle}.
@@ -28,6 +32,12 @@ public class PgPrimaryCheckMain {
 
     private static final Logger logger = LoggerFactory.getLogger(PgPrimaryCheckMain.class);
 
+    static Future<Void> closeAfterFailure(Throwable startup, Supplier<Future<Void>> close) {
+        return CloseSteps.after(Future.failedFuture(startup), logger)
+                .then("Vert.x", close)
+                .result();
+    }
+
     public static void main(String[] args) {
         JsonObject config = new JsonObject()
                 .put("pg.host",     System.getProperty("pg.host", "localhost"))
@@ -47,10 +57,10 @@ public class PgPrimaryCheckMain {
         vertx.deployVerticle(
                 new PgPrimaryCheckVerticle(),
                 new DeploymentOptions().setConfig(config)
-        ).onFailure(err -> {
-            logger.error("Failed to start PgPrimaryCheckVerticle", err);
-            vertx.close();
-            System.exit(1);
-        });
+        ).onFailure(failure -> closeAfterFailure(failure, vertx::close)
+                .onFailure(cause -> {
+                    logger.error("Failed to start PgPrimaryCheckVerticle", cause);
+                    System.exit(1);
+                }));
     }
 }
