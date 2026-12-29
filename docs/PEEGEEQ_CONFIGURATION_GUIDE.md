@@ -205,7 +205,53 @@ The proxy host and port are optional and resolve independently. A blank proxy ho
 `peegeeq.database.host`; a blank proxy port inherits `peegeeq.database.port`. When either proxy
 value is nonblank, the resulting effective `PgConnectionConfig` is shared by the Vert.x pool
 and `PgDatabaseService.getConnectOptions()`, so long-lived LISTEN/NOTIFY connections use the
-same endpoint as ordinary database operations.
+same endpoint as ordinary database operations by default.
+
+#### Dedicated LISTEN sessions
+
+`PgListenOptions` reads the following keys under `peegeeq.database.` for native consumers,
+queue tails and bitemporal subscriptions. Set both `listen.host` and `listen.port` to route
+the dedicated connection through a session pool or directly to the writer proxy. Leave
+both blank to inherit the effective database endpoint. Transaction pooling cannot keep
+a LISTEN registration attached to one client.
+
+| Setting | Default in milliseconds | Scope |
+| --- | ---: | --- |
+| `listen.connect-timeout-ms` | 5000 | Open the dedicated connection |
+| `listen.initialization-timeout-ms` | 10000 | Connect, check the writer and acknowledge channels |
+| `listen.probe-interval-ms` | 5000 | Periodic writer checks while ready |
+| `listen.probe-timeout-ms` | 1000 | One SQL and HTTPS check combined |
+| `listen.catch-up-timeout-ms` | 30000 | One finite startup or reconnect pass and final writer check |
+| `listen.replay-poll-interval-ms` | 1000 | Durable bitemporal reconciliation |
+| `listen.reconnect-max-delay-ms` | 5000 | Maximum delay between attempts |
+
+Use positive whole milliseconds. The connect timeout must fit inside initialization.
+Keep probe timeout below probe interval and replay interval below catch-up timeout.
+Retries start at one second and double to the cap. Each wait uses 80–100% of its
+capped value. Only successful initialization resets the delay.
+
+For supervised profiles A and B, set all five required writer settings. Profile C
+requires an equivalent provider. Omit the entire eligibility group only for standalone
+operation. Standalone sessions check PostgreSQL recovery and read-only status without
+checking supervisor authority.
+
+| Setting | Deployment value |
+| --- | --- |
+| `eligibility.url` | HTTPS URL ending in the exact path `/writer` |
+| `eligibility.auth-reference` | Local path to a file containing the read-only bearer token |
+| `eligibility.cluster-id` | Expected cluster identifier |
+| `eligibility.incarnation` | Expected cluster incarnation |
+| `eligibility.profile` | `A`, `B` or `C` |
+| `eligibility.trust-file` | Optional PEM trust file. The default uses platform trust. |
+
+Set PostgreSQL `peegeeq.node_id` on each node from its local configuration. Restore that
+node's own value after rewind or rebuild. The SQL identity must match the authenticated
+response. Keep node-control and coordinator credentials out of the client.
+
+Native recovery waits for capacity and one confirmed claim batch. Backlog can remain.
+Durable bitemporal recovery uses the existing lease and committed cursor through a
+finite writer barrier. A lost acknowledgement can cause redelivery. Use stable event
+IDs for idempotency. Non-durable notifications can be lost during disconnection.
 
 ### Queue and background work
 

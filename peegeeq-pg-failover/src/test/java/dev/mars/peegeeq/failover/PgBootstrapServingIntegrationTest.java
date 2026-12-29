@@ -146,13 +146,16 @@ class PgBootstrapServingIntegrationTest {
         var observation = new PgWriterObservation(config, PgFailoverMode.MANUAL, runner, writer.prefix(),
             control, store, observer());
         tls.create(runner).compose(v -> tls.writeSecrets(vertx))
-            .compose(v -> writer.exec(runner, "sh", "-c", "echo \"peegeeq.node_id = '" + WRITER
-                + "'\" >> " + NODES.dataDirectory() + "/postgresql.conf"))
+            .compose(v -> writer.exec(runner, "sh", "-c", "printf 'peegeeq.node_id = \\047" + WRITER
+                + "\\047\\n' >> " + NODES.dataDirectory() + "/postgresql.conf"))
             .compose(appended -> {
                 assertEquals(0, appended.exitCode(), appended.output());
                 return started(bootstrap(control, gate));
             }).compose(start -> start.bootstrap.serve(start.held, PgFailoverMode.MANUAL))
-            .compose(serving -> {
+            .compose(serving -> writer.sql(runner, "show peegeeq.node_id").map(setting -> {
+                assertEquals(WRITER, setting.output().strip());
+                return serving;
+            })).compose(serving -> {
                 var actions = new PgOperatorActions() {
                     public Future<JsonObject> execute(String path, JsonObject body) {
                         return Future.failedFuture(new AssertionError("An observation called a command"));

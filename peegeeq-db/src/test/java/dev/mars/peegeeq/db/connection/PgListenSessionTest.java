@@ -54,6 +54,19 @@ class PgListenSessionTest {
             })));
     }
 
+    @Test void dedicatedEndpointDoesNotChangeThePoolEndpoint() {
+        var original = new io.vertx.pgclient.PgConnectOptions().setHost("pool").setPort(6432);
+        var settings = options("listen.host", "writer", "listen.port", "5432");
+        var dedicated = settings.endpoint(original);
+        assertEquals("writer", dedicated.getHost());
+        assertEquals(5432, dedicated.getPort());
+        assertEquals("pool", original.getHost());
+        assertEquals(6432, original.getPort());
+        assertEquals("pool", options().endpoint(original).getHost());
+        assertThrows(IllegalArgumentException.class, () -> options("listen.host", "writer"));
+        assertThrows(IllegalArgumentException.class, () -> options("listen.port", "5432"));
+    }
+
     @Test void deadlinesAndBackoff() {
         assertThrows(IllegalArgumentException.class, () -> options("listen.probe-timeout-ms","5000"));
         assertThrows(IllegalArgumentException.class, () -> options("listen.connect-timeout-ms","10001"));
