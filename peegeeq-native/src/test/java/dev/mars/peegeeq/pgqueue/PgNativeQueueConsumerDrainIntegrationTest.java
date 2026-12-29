@@ -2,6 +2,7 @@ package dev.mars.peegeeq.pgqueue;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.mars.peegeeq.db.PeeGeeQManager;
+import dev.mars.peegeeq.db.connection.PgCommitOutcomeUnknownException;
 import dev.mars.peegeeq.db.config.PeeGeeQConfiguration;
 import dev.mars.peegeeq.db.provider.PgDatabaseService;
 import dev.mars.peegeeq.test.PostgreSQLTestConstants;
@@ -86,6 +87,80 @@ class PgNativeQueueConsumerDrainIntegrationTest {
     private static ConsumerConfig listenOnly() {
         return ConsumerConfig.builder().mode(ConsumerMode.LISTEN_NOTIFY_ONLY)
                 .consumerThreads(1).batchSize(1).build();
+    }
+
+    private Future<Void> enqueue(String topic) {
+        return adapter.getPool().preparedQuery("""
+            INSERT INTO queue_messages (topic, payload, headers, status, created_at, visible_at, priority)
+            VALUES ($1, '{"value":"pending"}', '{}', 'AVAILABLE', now(), now(), 5)
+            """).execute(Tuple.of(topic)).mapEmpty();
+    }
+
+    @Test
+    @ExpectedErrorLog(logger = LOGGER, message = "Error processing messages for topic missing-outcome: ",
+        messageMatch = ExpectedErrorLog.MessageMatch.PREFIX,
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS, throwableType = IllegalStateException.class)
+    void missingDispatcherOutcomeFailsRecovery(VertxTestContext context) {
+        String topic = "missing-outcome";
+        consumer = new PgNativeQueueConsumer<>(adapter, new ObjectMapper(), topic, String.class,
+            null, configuration, listenOnly());
+        enqueue(topic).compose(v -> consumer.subscribeGroup("group", message -> Future.succeededFuture(null)))
+            .onComplete(context.failing(error -> context.verify(() -> {
+                assertInstanceOf(IllegalStateException.class, error);
+                assertTrue(error.getMessage().contains("no delivery outcome"));
+                assertFalse(consumer.hasActiveListenConnection());
+                context.completeNow();
+            })));
+    }
+
+    @Test
+    @ExpectedErrorLog(logger = LOGGER, message = "Error processing messages for topic uncertain-1: ",
+        messageMatch = ExpectedErrorLog.MessageMatch.PREFIX,
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS, throwableType = PgCommitOutcomeUnknownException.class)
+    void uncertainClaimCannotStartDelivery(VertxTestContext context) {
+        uncertainCommit(1, context);
+    }
+
+    @Test
+    @ExpectedErrorLog(logger = LOGGER, message = "Error processing messages for topic uncertain-2: ",
+        messageMatch = ExpectedErrorLog.MessageMatch.PREFIX,
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS, throwableType = PgCommitOutcomeUnknownException.class)
+    @ExpectedErrorLog(logger = LOGGER, message = "Failed to delete message ",
+        messageMatch = ExpectedErrorLog.MessageMatch.PREFIX,
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS, throwableType = PgCommitOutcomeUnknownException.class)
+    void uncertainDeletionCannotConfirmRecovery(VertxTestContext context) {
+        uncertainCommit(2, context);
+    }
+
+    private void uncertainCommit(int loseReply, VertxTestContext context) {
+        String topic = "uncertain-" + loseReply;
+        var transactions = new AtomicInteger();
+        var deliveries = new AtomicInteger();
+        var unknown = new PgCommitOutcomeUnknownException(new IllegalStateException("lost commit reply"));
+        var intercepted = new VertxPoolAdapter(adapter.getVertx(), adapter.getPool(), new PgDatabaseService(manager)) {
+            @Override
+            <U> Future<U> transaction(java.util.function.Function<SqlConnection, Future<U>> operation) {
+                int ordinal = transactions.incrementAndGet();
+                return super.transaction(operation).compose(result ->
+                    ordinal == loseReply ? Future.failedFuture(unknown) : Future.succeededFuture(result));
+            }
+        };
+        consumer = new PgNativeQueueConsumer<>(intercepted, new ObjectMapper(), topic, String.class,
+            null, configuration, listenOnly());
+        enqueue(topic).compose(v -> consumer.subscribe(message -> {
+            deliveries.incrementAndGet();
+            return Future.succeededFuture();
+        })).transform(outcome -> {
+            assertSame(unknown, outcome.cause());
+            assertFalse(consumer.hasActiveListenConnection());
+            assertEquals(loseReply, transactions.intValue());
+            assertEquals(loseReply - 1, deliveries.intValue());
+            return adapter.getPool().preparedQuery("SELECT status FROM queue_messages WHERE topic=$1").execute(Tuple.of(topic));
+        }).onSuccess(rows -> context.verify(() -> {
+            assertEquals(2 - loseReply, rows.size());
+            if (loseReply == 1) assertEquals("LOCKED", rows.iterator().next().getString("status"));
+            context.completeNow();
+        })).onFailure(context::failNow);
     }
 
     @Test
