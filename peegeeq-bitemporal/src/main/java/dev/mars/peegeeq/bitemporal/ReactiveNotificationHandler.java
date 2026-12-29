@@ -324,7 +324,11 @@ public class ReactiveNotificationHandler<T> {
      * @return Future that completes when the handler is started
      */
     public synchronized Future<Void> start() {
-        if (stopping != null && !stopping.isComplete()) return stopping.compose(v -> start());
+        if (stopping != null && !stopping.isComplete()) return stopping.compose(v -> startSession());
+        return startSession();
+    }
+
+    private synchronized Future<Void> startSession() {
         if (session == null) {
             shutdown = false;
             session = new PgListenSession(vertx, settings, this::connectReactive, (connection, attempt) -> {

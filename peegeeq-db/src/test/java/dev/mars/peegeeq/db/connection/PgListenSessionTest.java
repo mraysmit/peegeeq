@@ -33,6 +33,25 @@ class PgListenSessionTest {
         assertThrows(IllegalArgumentException.class, () -> options(name, "0"));
     }
 
+    @Test void shutdownObservesAnOutstandingConnect(Vertx vertx, VertxTestContext context) {
+        var pending = Promise.<io.vertx.pgclient.PgConnection>promise();
+        var session = new PgListenSession(vertx, options(), pending::future,
+            (connection, owner) -> Future.failedFuture(new AssertionError("Unexpected LISTEN")),
+            owner -> Future.failedFuture(new AssertionError("Unexpected replay")), () -> {});
+        var start = session.start();
+        var stop = session.close();
+        boolean returnedEarly = stop.isComplete();
+        var error = new IllegalStateException("Connect cancelled");
+        pending.fail(error);
+        stop.compose(v -> start).onComplete(context.failing(failure -> context.verify(() -> {
+            assertSame(error, failure);
+            assertFalse(returnedEarly, "Shutdown returned before the connector settled");
+            assertFalse(session.ready());
+            assertFalse(session.reconnecting());
+            context.completeNow();
+        })));
+    }
+
     @Test void retriesContinuePastFiveAndStopOnClose(Vertx vertx, VertxTestContext context) {
         var calls = new java.util.concurrent.atomic.AtomicInteger();
         var seventh = Promise.<Void>promise();

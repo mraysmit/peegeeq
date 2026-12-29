@@ -140,7 +140,8 @@ public class BiTemporalEventStoreFactory implements EventStoreFactory {
             throw new IllegalStateException("Start the PeeGeeQ manager before creating a subscription service");
         }
         var service = new DurableBiTemporalSubscriptionCoordinator(peeGeeQManager.getPool(),
-            peeGeeQManager.getConfiguration().getDatabaseConfig().getSchema(), this, vertx);
+            peeGeeQManager.getConfiguration().getDatabaseConfig().getSchema(), this, vertx,
+            mutation -> peeGeeQManager.getClientFactory().getConnectionManager().withTransaction(null, mutation));
         peeGeeQManager.registerCloseHook(new dev.mars.peegeeq.api.lifecycle.PeeGeeQCloseHook() {
             @Override
             public String name() { return "durable-bitemporal-subscriptions"; }

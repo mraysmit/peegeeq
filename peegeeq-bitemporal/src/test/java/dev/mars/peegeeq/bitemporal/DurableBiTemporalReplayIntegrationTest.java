@@ -100,6 +100,48 @@ class DurableBiTemporalReplayIntegrationTest {
             .map(rows -> rows.iterator().next().getLong("id"));
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"throw", "reject", "null", "lostReply"})
+    void uncertainCursorCommitReloadsConfirmedProgress(String mode, Vertx vertx, VertxTestContext context) {
+        var unknown = new dev.mars.peegeeq.db.connection.PgCommitOutcomeUnknownException(
+            new IllegalStateException("Lost cursor commit reply"));
+        var calls = new AtomicInteger();
+        var ids = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        var factory = new BiTemporalEventStoreFactory(vertx, manager);
+        competitor = new DurableBiTemporalSubscriptionCoordinator(manager.getPool(), schema, factory, vertx, mutation -> {
+            calls.incrementAndGet();
+            return switch (mode) {
+                case "throw" -> throw unknown;
+                case "reject" -> Future.failedFuture(unknown);
+                case "null" -> null;
+                default -> manager.getClientFactory().getConnectionManager().withTransaction(null, mutation)
+                    .compose(committed -> Future.failedFuture(unknown));
+            };
+        });
+        append("order.created", "first", "a").compose(last ->
+            competitor.subscribe(TABLE, "orders", "billing", null, null, String.class, message -> {
+                ids.add(message.getPayload().getEventId());
+                return Future.succeededFuture();
+            }, liveOptions()).transform(started -> {
+                if (mode.equals("null")) assertInstanceOf(NullPointerException.class, started.cause());
+                else assertSame(unknown, started.cause());
+                assertEquals(1, calls.intValue());
+                assertFalse(competitor.isReady(TABLE, "orders", "billing"));
+                return service.getCurrentCursor(key());
+            }).compose(cursor -> {
+                assertEquals(mode.equals("lostReply") ? last : 0L, cursor);
+                return service.catchUp(TABLE, "orders", "billing", String.class, message -> {
+                    ids.add(message.getPayload().getEventId());
+                    return Future.succeededFuture();
+                }, 1);
+            }).compose(v -> service.getCurrentCursor(key())).map(cursor -> {
+                assertEquals(last, cursor);
+                assertEquals(mode.equals("lostReply") ? 1 : 2, ids.size());
+                assertEquals(ids.getFirst(), ids.getLast());
+                return cursor;
+            })).onComplete(context.succeeding(v -> context.completeNow()));
+    }
+
     @Test
     void occupiedReplayLeaseCannotConfirmStartup(VertxTestContext context) {
         register(null, null).compose(v -> manager.getPool().query("UPDATE " + schema
@@ -115,18 +157,59 @@ class DurableBiTemporalReplayIntegrationTest {
     }
 
     @Test
-    void lateHandlerCannotAdvanceCursorAfterStartupDeadline(Vertx vertx, VertxTestContext context) {
+    void blockedWriterBarrierDoesNotConfirmEmptyHistory(Vertx vertx, VertxTestContext context) {
+        Promise<Void> inserted = Promise.promise();
+        releaseWriter = Promise.promise();
+        register(null, null).compose(v -> startWithShortDeadline(vertx)).compose(v -> {
+            writer = manager.getPool().withTransaction(connection -> store.appendBuilder()
+                .eventType("order.created").payload("low").validTime(Instant.now())
+                .inTransaction(connection).execute().compose(event -> {
+                    inserted.complete();
+                    return releaseWriter.future();
+                })).onFailure(inserted::tryFail);
+            return inserted.future();
+        }).compose(v -> competitor.subscribe(TABLE, "orders", "billing", null, null, String.class,
+            message -> Future.failedFuture(new AssertionError("Uncommitted event was visible")), liveOptions()))
+            .transform(started -> {
+                assertTrue(started.cause() instanceof java.util.concurrent.TimeoutException
+                    || started.cause() instanceof io.vertx.pgclient.PgException pg && "55P03".equals(pg.getSqlState()),
+                    () -> "Expected a bounded writer lock failure, got " + started.cause());
+                assertFalse(competitor.isReady(TABLE, "orders", "billing"));
+                return service.getCurrentCursor(key());
+            }).compose(cursor -> {
+                assertEquals(0L, cursor);
+                releaseWriter.complete();
+                return writer;
+            }).compose(v -> service.subscribe(TABLE, "orders", "billing", null, null, String.class, message -> {
+                assertEquals("low", message.getPayload().getPayload());
+                return Future.succeededFuture();
+            }, liveOptions())).compose(v -> service.getCurrentCursor(key()))
+            .onSuccess(cursor -> context.verify(() -> {
+                assertTrue(cursor > 0);
+                assertTrue(service.isReady(TABLE, "orders", "billing"));
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    private Future<Void> startWithShortDeadline(Vertx vertx) {
         otherManager = new PeeGeeQManager(new PeeGeeQConfiguration("default", PeeGeeQTestConfig.builder()
             .from(postgres).schema(schema).property("peegeeq.health.enabled", "false")
             .property("peegeeq.metrics.enabled", "false")
             .property("peegeeq.database.listen.catch-up-timeout-ms", "800")
-            .property("peegeeq.database.listen.replay-poll-interval-ms", "100").build()));
+            .property("peegeeq.database.listen.replay-poll-interval-ms", "100")
+            .property("peegeeq.queue.dead-consumer-detection.enabled", "false")
+            .property("peegeeq.queue.consumer-group-retry.enabled", "false").build()));
+        return otherManager.start().map(v -> {
+            competitor = new BiTemporalEventStoreFactory(vertx, otherManager).createBiTemporalSubscriptionService();
+            return null;
+        });
+    }
+
+    @Test
+    void lateHandlerCannotAdvanceCursorAfterStartupDeadline(Vertx vertx, VertxTestContext context) {
         Promise<Void> handler = Promise.promise();
         Promise<Void> entered = Promise.promise();
-        otherManager.start().compose(v -> {
-            competitor = new BiTemporalEventStoreFactory(vertx, otherManager).createBiTemporalSubscriptionService();
-            return append("order.created", "late", "a");
-        }).compose(last -> {
+        startWithShortDeadline(vertx).compose(v -> append("order.created", "late", "a")).compose(last -> {
             Future<Void> startup = competitor.subscribe(TABLE, "orders", "billing", null, null, String.class,
                 message -> {
                     entered.tryComplete();

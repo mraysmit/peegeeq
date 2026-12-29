@@ -45,6 +45,12 @@ import java.util.function.Function;
  */
 public final class DurableBiTemporalSubscriptionCoordinator implements BiTemporalSubscriptionService,
         DurableSubscriptionCoordinator<DurableBiTemporalSubscriptionCoordinator.SubscriptionKey> {
+    @FunctionalInterface
+    interface CursorTransaction {
+        Future<Void> commit(Function<SqlConnection, Future<Void>> mutation);
+    }
+
+    private final CursorTransaction cursorTransaction;
     private final Pool pool;
     private final String schema;
     private final String subscriptions;
@@ -168,7 +174,9 @@ public final class DurableBiTemporalSubscriptionCoordinator implements BiTempora
         Tuple parameters() { return Tuple.of(tableName, subscriptionName, consumerGroup); }
     }
 
-    DurableBiTemporalSubscriptionCoordinator(Pool pool, String schema, EventStoreFactory eventStoreFactory, Vertx vertx) {
+    DurableBiTemporalSubscriptionCoordinator(Pool pool, String schema, EventStoreFactory eventStoreFactory,
+                                             Vertx vertx, CursorTransaction cursorTransaction) {
+        this.cursorTransaction = Objects.requireNonNull(cursorTransaction, "Cursor transaction is required");
         this.pool = Objects.requireNonNull(pool, "Pool is required");
         this.vertx = Objects.requireNonNull(vertx, "Vertx is required");
         this.eventStoreFactory = Objects.requireNonNull(eventStoreFactory, "Event store factory is required");
@@ -309,8 +317,12 @@ public final class DurableBiTemporalSubscriptionCoordinator implements BiTempora
                                         key.consumerGroup(), event.getTransactionTime())), "Handler returned a null Future"));
                                 });
                             }
-                            return delivered.compose(ignored -> pool.withTransaction(connection ->
-                                writeCursor(connection, key, row.getLong("id"), false, lease, pass)));
+                            return delivered.compose(ignored -> {
+                                pass.remaining();
+                                return Objects.requireNonNull(cursorTransaction.commit(connection ->
+                                    writeCursor(connection, key, row.getLong("id"), false, lease, pass)),
+                                    "Missing cursor commit Future");
+                            });
                         });
                     }
                     return batch.map(v -> rows.size() == batchSize);

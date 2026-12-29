@@ -125,7 +125,7 @@ final class PgNativeQueueObserver<T> {
                 highWaterId = id;
                 seeded = true;
                 return null;
-            }), this::drain);
+            }), () -> vertx.runOnContext(v -> drain()));
         return session.start();
     }
 

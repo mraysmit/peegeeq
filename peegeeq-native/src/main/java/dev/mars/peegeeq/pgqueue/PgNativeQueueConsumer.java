@@ -178,8 +178,7 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
 
     // --- LISTEN lifecycle state accessors ---
     // Read-only views of the consumer's native LISTEN/close lifecycle so shutdown and
-    // regression tests can observe it through a real API instead of reflection. The
-    // underlying state is set by subscribe()/stopListening()/scheduleListenReconnect()/close().
+    // regression tests can observe it through a real API instead of reflection.
 
     /** @return true after the current LISTEN connection has completed recovery. */
     public boolean hasActiveListenConnection() {
@@ -449,7 +448,8 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
     }
 
     final void processAvailableMessages() {
-        if (listening != null && !hasActiveListenConnection()) {
+        if ((consumerConfig == null || consumerConfig.getMode() != ConsumerMode.POLLING_ONLY)
+                    && !hasActiveListenConnection()) {
             drainRequested.set(true);
             if (!hasActiveListenConnection() || !drainRequested.compareAndSet(true, false)) return;
         }

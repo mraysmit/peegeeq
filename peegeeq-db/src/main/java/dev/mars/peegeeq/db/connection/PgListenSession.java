@@ -20,7 +20,7 @@ public final class PgListenSession {
         private PgWriterProbe.Writer identity;
         private volatile long deadline;
         private long timer = -1;
-        private boolean probing;
+        private Future<Void> probeInFlight = Future.succeededFuture();
 
         public boolean current() {
             return attempt == this && !closed && (deadline == 0 || System.nanoTime() - deadline < 0);
@@ -131,14 +131,11 @@ public final class PgListenSession {
     }
 
     private synchronized void check(Attempt owner) {
-        if (!owner.current() || owner.probing) return;
-        owner.probing = true;
-        Future.succeededFuture().compose(done -> verify(owner)).onComplete(outcome -> {
-            synchronized (this) {
-                owner.probing = false;
-                if (outcome.failed()) retire(owner, outcome.cause());
-            }
-        });
+        if (!owner.current() || !owner.probeInFlight.isComplete()) return;
+        owner.probeInFlight = Future.succeededFuture().compose(done -> verify(owner))
+            .andThen(result -> {
+                if (result.failed()) retire(owner, result.cause());
+            });
     }
 
     private synchronized void retire(Attempt owner, Throwable cause) {
@@ -150,9 +147,10 @@ public final class PgListenSession {
         failures = Math.min(22, failures + 1);
         logger.warn("LISTEN session retired. Retrying in {} ms", delay, cause);
         if (owner.connection != null) {
-            cleanup = Future.succeededFuture().compose(done -> owner.connection.close())
+            Future<Void> retired = Future.succeededFuture().compose(done -> owner.connection.close())
                 .timeout(settings.connect(), TimeUnit.MILLISECONDS)
                 .onFailure(error -> logger.warn("Retired LISTEN close failed", error));
+            cleanup = cleanup.succeeded() ? retired : Future.join(cleanup, retired).mapEmpty();
         }
         reconnect = vertx.setTimer(delay, timer -> {
             synchronized (this) {
@@ -183,7 +181,15 @@ public final class PgListenSession {
         if (owner != null && owner.timer != -1) vertx.cancelTimer(owner.timer);
         Future<Void> stopped = owner == null || owner.connection == null ? cleanup
             : Future.join(cleanup, Future.succeededFuture().compose(v -> shutdown.apply(owner.connection))).mapEmpty();
-        closing = CloseSteps.after(stopped, logger).then("writer status client", probe::close).result();
+        // Start and probe failures belong to their own callers. Observe their bounded
+        // completion before releasing the HTTP client, preserving all cleanup failures.
+        Future<Void> observed = owner == null || starting == null ? Future.succeededFuture()
+            : Future.join(starting, owner.probeInFlight).transform(result -> {
+                if (result.failed()) logger.debug("LISTEN operation ended during shutdown", result.cause());
+                return Future.succeededFuture();
+            });
+        closing = CloseSteps.after(Future.join(stopped, observed), logger)
+            .then("writer status client", probe::close).result();
         return closing;
     }
 }

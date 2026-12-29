@@ -344,7 +344,7 @@ public class PgNativeConsumerGroup<T> implements dev.mars.peegeeq.api.messaging.
     }
 
     /**
-     * Starts in reference-counting mode. Synchronous sets ACTIVE immediately.
+     * Starts in reference-counting mode. The group becomes active after recovery.
      */
     private Future<Void> startReferenceCounting(NativeQueueStartPosition startPosition) {
         try {
@@ -379,8 +379,17 @@ public class PgNativeConsumerGroup<T> implements dev.mars.peegeeq.api.messaging.
                 startPosition.minimumMessageId(), startPosition.minimumCreatedAt());
         underlyingConsumer = consumer;
 
-        // Subscribe to messages and distribute them to group members
-        return consumer.subscribeGroup(groupName, this::distributeMessage)
+        // An acknowledged LISTEN can deliver its recovery batch before subscribeGroup completes.
+        // Activate members for that batch while keeping the group in STARTING until it settles.
+        return consumer.subscribeGroup(groupName, message -> {
+                    if (state.getAcquire() == State.STARTING) {
+                        members.values().forEach(PgNativeConsumerGroupMember::start);
+                    }
+                    if (state.getAcquire() == State.CLOSED) {
+                        return Future.succeededFuture(DeliveryOutcome.UNAVAILABLE);
+                    }
+                    return distributeMessage(message);
+                })
                 .compose(v -> {
                     if (!state.compareAndSet(State.STARTING, State.ACTIVE)) {
                         consumer.close();
