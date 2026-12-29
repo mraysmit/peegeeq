@@ -1,14 +1,17 @@
 package dev.mars.peegeeq.failover;
 
+import dev.mars.peegeeq.api.async.AsyncLoop;
 import dev.mars.peegeeq.failover.consul.ConsulClusterConfiguration;
 import dev.mars.peegeeq.failover.consul.ConsulLeaseCoordinator;
 import dev.mars.peegeeq.failover.consul.ConsulMemberPositions;
 import dev.mars.peegeeq.failover.consul.ConsulQuorumFixture;
 import dev.mars.peegeeq.test.categories.TestCategories;
+import dev.mars.peegeeq.test.logging.ExpectedErrorLog;
 import dev.mars.peegeeq.test.vertx.TestCleanup;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.core.http.HttpMethod;
+import io.vertx.core.json.JsonObject;
 import io.vertx.ext.web.client.WebClient;
 import io.vertx.junit5.VertxExtension;
 import io.vertx.junit5.VertxTestContext;
@@ -31,7 +34,7 @@ import static dev.mars.peegeeq.failover.PgReplicationFixture.*;
 import static dev.mars.peegeeq.failover.PgSupervisedContainer.PG_CTL;
 import static org.junit.jupiter.api.Assertions.*;
 
-/** S37. Both clusters use the same PostgreSQL member names and the same Consul quorum. */
+/** S36 and S37. Restored and independent namespaces on a three-voter Consul quorum. */
 @Tag(TestCategories.INTEGRATION)
 @ExtendWith(VertxExtension.class)
 @Isolated
@@ -83,6 +86,79 @@ class PgNamespaceIsolationIntegrationTest {
             .onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
     }
 
+    @Test
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgBootstrap",
+        message = "Bootstrap refused on node pg-node-1",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgBootstrapException.class)
+    void restoringServingHistoryCannotUndoAPlannedStop(Vertx vertx, VertxTestContext context) {
+        this.vertx = vertx;
+        runner = new LocalCommandRunner(vertx);
+        client = WebClient.create(vertx);
+        String incarnation = "inc-" + UUID.randomUUID();
+        first = new Cluster(FIRST, "orders", incarnation, "consul-1", 60);
+        QUORUM.ready(vertx, client)
+            .compose(ignored -> FIRST.provision(runner))
+            .compose(ignored -> first.start("8MB"))
+            .compose(ignored -> first.write("create table restore_probe (id int)"))
+            .compose(ignored -> first.denied(first.token, HttpMethod.GET, "/v1/snapshot"))
+            .compose(ignored -> QUORUM.token(client, "acl = \"write\""))
+            .compose(this::restoreAfterStop)
+            .compose(ignored -> first.observer.read())
+            .compose(found -> {
+                var restored = found.orElseThrow();
+                assertEquals(first.loop.serving(), restored, "The snapshot must restore the pre-stop record");
+                return first.verifyStopped().compose(ignored -> first.refuseBootstrap(
+                    first.state.resolve("bootstrap-request.json"), restored, PgOperatorServer.Conflict.class));
+            })
+            .compose(ignored -> first.verifyStopped())
+            .compose(ignored -> first.awaitRestoredLeaseExpiry())
+            .compose(expired -> first.refuseBootstrap(first.state.resolve("bootstrap-request.json"),
+                expired, PgOperatorServer.Conflict.class)
+                .compose(ignored -> first.verifyStopped())
+                .compose(ignored -> refuseFreshIncarnation(incarnation))
+                .compose(ignored -> first.verifyStopped())
+                .compose(ignored -> first.observer.read())
+                .map(found -> {
+                    assertEquals(expired, found.orElseThrow());
+                    return null;
+                }))
+            .onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    private Future<Void> restoreAfterStop(String admin) {
+        String url = QUORUM.endpoint(0) + "/v1/snapshot";
+        return client.getAbs(url).putHeader("X-Consul-Token", admin).timeout(BUDGET.toMillis()).send()
+            .compose(response -> {
+                assertEquals(200, response.statusCode());
+                var snapshot = response.body();
+                assertNotNull(snapshot);
+                assertTrue(snapshot.length() > 0);
+                return first.stopWriter()
+                    .compose(ignored -> FIRST.forceStopAll(runner))
+                    .compose(ignored -> first.verifyStopped())
+                    .compose(ignored -> client.putAbs(url).putHeader("X-Consul-Token", admin)
+                        .timeout(BUDGET.toMillis()).sendBuffer(snapshot));
+            }).map(restored -> {
+                assertEquals(200, restored.statusCode(), restored.bodyAsString());
+                return null;
+            });
+    }
+
+    private Future<Void> refuseFreshIncarnation(String incarnation) {
+        // Reuse the original PostgreSQL data directories and the writer's persistent state.
+        second = new Cluster(FIRST, "orders", incarnation + "-next", "consul-1", 60);
+        return second.connect()
+            .compose(ignored -> second.verifyEmpty())
+            .compose(ignored -> {
+                Path file = second.state.resolve("next-request.json");
+                return second.writeRequest(file)
+                    .compose(written -> second.refuseBootstrap(file, null, PgBootstrapException.class));
+            })
+            .compose(ignored -> second.verifyEmpty());
+    }
+
     private Future<Void> verifyIsolation(Vertx vertx, String clusterA, String incarnationA,
                                          String clusterB, String incarnationB) {
         this.vertx = vertx;
@@ -127,6 +203,7 @@ class PgNamespaceIsolationIntegrationTest {
         private PgLeaseCoordinator observer;
         private PgSqlDurabilityControl durability;
         private PgSupervisorLoop loop;
+        private PgLocalStateStore store;
         private PgClusterSettingsRecord timing;
         private PgClusterParametersRecord parameters;
         private PgMemberPosition position;
@@ -143,7 +220,7 @@ class PgNamespaceIsolationIntegrationTest {
             return "peegeeq/pg/" + config.clusterId() + "/" + config.incarnation() + "/";
         }
 
-        private Future<Void> start(String workMem) {
+        private Future<Void> connect() {
             String rules = """
                 key "%1$sprimary-lock" { policy = "write" }
                 key "%1$sconfig" { policy = "write" }
@@ -152,13 +229,18 @@ class PgNamespaceIsolationIntegrationTest {
                 key "%1$smembers/%2$s" { policy = "write" }
                 session "%3$s" { policy = "write" }
                 """.formatted(prefix(), WRITER, agent);
-            return QUORUM.token(client, rules).compose(scoped -> {
+            return QUORUM.token(client, rules).map(scoped -> {
                 token = scoped;
                 settings = new ConsulClusterConfiguration(vertx, config, QUORUM.endpoint(0), token);
                 positions = new ConsulMemberPositions(vertx, config, QUORUM.endpoint(0), agent, token);
                 observer = new ConsulLeaseCoordinator(vertx, config, QUORUM.endpoint(0), agent, token);
-                return QUORUM.token(client, "key \"" + prefix() + "postgresql\" { policy = \"write\" }");
-            }).compose(editor -> {
+                return null;
+            });
+        }
+
+        private Future<Void> start(String workMem) {
+            return connect().compose(ignored -> QUORUM.token(client,
+                "key \"" + prefix() + "postgresql\" { policy = \"write\" }")).compose(editor -> {
                 tuningToken = editor;
                 var tuning = new ConsulClusterConfiguration(vertx, config, QUORUM.endpoint(0), editor);
                 return tuning.createParameters(new PgClusterParameters(Map.of("work_mem", workMem)))
@@ -166,7 +248,7 @@ class PgNamespaceIsolationIntegrationTest {
             }).compose(created -> {
                 parameters = created;
                 return vertx.fileSystem().mkdirs(state.toString());
-            }).compose(ignored -> bootstrap()).compose(started -> {
+            }).compose(ignored -> startProvisionedCluster()).compose(started -> {
                 loop = started;
                 assertEquals("SERVING", loop.serving().intent().getString("phase"));
                 assertNotNull(loop.serving().leaseHolder());
@@ -178,7 +260,22 @@ class PgNamespaceIsolationIntegrationTest {
             });
         }
 
-        private Future<PgSupervisorLoop> bootstrap() {
+        private Future<PgSupervisorLoop> startProvisionedCluster() {
+            Path file = state.resolve("bootstrap-request.json");
+            Future<Void> started = writeRequest(file);
+            for (String standby : STANDBYS) {
+                started = started.compose(ignored -> nodes.control(runner, standby).startInRecovery());
+            }
+            return started.compose(ignored -> attemptBootstrap(file, null));
+        }
+
+        private Future<Void> writeRequest(Path file) {
+            var request = new PgBootstrapRequest(config.clusterId(), config.incarnation(), MEMBERS, WRITER,
+                UUID.randomUUID().toString(), STANDBYS);
+            return vertx.fileSystem().writeFile(file.toString(), request.toJson().toBuffer());
+        }
+
+        private Future<PgSupervisorLoop> attemptBootstrap(Path file, PgControlRecord observed) {
             var writer = nodes.node(WRITER);
             var prefix = writer.prefix();
             String data = nodes.dataDirectory();
@@ -190,17 +287,79 @@ class PgNamespaceIsolationIntegrationTest {
                 .durability(durability).positions(positions)
                 .promotion(new PgSqlPromotionControl(vertx, runner, prefix, PG_CTL, "psql", data, BUDGET))
                 .configuration(new PgSqlConfigurationControl(vertx, runner, prefix, PG_CTL, "psql", data, BUDGET));
-            var request = new PgBootstrapRequest(config.clusterId(), config.incarnation(), MEMBERS, WRITER,
-                UUID.randomUUID().toString(), STANDBYS);
-            Path file = state.resolve("bootstrap-request.json");
-            Future<Void> started = vertx.fileSystem().writeFile(file.toString(), request.toJson().toBuffer());
-            for (String standby : STANDBYS) {
-                started = started.compose(ignored -> nodes.control(runner, standby).startInRecovery());
-            }
-            return started.compose(ignored -> PgLocalStateStore.open(vertx, state, WRITER))
-                .compose(store -> PgSupervisorLoop.bootstrap(vertx, config, settings,
+            return PgLocalStateStore.open(vertx, state, WRITER).compose(opened -> {
+                store = opened;
+                return PgSupervisorLoop.bootstrap(vertx, config, settings,
                     new ConsulLeaseCoordinator(vertx, config, QUORUM.endpoint(0), agent, token),
-                    store, controls, file, PgFailoverMode.MANUAL, null));
+                    store, controls, file, PgFailoverMode.MANUAL, observed);
+            });
+        }
+
+        private Future<Void> refuseBootstrap(Path file, PgControlRecord observed, Class<? extends Throwable> type) {
+            return attemptBootstrap(file, observed).transform(attempt -> {
+                if (attempt.succeeded()) loop = attempt.result();
+                assertInstanceOf(type, attempt.cause());
+                return Future.succeededFuture();
+            });
+        }
+
+        private Future<PgControlRecord> awaitRestoredLeaseExpiry() {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(150);
+            return AsyncLoop.repeatWhile(() -> observer.read().compose(found -> {
+                var current = found.orElseThrow();
+                if (current.leaseHolder() == null) return Future.succeededFuture(false);
+                assertEquals(loop.serving(), current);
+                if (System.nanoTime() >= deadline) {
+                    return Future.failedFuture(new AssertionError("Restored writer session did not expire"));
+                }
+                return vertx.timer(250).map(true);
+            })).compose(ignored -> observer.read()).map(found -> {
+                var expired = found.orElseThrow();
+                var serving = loop.serving();
+                assertNull(expired.leaseHolder());
+                assertEquals(serving.generation(), expired.generation());
+                assertEquals(serving.intent(), expired.intent());
+                assertTrue(expired.revision() > serving.revision());
+                return expired;
+            });
+        }
+
+        private Future<Void> verifyEmpty() {
+            return observer.read().compose(record -> {
+                assertTrue(record.isEmpty());
+                return settings.read();
+            }).map(found -> {
+                assertTrue(found.isEmpty());
+                return null;
+            });
+        }
+
+        private Future<Void> verifyStopped() {
+            var held = loop.serving();
+            String operation = held.intent().getString("operationId");
+            Future<Void> stopped = Future.succeededFuture();
+            for (String member : MEMBERS) {
+                stopped = stopped.compose(ignored -> nodes.control(runner, member).status()).map(status -> {
+                    assertEquals(PgProcessState.STOPPED, status, member);
+                    return null;
+                });
+            }
+            return stopped.compose(ignored -> settings.read()).compose(found -> {
+                assertEquals(timing, found.orElseThrow());
+                return store.quarantine();
+            }).compose(quarantine -> {
+                assertTrue(quarantine.isEmpty());
+                return store.grant();
+            }).compose(grant -> {
+                assertEquals(new PgWriterGrant(PgFailoverMode.MANUAL, held.generation(), operation, 1, WRITER,
+                    PgGrantState.CLOSED), grant.orElseThrow());
+                return store.receipt(held.generation(), operation, PgFailoverMonitor.STOP_WRITER, WRITER);
+            }).map(receipt -> {
+                assertEquals(new PgActionReceipt(held.generation(), operation, PgFailoverMonitor.STOP_WRITER,
+                    WRITER, new JsonObject().put("reason", "Supervisor stopped"), PgActionResult.COMPLETED,
+                    new JsonObject().put("processState", PgProcessState.STOPPED.name())), receipt.orElseThrow());
+                return null;
+            });
         }
 
         private Future<Void> write(String sql) {
