@@ -33,6 +33,27 @@ class PgListenSessionTest {
         assertThrows(IllegalArgumentException.class, () -> options(name, "0"));
     }
 
+    @Test void retriesContinuePastFiveAndStopOnClose(Vertx vertx, VertxTestContext context) {
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var seventh = Promise.<Void>promise();
+        var session = new PgListenSession(vertx, options("listen.reconnect-max-delay-ms", "20"), () -> {
+            if (calls.incrementAndGet() == 7) vertx.runOnContext(ignored -> seventh.tryComplete());
+            return Future.failedFuture(new IllegalStateException("offline"));
+        }, (connection, attempt) -> Future.succeededFuture(), attempt -> Future.succeededFuture(), () -> {});
+        session.start().transform(first -> {
+            assertInstanceOf(IllegalStateException.class, first.cause());
+            return seventh.future().timeout(5, java.util.concurrent.TimeUnit.SECONDS);
+        }).compose(v -> session.close()).compose(v -> session.start())
+            .onComplete(context.failing(error -> context.verify(() -> {
+                assertInstanceOf(IllegalStateException.class, error);
+                assertTrue(error.getMessage().contains("closed"));
+                assertTrue(calls.intValue() >= 7);
+                assertFalse(session.ready());
+                assertFalse(session.reconnecting());
+                context.completeNow();
+            })));
+    }
+
     @Test void deadlinesAndBackoff() {
         assertThrows(IllegalArgumentException.class, () -> options("listen.probe-timeout-ms","5000"));
         assertThrows(IllegalArgumentException.class, () -> options("listen.connect-timeout-ms","10001"));
