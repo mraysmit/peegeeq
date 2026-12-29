@@ -23,6 +23,7 @@ import dev.mars.peegeeq.failover.PgSqlConfigurationControl;
 import dev.mars.peegeeq.failover.PgSqlDurabilityControl;
 import dev.mars.peegeeq.failover.PgSqlPromotionControl;
 import dev.mars.peegeeq.failover.PgSupervisedContainer;
+import dev.mars.peegeeq.failover.PgWatchdog;
 import dev.mars.peegeeq.failover.PgWatchdogException;
 import dev.mars.peegeeq.failover.PgWatchdogMode;
 import dev.mars.peegeeq.test.categories.TestCategories;
@@ -46,6 +47,8 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
 import java.io.IOException;
@@ -58,6 +61,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
@@ -293,6 +297,67 @@ class PgCallbacksIntegrationTest {
             })).onFailure(context::failNow);
     }
 
+    private enum KeepaliveFault { THROWS, NO_FUTURE, LATE_REPLY }
+
+    /** Interrupt only the guarded call. The device handles activation, writes and disarm. */
+    private record InterruptedKeepalive(PgDeviceWatchdog device, PgPrimaryElector owner, KeepaliveFault fault)
+            implements PgWatchdog {
+        @Override public Future<Duration> activate() { return device.activate(); }
+        @Override public Future<Void> disarm() { return device.disarm(); }
+        @Override public Future<Void> keepalive() { return device.keepalive(); }
+
+        @Override public Future<Void> keepalive(BooleanSupplier fresh) {
+            assertTrue(fresh.getAsBoolean());
+            return switch (fault) {
+                case THROWS -> throw new IllegalStateException("Keepalive rejected");
+                case NO_FUTURE -> null;
+                case LATE_REPLY -> device.keepalive(fresh).map(ignored -> {
+                    owner.retire();
+                    return null;
+                });
+            };
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(KeepaliveFault.class)
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgFailoverMonitor",
+        message = "Demoting local PostgreSQL on node pg-node-1: Watchdog keepalive failed",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = RuntimeException.class)
+    void anInterruptedKeepaliveStopsTheWriter(KeepaliveFault fault, VertxTestContext context) throws IOException {
+        Path device = Files.createFile(stateDirectory.resolve("watchdog"));
+        Path timeout = Files.writeString(stateDirectory.resolve("timeout"), "15\n");
+        var required = new PgNodeConfig(config.clusterId(), config.incarnation(), config.nodeId(), MEMBERS,
+            config.leaseTtl(), config.loopInterval(), config.requestTimeout(), config.stopTimeout(), PgWatchdogMode.REQUIRED);
+        var owner = new PgPrimaryElector(required,
+            new ConsulLeaseCoordinator(vertx, required, endpoint(), "consul-1", TOKEN));
+        var watchdog = new InterruptedKeepalive(new PgDeviceWatchdog(vertx, device, timeout), owner, fault);
+        var supervised = monitorWith(callbacks, process, required, owner, watchdog);
+        owner.createInitialIntent(initialIntent()).compose(supervised::startPrimary)
+            .compose(ignored -> supervised.renew().transform(renewal -> {
+                assertTrue(renewal.failed(), "The monitor accepted " + fault);
+                switch (fault) {
+                    case THROWS -> assertInstanceOf(IllegalStateException.class, renewal.cause());
+                    case NO_FUTURE -> assertInstanceOf(NullPointerException.class, renewal.cause());
+                    case LATE_REPLY -> assertInstanceOf(PgWatchdogException.class, renewal.cause());
+                }
+                assertEquals(0, renewal.cause().getSuppressed().length, "Demotion failed");
+                assertFalse(owner.hasFreshOwnership());
+                return process.status();
+            })).compose(status -> {
+                assertEquals(PgProcessState.STOPPED, status);
+                return callbacks.drained();
+            }).transform(TestCleanup.cleanup(watchdog::disarm, owner::close))
+            .onSuccess(ignored -> context.verify(() -> {
+                assertArrayEquals(fault == KeepaliveFault.LATE_REPLY ? new byte[] {0, 'V'} : new byte[] {'V'},
+                    Files.readAllBytes(device));
+                assertEquals(List.of("on_start primary callback-tests", "on_stop stopped callback-tests"), lines());
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
     @Test void aPlannedStopWithReleaseFiresOnStopAsStopped(VertxTestContext context) {
         elector.createInitialIntent(initialIntent()).compose(held -> monitor.startPrimary(held)
                 .compose(ignored -> monitor.stopAndRelease(held, "test stop")))
@@ -448,7 +513,7 @@ class PgCallbacksIntegrationTest {
     }
 
     private PgFailoverMonitor monitorWith(PgCallbacks commands, PgProcessControl control, PgNodeConfig node,
-                                          PgPrimaryElector owner, PgDeviceWatchdog watchdog) {
+                                          PgPrimaryElector owner, PgWatchdog watchdog) {
         return PgFailoverMonitor.builder().config(node).elector(owner).store(store).process(control).gate(gate)
             .watchdog(watchdog)
             .durability(new PgSqlDurabilityControl(vertx, runner, POSTGRES.prefix(), PgSupervisedContainer.PG_CTL, "psql",

@@ -84,7 +84,7 @@ class PgNodeRuntimeIntegrationTest {
     private final Promise<Long> competingRevision = Promise.promise();
     private final Promise<Void> acquired = Promise.promise();
     private final Promise<Void> rejected = Promise.promise();
-    private volatile boolean disconnected;
+    private volatile String disconnected;
     private boolean rejectUnlock;
     private volatile int updatesUntilFailure;
     private boolean loseReply;
@@ -635,19 +635,23 @@ class PgNodeRuntimeIntegrationTest {
      * read next.
      */
     private Future<Void> awaitSuccessor(Vertx vertx, JsonObject intent) {
+        return awaitSuccessor(vertx, intent, 1L, SECOND);
+    }
+
+    private Future<Void> awaitSuccessor(Vertx vertx, JsonObject intent, long generation, String target) {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(90);
         return AsyncLoop.repeatWhile(() -> routes().compose(up -> current(THIRD).compose(record -> {
             var observed = record.getJsonObject("intent");
             boolean serving = false;
-            if (record.getLong("generation") == 1L) {
+            if (record.getLong("generation") == generation) {
                 assertEquals(intent, observed);
             } else {
-                assertEquals(2L, record.getLong("generation"));
+                assertEquals(generation + 1, record.getLong("generation"));
                 assertTrue(record.getBoolean("owned"));
-                assertEquals(SECOND, observed.getString("writerNodeId"));
+                assertEquals(target, observed.getString("writerNodeId"));
                 serving = "SERVING".equals(observed.getString("phase"));
             }
-            assertTrue(up.isEmpty() || serving && up.equals(List.of(SECOND)), up + " " + record.encode());
+            assertTrue(up.isEmpty() || serving && up.equals(List.of(target)), up + " " + record.encode());
             if (serving) return Future.succeededFuture(false);
             if (System.nanoTime() >= deadline) return Future.failedFuture(new AssertionError(record.encode()));
             return vertx.timer(250).map(true);
@@ -803,7 +807,7 @@ class PgNodeRuntimeIntegrationTest {
         leaseTtl = Duration.ofSeconds(15);
         proxy(vertx, context, WRITER).compose(ignored -> provision(vertx, MEMBERS)).compose(ignored -> awaitPositions(vertx))
             .compose(ignored -> {
-                disconnected = true;
+                disconnected = WRITER;
                 return awaitStopped(vertx, WRITER, 10);
             }).compose(ignored -> waitForRoute(vertx, null))
             .compose(ignored -> current(SECOND)).compose(record -> {
@@ -921,6 +925,150 @@ class PgNodeRuntimeIntegrationTest {
         }));
     }
 
+    /** Both takeovers and the remaining standby's follow are automatic. Rejoin and restore are operator commands. */
+    @Test
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgPrimaryElector",
+        message = "Coordinator operation failed",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgLeaseProtocolException.class, minOccurrences = 2, maxOccurrences = 2)
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgFailoverMonitor",
+        message = "Demoting local PostgreSQL on node pg-node-1: Lease renewal failed",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgLeaseProtocolException.class)
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgRenewalLoop",
+        message = "Renewal loop ended on node pg-node-1",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgLeaseProtocolException.class)
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgSupervisorLoop",
+        message = "Supervisor ended on node pg-node-1",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgLeaseProtocolException.class)
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgFailoverMonitor",
+        message = "Demoting local PostgreSQL on node pg-node-2: Lease renewal failed",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgLeaseProtocolException.class)
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgRenewalLoop",
+        message = "Renewal loop ended on node pg-node-2",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgLeaseProtocolException.class)
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgSupervisorLoop",
+        message = "Supervisor ended on node pg-node-2",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgLeaseProtocolException.class)
+    void acknowledgedWritesSurviveTwoAutomaticTakeovers(Vertx vertx, VertxTestContext context) {
+        automatic = true;
+        leaseTtl = Duration.ofSeconds(15);
+        proxy(vertx, context, WRITER).compose(ignored -> proxy(vertx, context, SECOND))
+            .compose(ignored -> provision(vertx, MEMBERS))
+            .compose(ignored -> awaitPositions(vertx))
+            .compose(ignored -> commitUnderPolicy(vertx, WRITER, 1, new PgDurabilityPolicy(1, List.of(SECOND, THIRD)), 2))
+            .compose(ignored -> loseWriter(vertx, WRITER, SECOND, 1))
+            .compose(ignored -> commitUnderPolicy(vertx, SECOND, 2, new PgDurabilityPolicy(2, List.of(THIRD)), 3))
+            .compose(ignored -> restoreCoverage(WRITER, SECOND))
+            .compose(ignored -> commitUnderPolicy(vertx, SECOND, 2, new PgDurabilityPolicy(3, List.of(WRITER, THIRD)), 4))
+            .compose(ignored -> loseWriter(vertx, SECOND, WRITER, 2))
+            .compose(ignored -> commitUnderPolicy(vertx, WRITER, 3, new PgDurabilityPolicy(4, List.of(THIRD)), 5))
+            .compose(ignored -> restoreCoverage(SECOND, WRITER))
+            .compose(ignored -> commitUnderPolicy(vertx, WRITER, 3, new PgDurabilityPolicy(5, List.of(SECOND, THIRD)), 6))
+            .onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    private Future<Void> loseWriter(Vertx vertx, String former, String target, long generation) {
+        return current(THIRD).compose(original -> {
+            assertTrue(original.getBoolean("owned"));
+            assertEquals(generation, original.getLong("generation"));
+            assertEquals(former, original.getJsonObject("intent").getString("writerNodeId"));
+            disconnected = former;
+            return awaitStopped(vertx, former, 10).compose(ignored -> {
+                disconnected = null;
+                return verifyClosed(former);
+            }).compose(ignored -> waitForRoute(vertx, null))
+                .compose(ignored -> current(THIRD)).compose(during -> {
+                    assertEquals(original, during, "The writer must stop before lease expiry");
+                    return verifyTransactionRefused();
+                }).compose(ignored -> awaitSuccessor(vertx, original.getJsonObject("intent"), generation, target))
+                .compose(ignored -> verifyClosed(former))
+                .compose(ignored -> verifyStandby(THIRD));
+        });
+    }
+
+    private Future<Void> restoreCoverage(String former, String writer) {
+        return current(THIRD).compose(serving -> {
+            assertEquals(former, serving.getJsonObject("intent").getString("previousWriterNodeId"));
+            return command(former, "/rejoin", serving).compose(ignored -> command(writer, "/restore", serving));
+        }).compose(ignored -> verifyStandby(former, "CLOSED"));
+    }
+
+    private Future<Void> commitUnderPolicy(Vertx vertx, String writer, long generation, PgDurabilityPolicy policy,
+                                           int number) {
+        var control = new PgSqlDurabilityControl(vertx, runner, NODES.node(writer).prefix(),
+            "pg_ctl", "psql", NODES.dataDirectory(), Duration.ofSeconds(5));
+        return waitForRoute(vertx, writer).compose(ignored -> current(THIRD)).compose(record -> {
+            assertTrue(record.getBoolean("owned"));
+            assertEquals(generation, record.getLong("generation"));
+            var intent = record.getJsonObject("intent");
+            assertEquals("SERVING", intent.getString("phase"));
+            assertEquals(writer, intent.getString("writerNodeId"));
+            assertFalse(intent.containsKey("pendingDurabilityPolicy"));
+            assertEquals(policy, PgDurabilityPolicy.fromJson(intent.getJsonObject("durabilityPolicy")));
+            var grant = new PgWriterGrant(PgFailoverMode.AUTOMATIC, generation, intent.getString("operationId"),
+                policy.revision(), writer, PgGrantState.OPEN);
+            return client.get(readPort(writer), HOST, "/node").bearerTokenAuthentication(readTokens.get(writer))
+                .timeout(5000).send().map(reply -> {
+                    assertEquals(200, reply.statusCode(), reply.bodyAsString());
+                    var node = reply.bodyAsJsonObject();
+                    assertEquals("OFF", node.getString("watchdogMode"));
+                    assertEquals("running", node.getString("state"));
+                    assertEquals("primary", node.getString("postgresRole"));
+                    assertEquals(grant, PgWriterGrant.fromJson(node.getJsonObject("grant")));
+                    return null;
+                });
+        }).compose(ignored -> manager.withTransaction("writer", connection -> connection
+            .preparedQuery("insert into routed_probe.writes values ($1)").execute(Tuple.of(number))
+            .compose(inserted -> connection.query("select pg_current_wal_insert_lsn()::text, "
+                + "current_setting('synchronous_standby_names'), pg_is_in_recovery()").execute())
+            .map(rows -> {
+                var row = rows.iterator().next();
+                assertEquals(policy.synchronousStandbyNames(), row.getString(1));
+                assertFalse(row.getBoolean(2));
+                return PgLsn.parse(row.getString(0));
+            }))).compose(lsn -> control.peers().compose(peers -> {
+                Future<Void> replayed = Future.succeededFuture();
+                for (String id : policy.requiredStandbyNodeIds()) {
+                    var named = peers.stream().filter(peer -> id.equals(peer.applicationName())).toList();
+                    assertEquals(1, named.size(), peers.toString());
+                    var peer = named.get(0);
+                    assertEquals(id, peer.role());
+                    assertEquals("streaming", peer.state());
+                    assertEquals("quorum", peer.syncState());
+                    assertTrue(peer.flushLsn().reached(lsn), peer + " before " + lsn);
+                    replayed = replayed.compose(ignored -> awaitRows(vertx, id, number));
+                }
+                return replayed;
+            })).compose(ignored -> verifyWrites("writer", number));
+    }
+
+    private Future<Void> awaitRows(Vertx vertx, String id, int number) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+        String query = "select pg_is_in_recovery(), array_agg(id order by id) = array(select generate_series(1,"
+            + number + ")) from routed_probe.writes";
+        return AsyncLoop.repeatWhile(() -> NODES.node(id).sql(runner, query).compose(result -> {
+            assertEquals(0, result.exitCode(), result.output());
+            String row = result.output().strip();
+            assertTrue(row.startsWith("t|"), id + " is not a standby: " + row);
+            if ("t|t".equals(row)) return Future.succeededFuture(false);
+            if (System.nanoTime() >= deadline) return Future.failedFuture(new AssertionError(id + " missing rows through " + number));
+            return vertx.timer(100).map(true);
+        }));
+    }
+
     private Future<Void> verifyClosed(String id) {
         return client.get(readPort(id), HOST, "/node").bearerTokenAuthentication(readTokens.get(id))
             .timeout(5000).send().map(reply -> {
@@ -974,7 +1122,7 @@ class PgNodeRuntimeIntegrationTest {
 
     private Future<Void> proxy(Vertx vertx, VertxTestContext context, String id) {
         HttpServer proxy = vertx.createHttpServer().requestHandler(request -> {
-            if (disconnected) {
+            if (id.equals(disconnected)) {
                 request.response().setStatusCode(503).end().onFailure(context::failNow);
                 return;
             }
@@ -2127,8 +2275,12 @@ class PgNodeRuntimeIntegrationTest {
     private Future<Void> writeThrough(String service, int number) {
         return manager.withTransaction(service, connection -> connection
                 .preparedQuery("insert into routed_probe.writes values ($1)").execute(Tuple.of(number)))
-            .compose(ignored -> manager.withConnection(service, connection ->
-                connection.query("select id from routed_probe.writes order by id").execute()))
+            .compose(ignored -> verifyWrites(service, number));
+    }
+
+    private Future<Void> verifyWrites(String service, int number) {
+        return manager.withConnection(service, connection ->
+                connection.query("select id from routed_probe.writes order by id").execute())
             .map(rows -> {
                 assertEquals(number, rows.size());
                 int expected = 1;
