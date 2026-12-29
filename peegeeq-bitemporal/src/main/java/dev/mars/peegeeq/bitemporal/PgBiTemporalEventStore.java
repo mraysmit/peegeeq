@@ -203,7 +203,7 @@ public class PgBiTemporalEventStore<T> implements EventStore<T> {
                     payloadType,
                     this::getById, // Use pure Vert.x Future method for reactive patterns
                     schema,
-                    this.tableName);
+                    this.tableName, dev.mars.peegeeq.db.connection.PgListenOptions.from(peeGeeQManager.getConfiguration()));
         } catch (Exception e) {
             // Ensure no leak if construction fails after partial init
             logger.error("Failed to construct PgBiTemporalEventStore: {}", e.getMessage(), e);
@@ -265,6 +265,10 @@ public class PgBiTemporalEventStore<T> implements EventStore<T> {
         // Convert Map<String, String> to Map<String, Object> for JsonObject constructor
         Map<String, Object> objectMap = new java.util.HashMap<>(headers);
         return new JsonObject(objectMap);
+    }
+
+    ReactiveNotificationHandler<T> notifications() {
+        return reactiveNotificationHandler;
     }
 
     String eventBusInstanceKey() {

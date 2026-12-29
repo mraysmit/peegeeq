@@ -90,6 +90,28 @@ class ReactiveNotificationHandlerFailurePathTest {
     }
 
     @Test
+    void lateChannelAcknowledgementCannotRestoreStoppedSubscription(Vertx vertx, VertxTestContext context) {
+        Promise<Void> acknowledgement = Promise.promise();
+        var handler = new TestableReactiveNotificationHandler(vertx, connectOptions,
+            id -> Future.succeededFuture(null), () -> connect(vertx), new AtomicInteger(),
+            new CopyOnWriteArrayList<>(), channel -> acknowledgement.future(),
+            channel -> Future.succeededFuture(), new AtomicBoolean());
+        handler.start().compose(v -> {
+            Future<Void> subscription = handler.subscribe("test.event", null, message -> Future.succeededFuture());
+            return handler.stop().compose(done -> {
+                acknowledgement.complete();
+                return subscription;
+            });
+        }).onComplete(context.failing(error -> context.verify(() -> {
+            assertInstanceOf(IllegalStateException.class, error);
+            assertFalse(handler.isActive());
+            assertTrue(handler.listeningChannelsView().isEmpty());
+            assertTrue(handler.subscriptionsView().isEmpty());
+            context.completeNow();
+        })));
+    }
+
+    @Test
     void startShouldReplayListenChannelsForExistingSubscriptions(Vertx vertx, VertxTestContext testContext) {
         Promise<PgConnection> connectPromise = Promise.promise();
         AtomicInteger connectCalls = new AtomicInteger(0);

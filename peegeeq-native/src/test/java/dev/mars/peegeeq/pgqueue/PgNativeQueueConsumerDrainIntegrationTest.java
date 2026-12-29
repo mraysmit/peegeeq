@@ -60,6 +60,9 @@ class PgNativeQueueConsumerDrainIntegrationTest {
                 .from(postgres)
                 .schema(PostgreSQLTestConstants.TEST_SCHEMA)
                 .property("peegeeq.metrics.enabled", "false")
+                .property("peegeeq.database.pool.shared", "false")
+                .property("peegeeq.queue.dead-consumer-detection.enabled", "false")
+                .property("peegeeq.queue.consumer-group-retry.enabled", "false")
                 .build());
         manager = new PeeGeeQManager(configuration, new SimpleMeterRegistry());
         manager.start()
@@ -86,8 +89,57 @@ class PgNativeQueueConsumerDrainIntegrationTest {
     }
 
     @Test
+    void recoveryEndsBeforeTheNextClaimSettles(VertxTestContext context) {
+        var release = io.vertx.core.Promise.<Void>promise();
+        var next = io.vertx.core.Promise.<Void>promise();
+        var claims = new AtomicInteger();
+        consumer = new PgNativeQueueConsumer<>(adapter, new ObjectMapper(), TOPIC, String.class,
+                null, configuration, listenOnly()) {
+            @Override
+            Future<RowSet<Row>> claimMessages(SqlConnection connection, String sql, Tuple params) {
+                if (claims.incrementAndGet() == 1) processAvailableMessages();
+                else {
+                    next.tryComplete();
+                    return release.future().compose(v -> super.claimMessages(connection, sql, params));
+                }
+                return super.claimMessages(connection, sql, params);
+            }
+        };
+        var subscribed = consumer.subscribe(message -> Future.failedFuture(new AssertionError("Unexpected delivery")));
+        Future.all(subscribed, next.future()).timeout(5, TimeUnit.SECONDS)
+            .transform(TestCleanup.cleanup(() -> {
+                release.tryComplete();
+                return Future.succeededFuture();
+            })).onSuccess(done -> context.verify(() -> {
+                assertEquals(2, claims.intValue());
+                context.completeNow();
+            })).onFailure(context::failNow);
+    }
+
+    @Test
+    void aMissingWriterSecretCannotFallBackToRoleOnly(VertxTestContext context) {
+        var options = new PeeGeeQConfiguration("native-drain-test", PeeGeeQTestConfig.builder()
+            .from(postgres).schema(PostgreSQLTestConstants.TEST_SCHEMA)
+            .property("peegeeq.database.eligibility.url", "https://localhost/writer")
+            .property("peegeeq.database.eligibility.profile", "A")
+            .property("peegeeq.database.eligibility.cluster-id", "test")
+            .property("peegeeq.database.eligibility.incarnation", "one")
+            .property("peegeeq.database.eligibility.auth-reference", "missing-writer-token-" + java.util.UUID.randomUUID())
+            .build());
+        consumer = new PgNativeQueueConsumer<>(adapter, new ObjectMapper(), TOPIC, String.class,
+            null, options, listenOnly());
+        consumer.subscribe(message -> Future.failedFuture(new AssertionError("Unexpected delivery")))
+            .onComplete(context.failing(error -> context.verify(() -> {
+                assertInstanceOf(IllegalStateException.class, error);
+                assertFalse(consumer.hasActiveListenConnection());
+                assertTrue(consumer.hasPendingListenReconnect());
+                context.completeNow();
+            })));
+    }
+
+    @Test
     @io.vertx.junit5.Timeout(value = 2, timeUnit = TimeUnit.MINUTES)
-    void subscriptionWaitsForFiveThousandConsecutiveEmptyClaims(VertxTestContext context) {
+    void deferredDrainExecutesFiveThousandConsecutiveEmptyClaims(VertxTestContext context) {
         AtomicInteger completed = new AtomicInteger();
         consumer = new PgNativeQueueConsumer<>(adapter, new ObjectMapper(), TOPIC, String.class,
                 null, configuration, listenOnly()) {
@@ -97,7 +149,7 @@ class PgNativeQueueConsumerDrainIntegrationTest {
                     assertEquals(0, rows.size());
                     if (completed.incrementAndGet() < 5_000) {
                         // The transaction still holds the single reservation. Both requests
-                        // must result in just one more claim before subscribe completes.
+                        // must result in just one more claim.
                         processAvailableMessages();
                         processAvailableMessages();
                     }
@@ -106,6 +158,7 @@ class PgNativeQueueConsumerDrainIntegrationTest {
             }
         };
         consumer.subscribe(message -> Future.failedFuture(new AssertionError("Unexpected delivery")))
+                .compose(done -> observe(() -> completed.intValue() >= 5_000))
                 .onSuccess(v -> context.verify(() -> {
                     assertEquals(5_000, completed.intValue());
                     context.completeNow();
@@ -138,11 +191,12 @@ class PgNativeQueueConsumerDrainIntegrationTest {
                     delivered.add(message.getPayload());
                     return Future.succeededFuture();
                 })
+                .compose(done -> observe(() -> !delivered.isEmpty() && claims.intValue() >= 3))
                 .compose(v -> adapter.getPool().preparedQuery("SELECT id FROM queue_messages WHERE topic = $1")
                         .execute(Tuple.of(TOPIC)))
                 .onSuccess(rows -> context.verify(() -> {
                     assertEquals(List.of("late"), delivered);
-                    assertEquals(0, rows.size(), "Subscription must wait for settlement of the deferred delivery");
+                    assertEquals(0, rows.size(), "Deferred delivery must be settled");
                     context.completeNow();
                 }))
                 .onFailure(context::failNow);
@@ -173,11 +227,20 @@ class PgNativeQueueConsumerDrainIntegrationTest {
             }
         };
         consumer.subscribe(message -> Future.failedFuture(new AssertionError("Unexpected delivery")))
+                .compose(done -> observe(() -> claims.intValue() >= 3))
                 .onSuccess(v -> context.verify(() -> {
                     assertEquals(List.of("2201W"), states);
                     assertEquals(3, claims.intValue(), "A failure must not discard a pending request");
                     context.completeNow();
                 }))
                 .onFailure(context::failNow);
+    }
+    private Future<Void> observe(java.util.function.BooleanSupplier confirmed) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(110);
+        return dev.mars.peegeeq.api.async.AsyncLoop.repeatWhile(() -> {
+            if (confirmed.getAsBoolean()) return Future.succeededFuture(false);
+            assertTrue(System.nanoTime() < deadline, "Deferred drain did not finish");
+            return adapter.getVertx().timer(20).map(true);
+        });
     }
 }

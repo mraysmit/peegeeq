@@ -89,6 +89,9 @@ class PgNativeQueueBrowserTailIntegrationTest {
         Properties testProps = PeeGeeQTestConfig.builder()
                 .from(postgres)
                 .schema(PostgreSQLTestConstants.TEST_SCHEMA)
+                .property("peegeeq.database.pool.shared", "false")
+                .property("peegeeq.queue.dead-consumer-detection.enabled", "false")
+                .property("peegeeq.queue.consumer-group-retry.enabled", "false")
                 .build();
 
         PeeGeeQConfiguration config = new PeeGeeQConfiguration("native-tail-test", testProps);
@@ -103,15 +106,15 @@ class PgNativeQueueBrowserTailIntegrationTest {
     }
 
     @AfterEach
-    void tearDown(VertxTestContext testContext) throws InterruptedException {
-        (factory != null ? factory.close() : Future.<Void>succeededFuture())
-                .compose(v -> manager != null ? manager.closeReactive() : Future.succeededFuture())
+    void tearDown(VertxTestContext testContext) {
+        TestCleanup.run(() -> factory != null ? factory.close() : Future.succeededFuture(),
+                () -> manager != null ? manager.closeReactive() : Future.succeededFuture())
                 .onSuccess(v -> testContext.completeNow())
                 .onFailure(err -> {
                     logger.error("Error during teardown", err);
                     testContext.failNow(err);
                 });
-        assertTrue(testContext.awaitCompletion(30, TimeUnit.SECONDS));
+
     }
 
     @Test
@@ -309,15 +312,14 @@ class PgNativeQueueBrowserTailIntegrationTest {
     }
 
     /**
-     * Terminates the observer's dedicated LISTEN backend by matching its exact {@code LISTEN}
-     * statement in {@code pg_stat_activity} (it sits idle after subscribing). Targeted so the
+     * Terminates the observer's dedicated LISTEN backend by matching its channel-specific application name in {@code pg_stat_activity} (it sits idle after subscribing). Targeted so the
      * shared pool is left intact — this exercises the observer's reconnect, not the pool's.
      */
     private Future<Void> killListenBackend(String channel) {
         return databaseService.getPool().preparedQuery(
                         "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-                                + "WHERE datname = current_database() AND state = 'idle' AND query = $1")
-                .execute(Tuple.of("LISTEN \"" + channel + "\""))
+                                + "WHERE datname = current_database() AND state = 'idle' AND application_name = $1")
+                .execute(Tuple.of(channel))
                 .compose(rows -> {
                     int terminated = rows.size();
                     logger.info("Terminated {} LISTEN backend(s) for channel {}", terminated, channel);

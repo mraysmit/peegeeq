@@ -101,6 +101,57 @@ class DurableBiTemporalReplayIntegrationTest {
     }
 
     @Test
+    void occupiedReplayLeaseCannotConfirmStartup(VertxTestContext context) {
+        register(null, null).compose(v -> manager.getPool().query("UPDATE " + schema
+            + ".bitemporal_subscriptions SET lease_owner=gen_random_uuid(), "
+            + "lease_until=clock_timestamp()+interval '1 minute'").execute())
+            .compose(v -> service.subscribe(TABLE, "orders", "billing", null, null, String.class,
+                message -> Future.failedFuture(new AssertionError("Lease not acquired")), liveOptions()))
+            .onComplete(context.failing(error -> context.verify(() -> {
+                assertInstanceOf(IllegalStateException.class, error);
+                assertTrue(error.getMessage().contains("owned"));
+                context.completeNow();
+            })));
+    }
+
+    @Test
+    void lateHandlerCannotAdvanceCursorAfterStartupDeadline(Vertx vertx, VertxTestContext context) {
+        otherManager = new PeeGeeQManager(new PeeGeeQConfiguration("default", PeeGeeQTestConfig.builder()
+            .from(postgres).schema(schema).property("peegeeq.health.enabled", "false")
+            .property("peegeeq.metrics.enabled", "false")
+            .property("peegeeq.database.listen.catch-up-timeout-ms", "800")
+            .property("peegeeq.database.listen.replay-poll-interval-ms", "100").build()));
+        Promise<Void> handler = Promise.promise();
+        Promise<Void> entered = Promise.promise();
+        otherManager.start().compose(v -> {
+            competitor = new BiTemporalEventStoreFactory(vertx, otherManager).createBiTemporalSubscriptionService();
+            return append("order.created", "late", "a");
+        }).compose(last -> {
+            Future<Void> startup = competitor.subscribe(TABLE, "orders", "billing", null, null, String.class,
+                message -> {
+                    entered.tryComplete();
+                    return handler.future();
+                }, liveOptions()).onFailure(entered::tryFail);
+            return entered.future().compose(v -> startup.timeout(4, java.util.concurrent.TimeUnit.SECONDS))
+                .transform(result -> {
+                    handler.complete();
+                    assertTrue(startup.failed(), "The subscription must enforce its own deadline");
+                    assertInstanceOf(java.util.concurrent.TimeoutException.class, result.cause());
+                    return service.getCurrentCursor(key());
+                }).compose(cursor -> {
+                    assertEquals(0L, cursor);
+                    return service.catchUp(TABLE, "orders", "billing", String.class, message -> {
+                        assertEquals("late", message.getPayload().getPayload());
+                        return Future.succeededFuture();
+                    }, 1);
+                }).compose(v -> service.getCurrentCursor(key())).map(cursor -> {
+                    assertEquals(last, cursor);
+                    return cursor;
+                });
+        }).onComplete(context.succeeding(v -> context.completeNow()));
+    }
+
+    @Test
     void failedRegistrationDoesNotPoisonTheLocalHandlerKey(VertxTestContext context) {
         var wrong = SubscriptionOptions.builder().durableEnabled(true).subscriptionName("wrong").build();
         service.subscribe(TABLE, "orders", "billing", null, null, String.class,

@@ -4,6 +4,10 @@ import dev.mars.peegeeq.db.config.PgConnectionConfig;
 import dev.mars.peegeeq.db.config.PgPoolConfig;
 import dev.mars.peegeeq.db.connection.PgCommitOutcomeUnknownException;
 import dev.mars.peegeeq.db.connection.PgConnectionManager;
+import dev.mars.peegeeq.db.connection.PgListenOptions;
+import dev.mars.peegeeq.db.connection.PgListenSession;
+import io.vertx.pgclient.PgConnection;
+import io.vertx.pgclient.PgConnectOptions;
 import dev.mars.peegeeq.failover.consul.ConsulClusterConfiguration;
 import dev.mars.peegeeq.failover.consul.ConsulLeaseCoordinator;
 import dev.mars.peegeeq.failover.consul.ConsulMemberPositions;
@@ -133,6 +137,65 @@ class PgBootstrapServingIntegrationTest {
             admin.close();
             return Future.<Void>succeededFuture();
         })).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    @Test void dedicatedConnectionChecksLiveWriterAndRetiresAfterLossOfCoverage(VertxTestContext context) {
+        var control = durability(COMMAND_TIMEOUT);
+        var writer = NODES.node(WRITER);
+        var tls = new PgTlsFixture(stateDirectory);
+        var observation = new PgWriterObservation(config, PgFailoverMode.MANUAL, runner, writer.prefix(),
+            control, store, observer());
+        tls.create(runner).compose(v -> tls.writeSecrets(vertx))
+            .compose(v -> writer.exec(runner, "sh", "-c", "echo \"peegeeq.node_id = '" + WRITER
+                + "'\" >> " + NODES.dataDirectory() + "/postgresql.conf"))
+            .compose(appended -> {
+                assertEquals(0, appended.exitCode(), appended.output());
+                return started(bootstrap(control, gate));
+            }).compose(start -> start.bootstrap.serve(start.held, PgFailoverMode.MANUAL))
+            .compose(serving -> {
+                var actions = new PgOperatorActions() {
+                    public Future<JsonObject> execute(String path, JsonObject body) {
+                        return Future.failedFuture(new AssertionError("An observation called a command"));
+                    }
+                    public Future<JsonObject> writerStatus() {
+                        return observation.read(serving, elector::holds);
+                    }
+                };
+                var records = settingsAdapters.getFirst();
+                var status = PgStatusServer.builder().vertx(vertx).config(config).listen("127.0.0.1", 0)
+                    .process(process).configuration(new PgSqlConfigurationControl(vertx, runner, writer.prefix(),
+                        PgSupervisedContainer.PG_CTL, "psql", NODES.dataDirectory(), COMMAND_TIMEOUT))
+                    .store(store).lease(coordinator).positions(positionAdapters.getFirst()).clusterConfiguration(records).build();
+                return PgOperatorServer.listen(vertx, "127.0.0.1", 0, 0, tls.identity("server"), tls.trust("operator"),
+                    tls.token, status, records, actions);
+            }).compose(server -> {
+                var settings = new PgListenOptions("", 0, 3200, 3000, 5000, 10000, 30000, 1000, 200,
+                    URI.create("https://127.0.0.1:" + server.readPort() + "/writer"),
+                    stateDirectory.resolve("token").toString(), config.clusterId(), config.incarnation(),
+                    "B", stateDirectory.resolve("server.pem").toString());
+                var options = new PgConnectOptions().setHost(writer.host()).setPort(writer.mappedPort())
+                    .setDatabase("postgres").setUser("postgres").setPassword("postgres");
+                var scans = new java.util.concurrent.atomic.AtomicInteger();
+                var session = new PgListenSession(vertx, settings, () -> PgConnection.connect(vertx, options),
+                    (connection, attempt) -> connection.query("LISTEN writer_test").execute().mapEmpty(),
+                    attempt -> {
+                        scans.incrementAndGet();
+                        return Future.succeededFuture();
+                    }, () -> {});
+                String missing = STANDBYS.getFirst();
+                return session.start().compose(v -> {
+                    assertTrue(session.ready());
+                    assertEquals(1, scans.intValue());
+                    return NODES.node(missing).forceStop(runner, NODES.dataDirectory());
+                }).compose(v -> awaitPeerGone(control, missing, System.nanoTime() + TimeUnit.SECONDS.toNanos(10)))
+                    .compose(v -> dev.mars.peegeeq.api.async.AsyncLoop.repeatWhile(() ->
+                        vertx.timer(50).map(done -> session.ready())).timeout(12, TimeUnit.SECONDS))
+                    .map(v -> {
+                        assertFalse(session.ready());
+                        assertEquals(1, scans.intValue());
+                        return (Void) null;
+                    }).transform(TestCleanup.cleanup(session::close)).transform(TestCleanup.cleanup(server::stop));
+            }).onSuccess(v -> context.completeNow()).onFailure(context::failNow);
     }
 
     @Test void servingInstallsConfirmsPreparesPublishesAndOpensAdmissionForRevisionOne(VertxTestContext context) {

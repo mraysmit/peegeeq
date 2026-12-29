@@ -62,7 +62,7 @@ public final class PgOperatorServer {
                         error(request, 405, "GET required");
                         return;
                     }
-                    Future.succeededFuture().compose(ignored -> Objects.requireNonNull(actions.writerStatus()))
+                    Future.succeededFuture().compose(start -> Objects.requireNonNull(actions.writerStatus()))
                         .map(answer -> Objects.requireNonNull(answer, "Missing writer observation"))
                         .timeout(2, TimeUnit.SECONDS)
                         .onSuccess(answer -> reply(request, 200, answer))

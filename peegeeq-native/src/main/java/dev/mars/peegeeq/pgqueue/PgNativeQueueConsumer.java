@@ -16,6 +16,9 @@
 package dev.mars.peegeeq.pgqueue;
 
 import dev.mars.peegeeq.api.async.AsyncLoop;
+import dev.mars.peegeeq.db.connection.PgListenSession;
+import dev.mars.peegeeq.db.connection.PgListenOptions;
+import dev.mars.peegeeq.db.connection.PgCommitOutcomeUnknownException;
 import dev.mars.peegeeq.api.messaging.DeliveryOutcome;
 import dev.mars.peegeeq.api.messaging.Message;
 import dev.mars.peegeeq.api.messaging.MessageHandler;
@@ -93,10 +96,9 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
     private volatile Function<Message<T>, Future<DeliveryOutcome>> dispatcher;
     // Set only for a consumer group: the claim skips the messages this group refused.
     private volatile String exclusionGroupName;
-    private PgConnection subscriber;
-    // Reconnect/backoff state for LISTEN connection (dedicated, non-pooled)
-    private long listenReconnectTimerId = -1;
-    private int listenBackoffMs = 1000;
+    private volatile PgConnection subscriber;
+    private volatile PgListenSession listening;
+    private Future<Void> listenClose = Future.succeededFuture();
     private long pollingTimerId = -1;
     private long cleanupTimerId = -1;
     // One-shot wake-up for the earliest delayed message (LISTEN_NOTIFY_ONLY mode only)
@@ -181,12 +183,14 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
 
     /** @return true while a dedicated native LISTEN connection is open for this consumer. */
     public boolean hasActiveListenConnection() {
-        return subscriber != null;
+        var session = listening;
+        return session != null && session.ready();
     }
 
     /** @return true while a LISTEN reconnect timer is scheduled (backoff in progress). */
     public boolean hasPendingListenReconnect() {
-        return listenReconnectTimerId != -1;
+        var session = listening;
+        return session != null && session.reconnecting();
     }
 
     /** @return true once this consumer has been closed. */
@@ -268,7 +272,7 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
                             if (closed.get()) {
                                 logger.debug("Subscription aborted for topic: {} - consumer closed", topic);
                             } else if (mode == ConsumerMode.LISTEN_NOTIFY_ONLY) {
-                                logger.error("Error during subscription for topic: {}", topic, err);
+                                logger.warn("Error during subscription for topic: {}", topic, err);
                             } else {
                                 logger.warn("LISTEN setup failed for topic: {} (polling active as fallback): {}", topic, err.getMessage());
                             }
@@ -296,139 +300,59 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
     }
 
     private Future<Void> startListening() {
-        logger.debug("startListening() called for topic: {}, notifyChannel: {}", topic, notifyChannel);
-        if (!shouldMaintainListenSubscription()) {
-            logger.debug("Consumer is closed, skipping LISTEN setup for topic: {}", topic);
-            return Future.succeededFuture();
-        }
-
-        Vertx vertx = poolAdapter.getVertx();
-        if (vertx == null) {
-            logger.error("No Vert.x instance available from pool adapter; cannot start LISTEN for topic: {}", topic);
-            return Future.failedFuture("No Vert.x instance available from pool adapter for topic: " + topic);
-        }
-
-        return poolAdapter.connectDedicated()
-                .compose(conn -> conn.query("LISTEN \"" + notifyChannel + "\"")
-                        .execute()
-                        .map(conn))
-                .compose(conn -> {
-                    if (!shouldMaintainListenSubscription()) {
-                        return conn.close();
-                    }
-                    // Reset backoff on successful connect
-                    listenBackoffMs = 1000;
-                    this.subscriber = conn;
-                    logger.info("Started listening on channel: {}", notifyChannel);
-
-                    conn.notificationHandler(notification -> {
-                        if (shouldMaintainListenSubscription() && notifyChannel.equals(notification.getChannel())) {
-                            logger.debug("Received notification on channel: {}", notifyChannel);
-                            processAvailableMessages();
-                        }
-                    });
-                    conn.closeHandler(v -> {
-                        if (!shouldMaintainListenSubscription()) {
-                            logger.debug("LISTEN connection closed during shutdown for channel: {}", notifyChannel);
-                        } else {
-                            logger.warn("LISTEN connection closed unexpectedly for channel: {} - will reconnect", notifyChannel);
-                        }
-                        this.subscriber = null;
-                        scheduleListenReconnect();
-                    });
-                    conn.exceptionHandler(err -> {
-                        if (!shouldMaintainListenSubscription()) {
-                            logger.debug("LISTEN error during shutdown on channel {}: {}", notifyChannel,
-                                    err.getMessage());
-                        } else if (isListenOnlyMode()) {
-                            logger.error("LISTEN error on channel {}: {}", notifyChannel, err.getMessage());
-                        } else {
-                            logger.warn("LISTEN error on channel {} (polling active as fallback): {}", notifyChannel, err.getMessage());
-                        }
-                        try {
-                            conn.close()
-                                    .onFailure(closeError -> logger.warn(
-                                            "Failed to close LISTEN connection for channel {} after error: {}",
-                                            notifyChannel, closeError.getMessage(), closeError));
-                        } catch (Exception closeError) {
-                            logger.warn("Failed to initiate LISTEN connection close for channel {}: {}",
-                                    notifyChannel, closeError.getMessage(), closeError);
-                        }
-                    });
-
-                    ConsumerMode mode = consumerConfig != null ? consumerConfig.getMode() : ConsumerMode.HYBRID;
-                    if (mode == ConsumerMode.LISTEN_NOTIFY_ONLY) {
-                        return processAvailableMessagesAndAwait();
-                    }
-                    return Future.<Void>succeededFuture();
-                })
-                .onFailure(err -> {
-                    if (!shouldMaintainListenSubscription()) {
-                        logger.debug("Failed to start LISTEN during shutdown on channel {}: {}", notifyChannel,
-                                err.getMessage());
-                    } else if (isListenOnlyMode()) {
-                        logger.error("Failed to start LISTEN on channel {}: {}", notifyChannel, err.getMessage());
-                    } else {
-                        logger.warn("Failed to start LISTEN on channel {} (polling active as fallback): {}", notifyChannel, err.getMessage());
-                    }
-                    scheduleListenReconnect();
+        var options = PgListenOptions.from(configuration);
+        var vertx = poolAdapter.getVertx();
+        listening = new PgListenSession(vertx, options,
+            () -> PgConnection.connect(vertx, options.endpoint(poolAdapter.getConnectOptions())),
+            (connection, attempt) -> {
+                subscriber = connection;
+                connection.notificationHandler(notification -> {
+                    if (attempt.current() && notifyChannel.equals(notification.getChannel())) processAvailableMessages();
                 });
+                return connection.query("LISTEN \"" + notifyChannel + "\"").execute().mapEmpty();
+            }, this::recoverOneBatch, () -> {
+                if (drainRequested.compareAndSet(true, false)) {
+                    vertx.runOnContext(done -> AsyncLoop.repeatWhile(() ->
+                        drainOnce(false).map(Drain::runAgain)).onFailure(error ->
+                            logger.error("Deferred drain loop failed for topic {}", topic, error)));
+                }
+            });
+        return listening.start();
     }
 
     private Future<Void> stopListening() {
-        Vertx vertx = poolAdapter.getVertx();
-        if (vertx != null && listenReconnectTimerId != -1) {
-            vertx.cancelTimer(listenReconnectTimerId);
-            listenReconnectTimerId = -1;
-        }
-        if (subscriber != null) {
-            PgConnection connectionToClose = subscriber;
-            subscriber = null; // Clear reference first to prevent new operations
-
-            logger.debug("Executing UNLISTEN for channel: {}", notifyChannel);
-            return connectionToClose
-                    .query("UNLISTEN \"" + notifyChannel + "\"")
-                    .execute()
-                    .onSuccess(rs -> logger.info("Stopped listening on channel: {}", notifyChannel))
-                    .onFailure(err -> logger.warn(
-                            "Error during UNLISTEN for channel {}: {}", notifyChannel,
-                            err.getMessage(), err))
-                    .eventually(() -> connectionToClose.close()
-                            .onFailure(closeError -> logger.warn(
-                                    "Error closing connection after UNLISTEN on channel {}: {}",
-                                    notifyChannel, closeError.getMessage(), closeError)))
-                    .mapEmpty();
-        }
-        return Future.succeededFuture();
+        var session = listening;
+        listening = null;
+        subscriber = null;
+        if (session != null) listenClose = session.close();
+        return listenClose;
     }
 
-    private void scheduleListenReconnect() {
-        if (!shouldMaintainListenSubscription())
-            return;
-        Vertx vertx = poolAdapter.getVertx();
-        if (vertx == null) {
-            logger.error("Cannot schedule LISTEN reconnect: Vert.x is null");
-            return;
-        }
-        long delay = listenBackoffMs;
-        listenReconnectTimerId = vertx.setTimer(delay, id -> {
-            if (!shouldMaintainListenSubscription()) {
-                listenReconnectTimerId = -1;
-                return;
+    private Future<Void> recoverOneBatch(PgListenSession.Attempt attempt) {
+        return AsyncLoop.repeatWhile(() -> {
+            synchronized (lifecycleLock) {
+                attempt.requireCurrent();
+                if (!isSubscribed() || dispatcher == null || isClosed()) {
+                    return Future.failedFuture(new IllegalStateException("Inactive native subscription"));
+                }
+                int capacity = consumerConfig != null && consumerConfig.getConsumerThreads() > 0
+                    ? consumerConfig.getConsumerThreads() : configuration.getQueueConfig().getConsumerThreads();
+                if (processingInFlight.intValue() >= capacity) {
+                    return poolAdapter.getVertx().timer(Math.min(25, attempt.remainingMillis())).map(true);
+                }
+                Future<Void> batch = processAvailableMessagesInternal(true, attempt)
+                    .compose(done -> {
+                        attempt.requireCurrent();
+                        return scheduleDelayedMessageWakeupInternal(attempt);
+                    });
+                inFlightProcessing.add(batch);
+                return batch.andThen(done -> {
+                    synchronized (lifecycleLock) {
+                        inFlightProcessing.remove(batch);
+                    }
+                }).map(false);
             }
-            listenReconnectTimerId = -1;
-            logger.info("Reconnecting LISTEN on channel {} after {} ms", notifyChannel, delay);
-            startListening()
-                    .onFailure(error -> logger.warn(
-                            "LISTEN reconnect attempt failed for channel {}: {}",
-                            notifyChannel, error.getMessage(), error));
         });
-        // Exponential backoff capped at 30 seconds
-        listenBackoffMs = Math.min(listenBackoffMs * 2, 30_000);
-    }
-
-    private boolean shouldMaintainListenSubscription() {
-        return subscribed.get() && !closed.get();
     }
 
     private boolean isListenOnlyMode() {
@@ -516,6 +440,10 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
     }
 
     final void processAvailableMessages() {
+        if (listening != null && !hasActiveListenConnection()) {
+            drainRequested.set(true);
+            if (!hasActiveListenConnection() || !drainRequested.compareAndSet(true, false)) return;
+        }
         processAvailableMessagesAndAwait()
                 .onFailure(error -> logger.error(
                         "Message processing pipeline failed for topic {}: {}",
@@ -558,6 +486,10 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
                         subscribed.get(), dispatcher != null, closed.get(), topic);
                 return Future.succeededFuture(new Drain(null, false));
             }
+            if (listening != null && !hasActiveListenConnection()) {
+                drainRequested.set(true);
+                return Future.succeededFuture(new Drain(null, false));
+            }
             int maxThreads = consumerConfig != null && consumerConfig.getConsumerThreads() > 0
                     ? consumerConfig.getConsumerThreads()
                     : configuration.getQueueConfig().getConsumerThreads();
@@ -569,7 +501,7 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
                 return Future.succeededFuture(new Drain(null, false));
             }
             try {
-                processing = processAvailableMessagesInternal(first);
+                processing = processAvailableMessagesInternal(first, null);
                 inFlightProcessing.add(processing);
             } catch (Exception error) {
                 logDrainFailure(first, error);
@@ -598,7 +530,7 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
         }
     }
 
-    private Future<Void> processAvailableMessagesInternal(boolean first) {
+    private Future<Void> processAvailableMessagesInternal(boolean first, PgListenSession.Attempt recovery) {
         int reservedCapacity = 0;
         try {
             final Pool pool = poolAdapter.getPoolOrThrow();
@@ -656,7 +588,7 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
                         SET status = 'LOCKED', lock_until = now() + make_interval(secs => $3)
                         FROM c
                         WHERE q.id = c.id
-                        RETURNING q.id, q.payload, q.headers, q.correlation_id, q.message_group,
+                        RETURNING q.id, q.lock_until, q.payload, q.headers, q.correlation_id, q.message_group,
                                   q.retry_count, q.created_at,
                                   EXTRACT(EPOCH FROM (now() - q.created_at)) * 1000.0 AS delivery_latency_ms
                         """.formatted(startPositionCondition, filterCondition);
@@ -681,7 +613,7 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
                         SET status = 'LOCKED', lock_until = now() + make_interval(secs => $3)
                         FROM c
                         WHERE q.id = c.id
-                        RETURNING q.id, q.payload, q.headers, q.correlation_id, q.message_group,
+                        RETURNING q.id, q.lock_until, q.payload, q.headers, q.correlation_id, q.message_group,
                                   q.retry_count, q.created_at,
                                   EXTRACT(EPOCH FROM (now() - q.created_at)) * 1000.0 AS delivery_latency_ms
                         """.formatted(startPositionCondition);
@@ -702,7 +634,10 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
             }
             Vertx operationVertx = vertx;
             return executeOnVertxContext(operationVertx, () -> withRetry(operationVertx,
-                    () -> pool.withTransaction(conn -> claimMessages(conn, sql, params)),
+                    () -> poolAdapter.transaction(conn -> {
+                        if (recovery != null) recovery.requireCurrent();
+                        return claimMessages(conn, sql, params);
+                    }),
                     3, 50))
                     .transform(claimResult -> {
                         if (claimResult.failed()) {
@@ -721,7 +656,7 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
                         releaseProcessingCapacity(admittedCapacity - claimedMessages);
                         if (rows.size() == 0) {
                             logger.debug("No messages found for topic {}", topic);
-                            if (isListenOnlyMode()) {
+                            if (recovery == null && isListenOnlyMode()) {
                                 scheduleDelayedMessageWakeup();
                             }
                             return Future.succeededFuture();
@@ -729,7 +664,7 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
                         logger.debug("Processing {} messages for topic {}", rows.size(), topic);
                         List<Future<Void>> messagePipelines = new ArrayList<>();
                         for (Row row : rows) {
-                            messagePipelines.add(processReservedMessage(row));
+                            messagePipelines.add(processReservedMessage(row, recovery));
                         }
                         return Future.join(messagePipelines).map(ignored -> (Void) null);
                     })
@@ -788,10 +723,11 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
         }
     }
 
-    private Future<Void> processReservedMessage(Row row) {
+    private Future<Void> processReservedMessage(Row row, PgListenSession.Attempt recovery) {
         Future<Void> processing;
         try {
-            processing = processMessageWithoutTransaction(row);
+            if (recovery != null) recovery.requireCurrent();
+            processing = processMessageWithoutTransaction(row, recovery);
             if (processing == null) {
                 processing = Future.failedFuture(
                         new IllegalStateException("Reserved message processing returned null Future"));
@@ -816,7 +752,7 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
      * committed.
      * This prevents transaction rollback from undoing the LOCKED status.
      */
-    private Future<Void> processMessageWithoutTransaction(Row row) {
+    private Future<Void> processMessageWithoutTransaction(Row row, PgListenSession.Attempt recovery) {
         Long messageIdLong = row.getLong("id");
         String messageId = messageIdLong.toString();
 
@@ -894,7 +830,10 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
             return settleHandlerWithinVisibility(processingFuture, messageIdLong, messageId)
                     .compose(settlement -> {
                         try (var scope = TraceContextUtil.mdcScope(traceCtx)) {
+                            if (recovery != null) recovery.requireCurrent();
                             if (settlement.visibilityExpired()) {
+                                if (recovery != null) return Future.failedFuture(
+                                    new java.util.concurrent.TimeoutException("Recovery handler visibility expired"));
                                 return Future.succeededFuture();
                             }
 
@@ -904,7 +843,9 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
                                     return excludeMessage(messageIdLong, messageId);
                                 }
                                 if (outcome == DeliveryOutcome.UNAVAILABLE) {
-                                    return releaseUnavailableMessage(messageIdLong, messageId);
+                                    return releaseUnavailableMessage(messageIdLong, messageId).compose(done ->
+                                        recovery == null ? Future.succeededFuture()
+                                            : Future.failedFuture(new IllegalStateException("No group capacity")));
                                 }
                                 if (outcome != DeliveryOutcome.COMPLETED) {
                                     return handleProcessingFailure(messageIdLong, messageId,
@@ -915,7 +856,7 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
                                 metrics.recordMessageReceived(topic);
                                 metrics.recordMessageProcessed(
                                         topic, java.time.Duration.ofMillis(processingTime));
-                                return deleteMessage(messageIdLong, messageId);
+                                return deleteMessage(messageIdLong, messageId, row.getOffsetDateTime("lock_until"));
                             }
 
                             Throwable processingError = settlement.failure();
@@ -925,7 +866,8 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
                                     messageIdLong,
                                     messageId,
                                     previousRetryCount + 1,
-                                    processingError);
+                                    processingError).compose(done -> recovery == null ? Future.succeededFuture()
+                                        : Future.failedFuture(processingError));
                         }
                     });
 
@@ -1012,7 +954,7 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
             String retrySql = "UPDATE queue_messages "
                     + "SET status = 'AVAILABLE', lock_until = NULL, retry_count = $2 WHERE id = $1";
 
-            java.util.function.Supplier<Future<Boolean>> settle = () -> pool.withTransaction(conn ->
+            java.util.function.Supplier<Future<Boolean>> settle = () -> poolAdapter.transaction(conn ->
                     conn.preparedQuery(lockSql).execute(Tuple.of(messageIdLong)).compose(rows -> {
                         if (rows.size() == 0) {
                             return Future.succeededFuture(Boolean.FALSE);
@@ -1073,7 +1015,7 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
                     ON CONFLICT (message_id, group_name) DO NOTHING
                     """;
             String releaseSql = "UPDATE queue_messages SET status = 'AVAILABLE', lock_until = NULL WHERE id = $1";
-            java.util.function.Supplier<Future<Void>> exclude = () -> pool.withTransaction(conn ->
+            java.util.function.Supplier<Future<Void>> exclude = () -> poolAdapter.transaction(conn ->
                     conn.preparedQuery(excludeSql).execute(Tuple.of(messageIdLong, groupName))
                             .compose(inserted -> conn.preparedQuery(releaseSql).execute(Tuple.of(messageIdLong)))
                             .mapEmpty());
@@ -1113,7 +1055,7 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
                         visible_at = now() + make_interval(secs => $2)
                     WHERE id = $1
                     """;
-            java.util.function.Supplier<Future<Void>> release = () -> pool.withTransaction(conn ->
+            java.util.function.Supplier<Future<Void>> release = () -> poolAdapter.transaction(conn ->
                     conn.preparedQuery(sql).execute(Tuple.of(messageIdLong, delaySeconds)).mapEmpty());
             Vertx vertx = poolAdapter.getVertx();
             if (vertx == null && Vertx.currentContext() != null) {
@@ -1133,22 +1075,20 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
         }
     }
 
-    private Future<Void> deleteMessage(Long messageIdLong, String messageId) {
+    private Future<Void> deleteMessage(Long messageIdLong, String messageId, OffsetDateTime lockUntil) {
         try {
             Pool pool = poolAdapter.getPoolOrThrow();
-            String sql = "DELETE FROM queue_messages WHERE id = $1";
+            String sql = "DELETE FROM queue_messages WHERE id = $1 AND status = 'LOCKED' AND lock_until = $2";
             Vertx vertx = poolAdapter.getVertx();
             if (vertx == null && Vertx.currentContext() != null) {
                 vertx = Vertx.currentContext().owner();
             }
 
-            Future<?> deletion = vertx == null
-                    ? pool.withTransaction(conn ->
-                            conn.preparedQuery(sql).execute(Tuple.of(messageIdLong)))
-                    : withRetry(vertx,
-                            () -> pool.withTransaction(conn ->
-                                    conn.preparedQuery(sql).execute(Tuple.of(messageIdLong))),
-                            3, 50);
+            Future<Void> deletion = withRetry(vertx, () -> poolAdapter.transaction(conn ->
+                conn.preparedQuery(sql).execute(Tuple.of(messageIdLong, lockUntil)).map(rows -> {
+                    if (rows.rowCount() != 1) throw new IllegalStateException("Claim lost before acknowledgement");
+                    return (Void) null;
+                })), 3, 50);
             return deletion
                     .map(ignored -> (Void) null)
                     .onSuccess(result -> logger.debug("Deleted processed message: {}", messageId))
@@ -1187,10 +1127,10 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
             }
 
             Future<?> reset = vertx == null
-                    ? pool.withTransaction(conn -> conn.preparedQuery(sql)
+                    ? poolAdapter.transaction(conn -> conn.preparedQuery(sql)
                             .execute(Tuple.of(messageIdLong, retryCount)))
                     : withRetry(vertx,
-                            () -> pool.withTransaction(conn -> conn.preparedQuery(sql)
+                            () -> poolAdapter.transaction(conn -> conn.preparedQuery(sql)
                                     .execute(Tuple.of(messageIdLong, retryCount))),
                             3, 50);
             return reset
@@ -1223,7 +1163,7 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
                     """;
 
             java.util.function.Supplier<Future<Void>> moveOperation = () ->
-                    pool.withTransaction(conn -> conn.preparedQuery(selectSql)
+                    poolAdapter.transaction(conn -> conn.preparedQuery(selectSql)
                             .execute(Tuple.of(messageIdLong))
                             .compose(selectResult -> {
                                 if (selectResult.size() == 0) {
@@ -1310,7 +1250,7 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
                 return;
             }
             try {
-                lookup = scheduleDelayedMessageWakeupInternal();
+                lookup = scheduleDelayedMessageWakeupInternal(null);
                 inFlightProcessing.add(lookup);
             } catch (Exception error) {
                 logger.error("Error starting delayed-message lookup for topic {}: {}",
@@ -1337,7 +1277,7 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
                 });
     }
 
-    private Future<Void> scheduleDelayedMessageWakeupInternal() {
+    private Future<Void> scheduleDelayedMessageWakeupInternal(PgListenSession.Attempt recovery) {
         final Pool pool = poolAdapter.getPoolOrThrow();
         // The delay is computed on the database clock, the same clock the claim query uses.
         String sql = """
@@ -1348,6 +1288,7 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
 
         return pool.withConnection(conn -> conn.preparedQuery(sql).execute(Tuple.of(topic)))
                 .map(rows -> {
+                    if (recovery != null) recovery.requireCurrent();
                     Double delayMs = rows.iterator().next().getDouble("delay_ms");
                     if (delayMs == null) {
                         return (Void) null;
@@ -1357,7 +1298,7 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
                         throw new IllegalStateException(
                                 "No Vert.x instance available to schedule delayed-message wake-up for topic " + topic);
                     }
-                    long delay = Math.max(1L, (long) Math.ceil(delayMs) + 1L);
+                    long delay = Math.max(1L, (long) Math.ceil(Math.min(delayMs, Integer.MAX_VALUE - 1L)) + 1L);
                     synchronized (lifecycleLock) {
                         if (closed.get() || !subscribed.get()) {
                             return (Void) null;
@@ -1444,7 +1385,7 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
 
         record CleanupResult(int deadLettered, int released) {
         }
-        java.util.function.Supplier<Future<CleanupResult>> operation = () -> pool.withTransaction(conn ->
+        java.util.function.Supplier<Future<CleanupResult>> operation = () -> poolAdapter.transaction(conn ->
                 conn.preparedQuery(deadLetterSql).execute(Tuple.of(topic, maxRetries, reason))
                         .compose(dead -> conn.preparedQuery(updateSql).execute(Tuple.of(topic))
                                 .map(released -> new CleanupResult(dead.rowCount(), released.rowCount()))));
@@ -1627,7 +1568,7 @@ public class PgNativeQueueConsumer<T> implements NativeGroupConsumer<T> {
      * Retries are applied for serialization failures (40001) and deadlocks (40P01).
      */
     private static boolean isRetryable(Throwable t) {
-        if (t == null)
+        if (t == null || t instanceof PgCommitOutcomeUnknownException)
             return false;
         // Unwrap
         Throwable cause = t;

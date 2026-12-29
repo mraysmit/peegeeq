@@ -67,6 +67,14 @@ public class VertxPoolAdapter {
         return this.pool;
     }
 
+    <T> Future<T> transaction(java.util.function.Function<io.vertx.sqlclient.SqlConnection, Future<T>> operation) {
+        if (connectOptionsProvider instanceof dev.mars.peegeeq.db.provider.PgDatabaseService database) {
+            var manager = database.getClientFactory().getConnectionManager();
+            if (manager.getExistingPool(null) == pool) return manager.withTransaction(null, operation);
+        }
+        return pool.withTransaction(operation);
+    }
+
     /**
      * Gets the pool or throws if not available.
      *
@@ -99,6 +107,12 @@ public class VertxPoolAdapter {
             return null;
         }
         return connectOptionsProvider.getConnectOptions();
+    }
+
+    dev.mars.peegeeq.db.connection.PgListenOptions listenOptions() {
+        return dev.mars.peegeeq.db.connection.PgListenOptions.from(
+            connectOptionsProvider instanceof dev.mars.peegeeq.db.provider.PgDatabaseService database
+                ? database.getPeeGeeQConfiguration() : null);
     }
 
     /**

@@ -3,7 +3,11 @@ package dev.mars.peegeeq.bitemporal;
 import dev.mars.peegeeq.api.BiTemporalEvent;
 import dev.mars.peegeeq.api.EventStore;
 import dev.mars.peegeeq.api.messaging.MessageHandler;
+import dev.mars.peegeeq.db.connection.PgListenSession;
+import dev.mars.peegeeq.api.lifecycle.CloseSteps;
 import io.vertx.core.Future;
+import java.util.Objects;
+import java.util.concurrent.TimeUnit;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import org.slf4j.Logger;
@@ -23,6 +27,8 @@ final class DurableBiTemporalDelivery<T> {
     private Future<Void> startup = Future.succeededFuture();
     private Future<Void> closing;
     private long timer = -1;
+    private PgListenSession session;
+    private PgListenSession.Attempt owner;
     private boolean running;
     private boolean dirty;
     private boolean suspended;
@@ -41,38 +47,78 @@ final class DurableBiTemporalDelivery<T> {
 
     synchronized Future<Void> start() {
         if (stopped) return Future.failedFuture(new IllegalStateException("Delivery is stopped"));
-        startup = events.subscribe(null, message -> wake()).compose(v -> {
+        if (!(events instanceof PgBiTemporalEventStore<?> store)) {
+            return Future.failedFuture(new IllegalStateException("Durable replay requires a PostgreSQL event store"));
+        }
+        var notifications = store.notifications();
+        session = notifications.durableSession(this::signal, this::initialize,
+            () -> vertx.runOnContext(v -> drainHints()));
+        startup = session.start().map(v -> {
             synchronized (this) {
-                if (stopped) return Future.failedFuture(new IllegalStateException("Delivery stopped during startup"));
-                timer = vertx.setPeriodic(1000, id -> wake().onFailure(this::fail));
+                if (stopped) throw new IllegalStateException("Delivery stopped during startup");
+                timer = vertx.setPeriodic(notifications.settings().poll(), id -> signal());
             }
-            return wake();
-        }).onFailure(this::fail);
+            return (Void) null;
+        });
         return startup;
+    }
+
+    synchronized boolean ready() {
+        return !stopped && !suspended && session != null && session.ready();
+    }
+
+    private synchronized Future<Void> initialize(PgListenSession.Attempt attempt) {
+        // A timeout retires the connection. The old transaction and lease must still settle.
+        return current.transform(previous -> {
+            if (previous.failed()) logger.warn("Previous replay failed for {}", key, previous.cause());
+            synchronized (this) {
+                attempt.requireCurrent();
+                if (stopped || suspended) return Future.failedFuture(new IllegalStateException("Delivery is inactive"));
+                owner = attempt;
+                return scan(attempt);
+            }
+        });
+    }
+
+    private synchronized void signal() {
+        if (stopped || suspended) return;
+        dirty = true;
+        drainHints();
+    }
+
+    private synchronized void drainHints() {
+        if (dirty && !running && ready()) {
+            wake().onFailure(error -> logger.warn("Reconciliation failed for {}", key, error));
+        }
     }
 
     synchronized Future<Void> wake() {
         if (stopped || suspended) return Future.succeededFuture();
         dirty = true;
+        if (!ready()) return Future.failedFuture(new IllegalStateException("LISTEN is unavailable"));
         if (running) return current;
+        var attempt = owner;
+        return scan(attempt).timeout(attempt.remainingMillis(), TimeUnit.MILLISECONDS)
+            .onFailure(attempt::failed);
+    }
+
+    private Future<Void> scan(PgListenSession.Attempt attempt) {
         running = true;
         dirty = false;
         Promise<Void> pass = Promise.promise();
         current = pass.future();
-        coordinator.replay(key, events, handler, batchSize)
-            .onSuccess(v -> {
-                synchronized (this) {
-                    running = false;
-                    pass.complete();
-                    if (dirty && !stopped && !suspended) wake().onFailure(this::fail);
-                }
-            }).onFailure(error -> {
-                synchronized (this) {
-                    running = false;
-                    fail(error);
-                    pass.fail(error);
-                }
-            });
+        Future.succeededFuture().compose(v -> coordinator.replay(key, events, message ->
+            Future.succeededFuture().compose(ignored -> Objects.requireNonNull(handler.handle(message),
+                "Handler returned a null Future")).onFailure(error -> {
+                    if (attempt.current()) fail(error);
+                    else logger.warn("Retired replay handler failed for {}", key, error);
+                }), batchSize, attempt)).onComplete(result -> {
+                    synchronized (this) {
+                        running = false;
+                        pass.handle(result);
+                        if (result.succeeded()) vertx.runOnContext(v -> drainHints());
+                    }
+                });
         return pass.future();
     }
 
@@ -92,7 +138,10 @@ final class DurableBiTemporalDelivery<T> {
     private synchronized void fail(Throwable error) {
         stopped = true;
         if (timer != -1) vertx.cancelTimer(timer);
-        if (completion.tryFail(error)) logger.error("Durable delivery failed for {}", key, error);
+        if (completion.tryFail(error)) {
+            logger.error("Durable delivery failed for {}", key, error);
+            if (session != null) session.close().onFailure(e -> logger.warn("Failed to close LISTEN for {}", key, e));
+        }
     }
 
     synchronized Future<Void> close() {
@@ -101,10 +150,16 @@ final class DurableBiTemporalDelivery<T> {
         if (timer != -1) vertx.cancelTimer(timer);
         // Delivery errors are logged and propagated through completion, independently of
         // whether resource cleanup succeeds. A failed handler must not prevent cleanup/restart.
-        closing = Future.join(startup, current).transform(delivered -> {
-            if (delivered.failed()) fail(delivered.cause());
-            return events.close();
+        Future<Void> disconnected = session == null ? Future.succeededFuture() : session.close();
+        Future<Void> settled = Future.join(startup, current).transform(delivered -> {
+            if (delivered.failed()) {
+                completion.tryFail(delivered.cause());
+                logger.warn("Durable delivery ended for {}", key, delivered.cause());
+            }
+            return Future.succeededFuture();
         });
+        closing = CloseSteps.after(Future.join(disconnected, settled).mapEmpty(), logger)
+            .then("event store", events::close).result();
         return closing.onSuccess(v -> completion.tryComplete()).onFailure(this::fail);
     }
 }

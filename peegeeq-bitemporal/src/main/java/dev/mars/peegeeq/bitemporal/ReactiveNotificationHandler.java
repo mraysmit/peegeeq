@@ -25,7 +25,8 @@ import dev.mars.peegeeq.api.messaging.SimpleMessage;
 import dev.mars.peegeeq.api.tracing.TraceContextUtil;
 import dev.mars.peegeeq.api.tracing.TraceCtx;
 import io.vertx.core.Future;
-import io.vertx.core.Promise;
+import dev.mars.peegeeq.db.connection.PgListenOptions;
+import dev.mars.peegeeq.db.connection.PgListenSession;
 import io.vertx.core.Vertx;
 import io.vertx.pgclient.PgConnection;
 import io.vertx.pgclient.PgConnectOptions;
@@ -40,7 +41,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.regex.Pattern;
 
@@ -80,12 +81,11 @@ public class ReactiveNotificationHandler<T> {
 
     // Connection management
     private volatile PgConnection listenConnection;
-    private volatile boolean active = false;
-    private volatile boolean shutdown = false;
-    private volatile Future<Void> startInProgress;
-    private final AtomicInteger reconnectAttempts = new AtomicInteger(0);
-    private static final int MAX_RECONNECT_ATTEMPTS = 5;
-    private static final long BASE_RECONNECT_DELAY = 1000; // 1 second
+    private final PgListenOptions settings;
+    private volatile PgListenSession session;
+    private volatile PgListenSession.Attempt owner;
+    private volatile boolean shutdown;
+    private Future<Void> stopping;
 
     // Subscriber handler failure escalation (same pattern as PeeGeeQManager timer failures):
     // isolated failures log at WARN; consecutive failures at the threshold escalate to ERROR.
@@ -118,9 +118,16 @@ public class ReactiveNotificationHandler<T> {
             ObjectMapper objectMapper, Class<T> payloadType,
             Function<String, Future<BiTemporalEvent<T>>> eventRetriever,
             String schema, String tableName) {
-        // Simple assignment following PgNativeQueueConsumer pattern
+        this(vertx, connectOptions, objectMapper, payloadType, eventRetriever, schema, tableName, PgListenOptions.from(null));
+    }
+
+    ReactiveNotificationHandler(Vertx vertx, PgConnectOptions connectOptions,
+            ObjectMapper objectMapper, Class<T> payloadType,
+            Function<String, Future<BiTemporalEvent<T>>> eventRetriever,
+            String schema, String tableName, PgListenOptions settings) {
+        this.settings = settings;
         this.vertx = vertx;
-        this.connectOptions = connectOptions;
+        this.connectOptions = settings.endpoint(connectOptions);
         this.objectMapper = objectMapper;
         this.eventRetriever = eventRetriever;
         this.schema = Objects.requireNonNull(schema, "schema cannot be null");
@@ -316,174 +323,41 @@ public class ReactiveNotificationHandler<T> {
      *
      * @return Future that completes when the handler is started
      */
-    public Future<Void> start() {
-        return start(true);
+    public synchronized Future<Void> start() {
+        if (stopping != null && !stopping.isComplete()) return stopping.compose(v -> start());
+        if (session == null) {
+            shutdown = false;
+            session = new PgListenSession(vertx, settings, this::connectReactive, (connection, attempt) -> {
+                owner = attempt;
+                listenConnection = connection;
+                listeningChannels.clear();
+                connection.notificationHandler(notification -> vertx.runOnContext(v -> {
+                    if (attempt.current()) handleNotification(notification.getChannel(), notification.getPayload(), attempt);
+                }));
+                return replayListenChannelsForExistingSubscriptions(attempt);
+            }, attempt -> Future.succeededFuture(), () -> {});
+        }
+        return session.start();
     }
 
-    private Future<Void> start(boolean explicitStart) {
-        if (active) {
-            return Future.succeededFuture();
-        }
+    PgListenOptions settings() { return settings; }
 
-        Future<Void> inProgress = startInProgress;
-        if (inProgress != null) {
-            return inProgress;
-        }
-
-        if (connectOptions == null) {
-            return Future.failedFuture(new IllegalStateException("Connection options not set"));
-        }
-
-        Promise<Void> promise;
-        synchronized (this) {
-            if (active) {
-                return Future.succeededFuture();
-            }
-            if (startInProgress != null) {
-                return startInProgress;
-            }
-
-            if (!explicitStart && shutdown) {
-                return Future.failedFuture(
-                        new IllegalStateException("Notification handler stopped before reconnect"));
-            }
-            if (explicitStart) {
-                // An explicit start can restart a previously stopped handler.
-                this.shutdown = false;
-            }
-            logger.info("Starting reactive notification handler for bi-temporal events");
-
-            promise = Promise.promise();
-            startInProgress = promise.future();
-        }
-
-        // Connect to PostgreSQL using Vert.x reactive patterns
-        connectReactive()
-                .onSuccess(conn -> {
-                    synchronized (this) {
-                        startInProgress = null;
-                    }
-
-                    if (shutdown) {
-                        IllegalStateException stopped = new IllegalStateException(
-                                "Notification handler was stopped during startup");
-                        closeListenConnection(conn)
-                                .onSuccess(v -> promise.fail(stopped))
-                                .onFailure(closeError -> {
-                                    stopped.addSuppressed(closeError);
-                                    promise.fail(stopped);
-                                });
-                        return;
-                    }
-
-                    this.listenConnection = conn;
-                    this.active = true;
-
-                    logger.debug("Successfully established reactive LISTEN connection to PostgreSQL");
-
-                    // Set up notification handler - following peegeeq-native pattern
-                    conn.notificationHandler(notification -> {
-                        String channel = notification.getChannel();
-                        String payload = notification.getPayload();
-
-                        logger.debug("Received reactive notification on channel '{}': {}", channel, payload);
-
-                        // Process notification on Vert.x context for proper event-loop execution
-                        vertx.runOnContext(v -> handleNotification(channel, payload));
-                    });
-
-                    // Set up connection close handler for automatic reconnection
-                    conn.closeHandler(v -> {
-                        logger.warn("Reactive LISTEN connection closed, attempting reconnection");
-                        this.listenConnection = null;
-                        this.active = false;
-                        scheduleReconnect();
-                    });
-
-                    replayListenChannelsForExistingSubscriptions()
-                            .onSuccess(v -> {
-                                // Reset reconnect attempts on successful connection
-                                this.reconnectAttempts.set(0);
-                                promise.complete();
-                            })
-                            .onFailure(error -> {
-                                logger.warn("Failed to re-establish LISTEN channels after connect: {}",
-                                        error.getMessage(), error);
-                                this.listenConnection = null;
-                                this.active = false;
-                                closeListenConnection(conn)
-                                        .onSuccess(v -> promise.fail(error))
-                                        .onFailure(closeError -> {
-                                            if (closeError != error) {
-                                                error.addSuppressed(closeError);
-                                            }
-                                            promise.fail(error);
-                                        });
-                            });
-                })
-                .onFailure(error -> {
-                    synchronized (this) {
-                        startInProgress = null;
-                    }
-                    logger.warn("Failed to establish reactive LISTEN connection: {}", error.getMessage());
-                    promise.fail(error);
-                });
-
-        return promise.future();
+    PgListenSession durableSession(Runnable wake, Function<PgListenSession.Attempt, Future<Void>> replay,
+                                   Runnable initialized) {
+        String channel = createSafeChannelName(schema + "_bitemporal_events_", tableName, null);
+        validateChannelName(channel);
+        return new PgListenSession(vertx, settings, this::connectReactive, (connection, attempt) -> {
+            connection.notificationHandler(notification -> {
+                if (attempt.current() && channel.equals(notification.getChannel())) wake.run();
+            });
+            return listenOnChannel(connection, channel);
+        }, replay, initialized);
     }
 
-    private void scheduleReconnect() {
-        if (shutdown) {
-            logger.debug("Skipping reconnection attempt - handler is shutting down");
-            return;
-        }
-        if (active) {
-            return;
-        }
-        if (reconnectAttempts.intValue() >= MAX_RECONNECT_ATTEMPTS) {
-            logger.error(
-                    "Exhausted all reconnection attempts ({}/{}). Reactive notifications will not be available until manual restart.",
-                    reconnectAttempts.intValue(), MAX_RECONNECT_ATTEMPTS);
-            return;
-        }
-
-        int attempt = reconnectAttempts.incrementAndGet();
-        long delay = BASE_RECONNECT_DELAY * (1L << Math.min(attempt - 1, 5));
-        logger.info("Attempting to reconnect reactive notification handler (attempt {}/{})",
-                attempt, MAX_RECONNECT_ATTEMPTS);
-
-        vertx.timer(delay)
-                .compose(timerId -> {
-                    if (shutdown || active) {
-                        return Future.succeededFuture();
-                    }
-                    return start(false);
-                })
-                .onSuccess(result -> {
-                    if (active) {
-                        reconnectAttempts.set(0);
-                        logger.info("Successfully reconnected reactive notification handler");
-                    }
-                })
-                .onFailure(error -> {
-                    if (shutdown) {
-                        logger.debug("Reconnect attempt ended while handler was shutting down");
-                        return;
-                    }
-                    logger.warn("Failed to reconnect reactive notification handler (attempt {}/{}): {}",
-                            reconnectAttempts.intValue(), MAX_RECONNECT_ATTEMPTS, error.getMessage());
-                    scheduleReconnect();
-                });
-    }
-
-    private Future<Void> replayListenChannelsForExistingSubscriptions() {
+    private Future<Void> replayListenChannelsForExistingSubscriptions(PgListenSession.Attempt attempt) {
         if (subscriptions.isEmpty()) {
             return Future.succeededFuture();
         }
-
-        // Channel state belongs to a connection; rebuild after reconnect so stale
-        // in-memory flags don't suppress LISTEN commands.
-        listeningChannels.clear();
 
         Set<String> distinctEventTypes = new LinkedHashSet<>();
         for (SubscriptionKey key : subscriptions.keySet()) {
@@ -492,7 +366,7 @@ public class ReactiveNotificationHandler<T> {
 
         Future<Void> replayFuture = Future.succeededFuture();
         for (String eventType : distinctEventTypes) {
-            replayFuture = replayFuture.compose(v -> setupListenChannels(eventType));
+            replayFuture = replayFuture.compose(v -> setupListenChannels(eventType, attempt));
         }
         return replayFuture;
     }
@@ -540,30 +414,27 @@ public class ReactiveNotificationHandler<T> {
      *
      * @return Future that completes when the handler is stopped
      */
-    public Future<Void> stop() {
-        logger.info("Stopping reactive notification handler");
-        this.shutdown = true; // Signal shutdown to prevent reconnection attempts
-        this.active = false;
-
-        PgConnection connectionToClose = this.listenConnection;
-        this.listenConnection = null;
-
-        if (connectionToClose != null) {
-            // Execute UNLISTEN commands for all channels with proper quoting
-            Future<Void> unlistenFuture = Future.succeededFuture();
-            for (String channel : listeningChannels) {
-                unlistenFuture = unlistenFuture.compose(v -> unlistenChannel(connectionToClose, channel));
+    public synchronized Future<Void> stop() {
+        if (session == null) return stopping == null ? Future.succeededFuture() : stopping;
+        shutdown = true;
+        var previous = session;
+        session = null;
+        owner = null;
+        listenConnection = null;
+        var channels = Set.copyOf(listeningChannels);
+        listeningChannels.clear();
+        subscriptions.clear();
+        stopping = previous.close(connection -> {
+            Future<Void> unlisten = Future.succeededFuture();
+            for (String channel : channels) {
+                unlisten = unlisten.compose(v -> unlistenChannel(connection, channel));
             }
-
-            // Always attempt to close the connection, even if UNLISTEN failed.
-            return unlistenFuture.transform(unlistenResult ->
-                    closeListenConnection(connectionToClose).transform(closeResult ->
-                            completeStop(unlistenResult.cause(), closeResult.cause())));
-        } else {
-            this.listeningChannels.clear();
-            this.subscriptions.clear();
-            return Future.succeededFuture();
-        }
+            return unlisten.timeout(settings.probe(), TimeUnit.MILLISECONDS).transform(result ->
+                Future.succeededFuture().compose(v -> closeListenConnection(connection))
+                    .timeout(settings.connect(), TimeUnit.MILLISECONDS)
+                    .transform(closed -> completeStop(result.cause(), closed.cause())));
+        });
+        return stopping;
     }
 
     private Future<Void> completeStop(Throwable unlistenError, Throwable closeError) {
@@ -618,7 +489,7 @@ public class ReactiveNotificationHandler<T> {
      * @param handler     The message handler
      * @return Future that completes when the subscription is established
      */
-    public Future<Void> subscribe(String eventType, String aggregateId, MessageHandler<BiTemporalEvent<T>> handler) {
+    public synchronized Future<Void> subscribe(String eventType, String aggregateId, MessageHandler<BiTemporalEvent<T>> handler) {
         if (handler == null) {
             return Future.failedFuture(new IllegalArgumentException("Handler cannot be null"));
         }
@@ -632,22 +503,28 @@ public class ReactiveNotificationHandler<T> {
             return Future.failedFuture(e);
         }
 
-        if (!active) {
+        if (!isActive()) {
             return Future.failedFuture(new IllegalStateException("Notification handler is not active"));
         }
 
         // Store subscription handlers by structured key.
         // Multiple handlers can subscribe to the same key without overwriting.
         SubscriptionKey key = SubscriptionKey.of(eventType, aggregateId);
-    subscriptions.computeIfAbsent(key, ignored -> new CopyOnWriteArrayList<>()).add(handler);
+        subscriptions.computeIfAbsent(key, ignored -> new CopyOnWriteArrayList<>()).add(handler);
 
         // Set up PostgreSQL LISTEN commands - following original pattern
-        return setupListenChannels(eventType)
+        var attempt = owner;
+        return Future.succeededFuture().compose(v -> setupListenChannels(eventType, attempt))
                 .onSuccess(v -> logger.debug("Reactive subscription established for eventType='{}', aggregateId='{}'",
                         eventType, aggregateId))
         .onFailure(error -> {
             removeSubscriptionHandler(key, handler);
-            logger.error("Failed to establish reactive subscription: {}", error.getMessage());
+            if (attempt.current()) {
+                logger.error("Failed to establish reactive subscription: {}", error.getMessage());
+                attempt.failed(error);
+            } else {
+                logger.debug("Subscription ended on a retired connection", error);
+            }
         });
     }
 
@@ -663,7 +540,8 @@ public class ReactiveNotificationHandler<T> {
      * Uses proper PostgreSQL identifier quoting to prevent SQL injection.
      * Uses createSafeChannelName to ensure channel names stay within 63-character limit.
      */
-    private Future<Void> setupListenChannels(String eventType) {
+    private Future<Void> setupListenChannels(String eventType, PgListenSession.Attempt attempt) {
+        attempt.requireCurrent();
         if (listenConnection == null) {
             return Future.failedFuture(new IllegalStateException("No active connection"));
         }
@@ -677,23 +555,30 @@ public class ReactiveNotificationHandler<T> {
         if (eventType == null || isWildcardPattern(eventType)) {
             // All events (null) or wildcard pattern: listen on general channel only
             // Wildcard filtering is done in handleNotification
-            return ensureChannelListening(generalChannel);
+            return ensureChannelListening(generalChannel, attempt);
         } else {
             // Exact match: listen ONLY on type-specific channel
             String eventTypeSuffix = toChannelSuffix(eventType);
             String typeChannel = createSafeChannelName(prefix, tableName, eventTypeSuffix);
-            return ensureChannelListening(typeChannel);
+            return ensureChannelListening(typeChannel, attempt);
         }
     }
 
-    private Future<Void> ensureChannelListening(String channel) {
+    private Future<Void> ensureChannelListening(String channel, PgListenSession.Attempt attempt) {
         validateChannelName(channel);
         if (listeningChannels.contains(channel)) {
             return Future.succeededFuture();
         }
 
         return listenOnChannel(listenConnection, channel)
-                .onSuccess(v -> listeningChannels.add(channel));
+                .timeout(settings.initialization(), TimeUnit.MILLISECONDS)
+                .map(v -> {
+                    synchronized (this) {
+                        attempt.requireCurrent();
+                        listeningChannels.add(channel);
+                    }
+                    return null;
+                });
     }
 
     private void removeSubscriptionHandler(SubscriptionKey key, MessageHandler<BiTemporalEvent<T>> handler) {
@@ -712,7 +597,7 @@ public class ReactiveNotificationHandler<T> {
      * multiple channels (e.g., both '{schema}_bitemporal_events_{table}' general channel
      * and '{schema}_bitemporal_events_{table}_{event_type}' type-specific channel).
      */
-    private void handleNotification(String channel, String payload) {
+    private void handleNotification(String channel, String payload, PgListenSession.Attempt attempt) {
         try {
             // Parse the notification payload - following original pattern
             JsonNode payloadJson = objectMapper.readTree(payload);
@@ -751,6 +636,7 @@ public class ReactiveNotificationHandler<T> {
             // pattern
             eventRetriever.apply(eventId)
                     .onSuccess(event -> {
+                        if (!attempt.current()) return;
                         if (event == null) {
                             logger.warn("Event {} not found in database after reactive notification", eventId);
                             return;
@@ -882,6 +768,7 @@ public class ReactiveNotificationHandler<T> {
      * @return true if the handler is active
      */
     public boolean isActive() {
-        return active;
+        var current = session;
+        return current != null && current.ready();
     }
 }

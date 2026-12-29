@@ -12,6 +12,8 @@ import dev.mars.peegeeq.api.subscription.BiTemporalSubscriptionService;
 import dev.mars.peegeeq.api.subscription.DurableSubscriptionCoordinator;
 import dev.mars.peegeeq.api.subscription.SubscriptionState;
 import dev.mars.peegeeq.db.util.PostgreSqlIdentifierValidator;
+import dev.mars.peegeeq.db.connection.PgListenSession;
+import java.util.concurrent.TimeUnit;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.sqlclient.Pool;
@@ -212,14 +214,37 @@ public final class DurableBiTemporalSubscriptionCoordinator implements BiTempora
         }
     }
 
+    public synchronized boolean isReady(String table, String name, String group) {
+        var delivery = deliveries.get(new SubscriptionKey(table, name, group));
+        return delivery != null && delivery.ready();
+    }
+
+    /** A pass never extends its deadline when a new page or notification arrives. */
+    private record Pass(PgListenSession.Attempt owner, long deadline) {
+        long remaining() {
+            if (owner == null) return Long.MAX_VALUE;
+            owner.requireCurrent();
+            long nanos = deadline - System.nanoTime();
+            if (nanos <= 0) throw new IllegalStateException("Replay deadline expired");
+            return Math.max(1, TimeUnit.NANOSECONDS.toMillis(nanos));
+        }
+
+        Future<Void> observe(Future<Void> handler) {
+            return owner == null ? handler : handler.timeout(remaining(), TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private static final Pass MANUAL = new Pass(null, 0);
+
     <T> Future<Void> replay(SubscriptionKey key, EventStore<T> events,
-            MessageHandler<BiTemporalEvent<T>> handler, int batchSize) {
-        return find(pool, key, false).compose(info -> info.isActive()
-            ? withLease(key, lease -> pool.withTransaction(connection -> stableMaximumId(connection, key))
-                .compose(boundary -> replayPages(key, events, handler, batchSize, boundary, lease)))
-                .transform(result -> result.cause() instanceof LeaseOwnedException ? Future.succeededFuture()
-                    : result.failed() ? Future.failedFuture(result.cause()) : Future.succeededFuture())
-            : Future.succeededFuture());
+            MessageHandler<BiTemporalEvent<T>> handler, int batchSize, PgListenSession.Attempt owner) {
+        var pass = new Pass(owner, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(owner.remainingMillis()));
+        return find(pool, key, false).compose(info -> {
+            pass.remaining();
+            if (!info.isActive()) throw new IllegalStateException("Subscription is not active");
+            return withLease(key, lease -> pool.withTransaction(connection -> stableMaximumId(connection, key, pass))
+                .compose(boundary -> replayPages(key, events, handler, batchSize, boundary, lease, pass)));
+        });
     }
 
     @Override
@@ -233,8 +258,8 @@ public final class DurableBiTemporalSubscriptionCoordinator implements BiTempora
                 throw new IllegalArgumentException("Replay batch size must be between 1 and 10000");
             }
             EventStore<T> events = eventStoreFactory.createEventStore(payloadType, table);
-            return withLease(key, lease -> pool.withTransaction(connection -> stableMaximumId(connection, key))
-                .compose(boundary -> replayPages(key, events, handler, batchSize, boundary, lease)))
+            return withLease(key, lease -> pool.withTransaction(connection -> stableMaximumId(connection, key, MANUAL))
+                .compose(boundary -> replayPages(key, events, handler, batchSize, boundary, lease, MANUAL)))
                 .transform(result -> events.close().transform(closed -> {
                     if (result.failed()) {
                         if (closed.failed()) result.cause().addSuppressed(closed.cause());
@@ -255,15 +280,16 @@ public final class DurableBiTemporalSubscriptionCoordinator implements BiTempora
      * logged.
      */
     private <T> Future<Void> replayPages(SubscriptionKey key, EventStore<T> events,
-            MessageHandler<BiTemporalEvent<T>> handler, int batchSize, long boundary, Lease lease) {
-        return AsyncLoop.repeatWhile(() -> replayPage(key, events, handler, batchSize, boundary, lease));
+            MessageHandler<BiTemporalEvent<T>> handler, int batchSize, long boundary, Lease lease, Pass pass) {
+        return AsyncLoop.repeatWhile(() -> replayPage(key, events, handler, batchSize, boundary, lease, pass));
     }
 
     /** Replays one page; the Future answers whether the page was full, so that another may follow. */
     private <T> Future<Boolean> replayPage(SubscriptionKey key, EventStore<T> events,
-            MessageHandler<BiTemporalEvent<T>> handler, int batchSize, long boundary, Lease lease) {
+            MessageHandler<BiTemporalEvent<T>> handler, int batchSize, long boundary, Lease lease, Pass pass) {
         return find(pool, key, false).compose(info -> {
             if (!info.isActive()) return Future.failedFuture(new IllegalStateException("Subscription is not active"));
+            pass.remaining();
             validatePosition(cursor(info), boundary);
             return pool.preparedQuery("SELECT id, event_id, event_type, aggregate_id FROM " + eventTable(key)
                 + " WHERE id > $1 AND id <= $2 ORDER BY id LIMIT $3")
@@ -272,17 +298,19 @@ public final class DurableBiTemporalSubscriptionCoordinator implements BiTempora
                     for (Row row : rows) {
                         batch = batch.compose(v -> pool.withTransaction(connection -> verifyLease(connection, key, lease, false)))
                             .compose(v -> {
+                            pass.remaining();
                             Future<Void> delivered = Future.succeededFuture();
                             if (matches(info, row)) {
                                 delivered = events.getById(row.getString("event_id")).compose(event -> {
                                     Objects.requireNonNull(event, "Persisted replay event is missing");
-                                    return Objects.requireNonNull(handler.handle(new SimpleMessage<>(event.getEventId(),
+                                    pass.remaining();
+                                    return pass.observe(Objects.requireNonNull(handler.handle(new SimpleMessage<>(event.getEventId(),
                                         "bitemporal_events", event, event.getHeaders(), event.getCorrelationId(),
-                                        key.consumerGroup(), event.getTransactionTime())), "Handler returned a null Future");
+                                        key.consumerGroup(), event.getTransactionTime())), "Handler returned a null Future"));
                                 });
                             }
                             return delivered.compose(ignored -> pool.withTransaction(connection ->
-                                writeCursor(connection, key, row.getLong("id"), false, lease)));
+                                writeCursor(connection, key, row.getLong("id"), false, lease, pass)));
                         });
                     }
                     return batch.map(v -> rows.size() == batchSize);
@@ -300,9 +328,9 @@ public final class DurableBiTemporalSubscriptionCoordinator implements BiTempora
      * INSERT. Explicit/preallocated IDs and sequence resets are not supported for durable replay.
      * Waiting for writers is bounded; failure is propagated, never treated as an empty history.
      */
-    private Future<Long> stableMaximumId(SqlConnection connection, SubscriptionKey key) {
+    private Future<Long> stableMaximumId(SqlConnection connection, SubscriptionKey key, Pass pass) {
         return connection.query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED").execute()
-            .compose(v -> connection.query("SET LOCAL lock_timeout='5s'").execute())
+            .compose(v -> connection.query("SET LOCAL lock_timeout='" + Math.min(5000, pass.remaining()) + "ms'").execute())
             .compose(v -> connection.query("LOCK TABLE " + eventTable(key) + " IN SHARE MODE").execute())
             .compose(v -> connection.preparedQuery("SELECT seqcache, seqincrement, seqcycle FROM pg_sequence "
                 + "WHERE seqrelid=pg_get_serial_sequence($1, 'id')::regclass")
@@ -353,7 +381,7 @@ public final class DurableBiTemporalSubscriptionCoordinator implements BiTempora
             }
             return pool.withTransaction(connection -> (options.getStartPosition()
                     == dev.mars.peegeeq.api.messaging.StartPosition.FROM_NOW
-                ? stableMaximumId(connection, key) : maximumId(connection, key)).compose(max -> {
+                ? stableMaximumId(connection, key, MANUAL) : maximumId(connection, key)).compose(max -> {
                 long initial = switch (options.getStartPosition()) {
                     case FROM_BEGINNING -> 0;
                     case FROM_NOW -> max;
@@ -458,10 +486,11 @@ public final class DurableBiTemporalSubscriptionCoordinator implements BiTempora
     }
 
     private Future<Void> writeCursor(SqlConnection connection, SubscriptionKey key, long value, boolean reset) {
-        return writeCursor(connection, key, value, reset, null);
+        return writeCursor(connection, key, value, reset, null, MANUAL);
     }
 
-    private Future<Void> writeCursor(SqlConnection connection, SubscriptionKey key, long value, boolean reset, Lease lease) {
+    private Future<Void> writeCursor(SqlConnection connection, SubscriptionKey key, long value, boolean reset, Lease lease, Pass pass) {
+        pass.remaining();
         return verifyLease(connection, key, lease, reset).compose(v -> find(connection, key, true)).compose(info -> {
             requireResumable(info);
             if (!reset && !info.isActive()) {
@@ -471,12 +500,17 @@ public final class DurableBiTemporalSubscriptionCoordinator implements BiTempora
                 throw new IllegalArgumentException("Cursor cannot advance backwards");
             }
             return maximumId(connection, key).compose(max -> {
+                pass.remaining();
                 validatePosition(value, max);
                 return connection.preparedQuery("UPDATE " + subscriptions
                     + " SET last_processed_id=$4, last_processed_at=clock_timestamp()"
                     + (reset ? ", lease_owner=NULL, lease_until=NULL, lease_generation=lease_generation+1" : "")
                     + " WHERE " + predicate())
-                    .execute(key.parameters().addLong(value)).mapEmpty();
+                    .execute(key.parameters().addLong(value)).map(rows -> {
+                        pass.remaining();
+                        if (rows.rowCount() != 1) throw new IllegalStateException("Cursor update was not confirmed");
+                        return (Void) null;
+                    });
             });
         });
     }

@@ -20,7 +20,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.mars.peegeeq.api.messaging.Message;
 import dev.mars.peegeeq.api.messaging.MessageHandler;
 import io.vertx.core.Future;
-import io.vertx.core.Vertx;
+import dev.mars.peegeeq.db.connection.PgListenSession;
 import io.vertx.pgclient.PgConnection;
 import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.Row;
@@ -42,12 +42,8 @@ import java.util.concurrent.atomic.AtomicLong;
  * notification delivery and the drain both run on the connection's single context, the watermark
  * and drain flags are naturally serialized — no cross-context hopping.
  *
- * <p><b>Watermark drain (never miss, never duplicate).</b> The NOTIFY payload (the new message id)
- * is treated only as a <em>wake</em> signal. On each wake — and on reconnect — the observer drains
- * {@code SELECT … WHERE id > highWaterId ORDER BY id ASC} (a plain, non-destructive read: no
- * {@code FOR UPDATE}, no status change, no delete) and advances the watermark. This is immune to
- * out-of-order commits (id 5 can commit before id 4) and to NOTIFYs lost while disconnected (the
- * reconnect drain catches the gap), neither of which a read-by-single-id approach survives.
+ * <p>This best-effort observer uses notifications to request a scan above the last observed ID.
+ * It can miss a lower ID that commits after a higher ID was delivered.
  *
  * <p>Start position is FROM_NOW: the watermark is seeded to {@code MAX(id)} at start, so only
  * messages arriving after subscription are observed (history is {@code browse}).
@@ -62,8 +58,6 @@ final class PgNativeQueueObserver<T> {
 
     private static final Logger logger = LoggerFactory.getLogger(PgNativeQueueObserver.class);
 
-    private static final int  MAX_RECONNECT_ATTEMPTS = 5;
-    private static final long BASE_RECONNECT_DELAY_MS = 1000;     // exponential backoff, capped ~32s
     private static final int  DRAIN_BATCH_LIMIT = 200;
     private static final long HANDLER_FAILURE_ESCALATION_THRESHOLD = 3;
 
@@ -76,15 +70,16 @@ final class PgNativeQueueObserver<T> {
     private final MessageHandler<T> onMessage;
     private final String channel;
 
-    private volatile PgConnection listenConn;
-    private volatile boolean active;
+    private PgListenSession session;
+    private volatile PgListenSession.Attempt owner;
+    private boolean seeded;
     private volatile boolean shutdown;
     private volatile long highWaterId;             // highest id pushed; advanced only within a drain
 
     // Touched only on the LISTEN connection's context (notification handler, drain, finishDrain).
     private boolean draining;
     private boolean rescanPending;
-    private int reconnectAttempts;
+
 
     private final AtomicLong handlerFailures = new AtomicLong(0);
 
@@ -106,158 +101,45 @@ final class PgNativeQueueObserver<T> {
      * subscription is in place; a connect/LISTEN/seed failure propagates to the caller (it is
      * never swallowed into a silent hang).
      */
-    Future<Void> start() {
-        if (active) {
-            return Future.succeededFuture();
-        }
-        Vertx vertx = poolAdapter.getVertx();
-        if (vertx == null) {
-            return Future.failedFuture(new IllegalStateException(
-                    "No Vert.x instance available from pool adapter for tail observer on topic: " + topic));
-        }
-        this.shutdown = false;
-        return establish(true).transform(result -> {
-            if (result.failed() && shutdown) {
-                logger.debug("tail: startup cancelled during shutdown for channel {}: {}",
-                        channel, result.cause().getMessage());
-                return Future.succeededFuture();
-            }
-            return result.succeeded()
-                    ? Future.<Void>succeededFuture()
-                    : Future.<Void>failedFuture(result.cause());
-        });
+    synchronized Future<Void> start() {
+        if (session != null) return session.start();
+        var settings = poolAdapter.listenOptions();
+        var vertx = poolAdapter.getVertx();
+        session = new PgListenSession(vertx, settings,
+            () -> PgConnection.connect(vertx, settings.endpoint(poolAdapter.getConnectOptions())
+                .addProperty("application_name", channel)),
+            (conn, attempt) -> {
+                owner = attempt;
+                conn.notificationHandler(notification -> {
+                    if (attempt.current() && channel.equals(notification.getChannel())) drain();
+                });
+                conn.exceptionHandler(error -> {
+                    if (attempt.current()) {
+                        logger.error("tail: LISTEN connection error on channel {}: {}", channel, error.getMessage());
+                        attempt.failed(error);
+                    }
+                });
+                return conn.query("LISTEN \"" + channel + "\"").execute().mapEmpty();
+            }, attempt -> seeded ? Future.succeededFuture() : readMaxId().map(id -> {
+                attempt.requireCurrent();
+                highWaterId = id;
+                seeded = true;
+                return null;
+            }), this::drain);
+        return session.start();
     }
 
     boolean isActive() {
-        return active;
+        return session != null && session.ready();
     }
 
-    /**
-     * Stops the tail: UNLISTEN (best-effort) then close the dedicated connection. Idempotent.
-     */
-    Future<Void> stop() {
-        this.shutdown = true;
-        this.active = false;
-        PgConnection conn = this.listenConn;
-        this.listenConn = null;
-        if (conn == null) {
-            return Future.succeededFuture();
-        }
-        return conn.query("UNLISTEN \"" + channel + "\"").execute()
-                .transform(ar -> {
-                    if (ar.failed()) {
-                        // Expected when the connection is already gone (e.g. terminated by the server).
-                        logger.debug("tail: UNLISTEN failed on channel {} (connection may be closed): {}",
-                                channel, ar.cause().getMessage());
-                    }
-                    return conn.close();
-                })
-                .onFailure(err -> logger.warn("tail: failed to close LISTEN connection for channel {}: {}",
-                        channel, err.getMessage()))
-                .mapEmpty();
+    synchronized Future<Void> stop() {
+        shutdown = true;
+        return session == null ? Future.succeededFuture() : session.close();
     }
 
-    // ------------------------------------------------------------------------
-    // Connection lifecycle (handlers registered inline on the connection's context)
-    // ------------------------------------------------------------------------
-
-    /**
-     * (Re)establishes the LISTEN connection. {@code seedWatermark} is true on the initial start
-     * (FROM_NOW) and false on reconnect (the existing watermark is retained so the catch-up drain
-     * recovers messages whose NOTIFY was lost during the outage).
-     */
-    private Future<Void> establish(boolean seedWatermark) {
-        return poolAdapter.connectDedicated().compose(conn ->
-                conn.query("LISTEN \"" + channel + "\"").execute()
-                        .compose(rs -> seedWatermark ? readMaxId() : Future.<Long>succeededFuture(highWaterId))
-                        .compose(seededHighWater -> {
-                            if (shutdown) {
-                                logger.debug("tail: startup completed after shutdown began for channel {}; closing connection",
-                                        channel);
-                                return conn.close().mapEmpty();
-                            }
-
-                            // Runs on the connection's context — same place notifications are delivered.
-                            this.listenConn = conn;
-                            this.highWaterId = seededHighWater;
-                            this.reconnectAttempts = 0;
-                            this.active = true;
-
-                            conn.notificationHandler(notification -> {
-                                // NOTIFY payload is ignored as a value (see class javadoc) — it only
-                                // triggers a drain. Same context as this registration → serialized.
-                                if (channel.equals(notification.getChannel())) {
-                                    logger.debug("tail: NOTIFY on channel {} (payload '{}')",
-                                            channel, notification.getPayload());
-                                    drain();
-                                }
-                            });
-                            conn.exceptionHandler(err -> logger.error(
-                                    "tail: LISTEN connection error on channel {}: {}", channel, err.getMessage()));
-                            conn.closeHandler(v -> onConnectionClosed());
-
-                            logger.info("tail: observing topic {} via LISTEN/NOTIFY (non-destructive), seeded highWater={}",
-                                    topic, seededHighWater);
-                            drain();   // initial (start) / catch-up (reconnect) drain
-                            return Future.<Void>succeededFuture();
-                        })
-                        .onFailure(err -> {
-                            if (shutdown) {
-                                logger.debug("tail: LISTEN startup stopped during shutdown for channel {}: {}",
-                                        channel, err.getMessage());
-                            } else {
-                                logger.error("tail: failed to start LISTEN on channel {}: {}",
-                                        channel, err.getMessage());
-                            }
-                            conn.close().onFailure(closeErr -> logger.warn(
-                                    "tail: failed to close connection after LISTEN error: {}",
-                                    closeErr.getMessage()));
-                        }));
-    }
-
-    private void onConnectionClosed() {
-        this.listenConn = null;
-        this.active = false;
-        scheduleReconnect();
-    }
-
-    private void scheduleReconnect() {
-        if (shutdown || active) {
-            return;
-        }
-        Vertx vertx = poolAdapter.getVertx();
-        if (vertx == null) {
-            return;
-        }
-        if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
-            logger.error("tail: exhausted {} reconnect attempts for channel {}; live tail stopped",
-                    MAX_RECONNECT_ATTEMPTS, channel);
-            return;
-        }
-        long delay = BASE_RECONNECT_DELAY_MS << Math.min(reconnectAttempts, 5);
-        int attempt = ++reconnectAttempts;
-        logger.warn("tail: LISTEN connection for channel {} lost; reconnecting in {} ms (attempt {}/{})",
-                channel, delay, attempt, MAX_RECONNECT_ATTEMPTS);
-        vertx.setTimer(delay, id -> {
-            if (shutdown || active) {
-                return;
-            }
-            establish(false)   // keep watermark; the catch-up drain finds the gap
-                    .onSuccess(v -> logger.info("tail: reconnected on channel {} (attempt {})", channel, attempt))
-                    .onFailure(err -> {
-                        logger.error("tail: reconnect attempt {} failed for channel {}: {}",
-                                attempt, channel, err.getMessage());
-                        scheduleReconnect();
-                    });
-        });
-    }
-
-    // ------------------------------------------------------------------------
-    // Watermark drain (runs on the connection's context)
-    // ------------------------------------------------------------------------
-
-    private void drain() {
-        if (!active || shutdown) {
+    private synchronized void drain() {
+        if (!isActive() || shutdown) {
             return;
         }
         if (draining) {
@@ -265,6 +147,7 @@ final class PgNativeQueueObserver<T> {
             return;
         }
         draining = true;
+        var attempt = owner;
         long from = highWaterId;
         String sql = String.format("""
                 SELECT id, payload, headers, created_at, status
@@ -275,7 +158,7 @@ final class PgNativeQueueObserver<T> {
                 """, schema);
         pool.preparedQuery(sql)
                 .execute(Tuple.of(topic, from, DRAIN_BATCH_LIMIT))
-                .compose(this::pushAll)
+                .compose(rows -> pushAll(rows, attempt))
                 .onSuccess(pushed -> finishDrain(pushed == DRAIN_BATCH_LIMIT))
                 .onFailure(err -> {
                     if (shutdown) {
@@ -290,7 +173,7 @@ final class PgNativeQueueObserver<T> {
     }
 
     /** Clears the single-flight guard and re-drains if the batch was full or a wake was coalesced. */
-    private void finishDrain(boolean more) {
+    private synchronized void finishDrain(boolean more) {
         draining = false;
         if (more || rescanPending) {
             rescanPending = false;
@@ -299,10 +182,11 @@ final class PgNativeQueueObserver<T> {
     }
 
     /** Pushes rows sequentially (backpressure-respecting); returns the number pushed. */
-    private Future<Integer> pushAll(RowSet<Row> rows) {
+    private Future<Integer> pushAll(RowSet<Row> rows, PgListenSession.Attempt attempt) {
         Future<Void> chain = Future.succeededFuture();
         int count = 0;
         for (Row row : rows) {
+            if (!attempt.current()) break;
             long id = row.getLong("id");
             Message<T> message = PgNativeMessages.map(row, objectMapper, payloadType);
             if (message == null) {
@@ -312,16 +196,16 @@ final class PgNativeQueueObserver<T> {
                 continue;
             }
             count++;
-            chain = chain.compose(v -> pushOne(message, id));
+            chain = chain.compose(v -> attempt.current() ? pushOne(message, id, attempt) : Future.succeededFuture());
         }
         int total = count;
         return chain.map(total);
     }
 
-    private Future<Void> pushOne(Message<T> message, long id) {
+    private Future<Void> pushOne(Message<T> message, long id, PgListenSession.Attempt attempt) {
         logger.debug("tail: pushing message id={} on topic {}", id, topic);
         return onMessage.handle(message).transform(ar -> {
-            advanceWatermark(id);   // advance even on handler failure: the observer is a best-effort
+            if (attempt.current()) advanceWatermark(id);   // advance even on handler failure: the observer is a best-effort
                                     // viewer, not a delivery guarantee; never wedge the drain on one row
             if (ar.failed()) {
                 logHandlerFailure(id, ar.cause());
