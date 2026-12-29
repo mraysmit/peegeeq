@@ -250,6 +250,93 @@ class PgNodeRuntimeIntegrationTest {
             }));
     }
 
+    /** S57. PostgreSQL cannot answer a health check while frozen. The supervisor can still renew. */
+    @Test void frozenDatabaseLosesItsRouteButKeepsItsLease(Vertx vertx, VertxTestContext context) {
+        automatic = true;
+        leaseTtl = Duration.ofSeconds(15);
+        var database = NODES.node(WRITER).container();
+        proxy(vertx, context, WRITER).compose(ignored -> provision(vertx, MEMBERS))
+            .compose(ignored -> awaitPositions(vertx))
+            .compose(ignored -> current(SECOND)).compose(original -> writerStartedAt().compose(before ->
+                pauseContainer(vertx, database)
+                    .compose(ignored -> waitForRoute(vertx, null))
+                    .compose(ignored -> verifyWriterRenewal(original))
+                    .compose(ignored -> current(THIRD)).compose(during -> {
+                        assertEquals(original, during);
+                        return routes();
+                    }).map(up -> {
+                        assertTrue(up.isEmpty(), up.toString());
+                        return null;
+                    }).transform(TestCleanup.cleanup(() -> resumeContainer(vertx, database)))
+                    .compose(ignored -> waitForRoute(vertx, WRITER))
+                    .compose(ignored -> write(2)).compose(ignored -> writerStartedAt()).compose(after -> {
+                        assertEquals(before, after);
+                        return current(SECOND);
+                    }).map(after -> {
+                        assertEquals(original, after);
+                        return null;
+                    })))
+            .onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    /** S58. Both writer processes are lost. No supervisor can ask the former node to stop or release. */
+    @Test void unreachableWriterIsReplacedBeforeItsHostReturns(Vertx vertx, VertxTestContext context) {
+        automatic = true;
+        leaseTtl = Duration.ofSeconds(15);
+        child = new PgSupervisorProcess(vertx, directory, WRITER);
+        var database = NODES.node(WRITER).container();
+        provision(vertx, MEMBERS).compose(ignored -> awaitPositions(vertx))
+            .compose(ignored -> current(SECOND)).compose(original -> {
+                assertTrue(original.getBoolean("owned"));
+                assertEquals(1L, original.getLong("generation"));
+                Promise<Void> inserted = Promise.promise();
+                Promise<Void> finish = Promise.promise();
+                var transaction = manager.withTransaction("writer", connection -> connection
+                    .query("insert into routed_probe.writes values (99)").execute().compose(rows -> {
+                        assertEquals(1, rows.rowCount());
+                        inserted.complete();
+                        return finish.future();
+                    })).onFailure(inserted::tryFail);
+                return inserted.future().timeout(10, TimeUnit.SECONDS)
+                    .compose(ignored -> child.crash())
+                    .compose(ignored -> NODES.node(WRITER).forceStop(runner, NODES.dataDirectory()))
+                    .compose(ignored -> NODES.control(runner, WRITER).status()).compose(status -> {
+                        assertEquals(PgProcessState.STOPPED, status);
+                        return pauseContainer(vertx, database);
+                    }).compose(ignored -> waitForRoute(vertx, null))
+                    .compose(ignored -> current(THIRD)).compose(during -> {
+                        assertEquals(original, during, "The supervisor must not have released the lease");
+                        return verifyTransactionRefused();
+                    }).compose(ignored -> awaitSuccessor(vertx, original.getJsonObject("intent")))
+                    .compose(ignored -> waitForRoute(vertx, SECOND))
+                    .compose(ignored -> verifyServing(SECOND))
+                    .compose(ignored -> verifyStandby(THIRD))
+                    .compose(ignored -> verifyReplacement(2))
+                    .compose(ignored -> {
+                        finish.complete();
+                        return transaction.transform(attempt -> {
+                            assertInstanceOf(Exception.class, attempt.cause(), "The old transaction was acknowledged");
+                            return Future.<Void>succeededFuture();
+                        });
+                    })
+                    .transform(TestCleanup.cleanup(() -> {
+                        finish.tryFail("Interrupted during writer loss");
+                        return Future.succeededFuture();
+                    }))
+                    .transform(TestCleanup.cleanup(() -> resumeContainer(vertx, database)));
+            }).compose(ignored -> startSupervisor(vertx, WRITER))
+            .compose(ignored -> verifyClosed(WRITER))
+            .compose(ignored -> current(SECOND)).compose(serving ->
+                refused(WRITER, "/standby", request(WRITER, "/standby", serving), 409)
+                    .compose(ignored -> verifyClosed(WRITER))
+                    .compose(ignored -> command(WRITER, "/rejoin", serving))
+                    .compose(ignored -> command(SECOND, "/restore", serving)))
+            .compose(ignored -> verifyStandby(WRITER, "CLOSED"))
+            .compose(ignored -> waitForRoute(vertx, SECOND))
+            .compose(ignored -> write(3))
+            .onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
     @Test void standbyObserverDeathDoesNotTransferOwnership(Vertx vertx, VertxTestContext context) {
         automatic = true;
         leaseTtl = Duration.ofSeconds(15);
@@ -643,8 +730,11 @@ class PgNodeRuntimeIntegrationTest {
     }
 
     private Future<Void> pauseServer(Vertx vertx, String id) {
+        return pauseContainer(vertx, SERVERS.get(id));
+    }
+
+    private Future<Void> pauseContainer(Vertx vertx, GenericContainer<?> server) {
         return vertx.executeBlocking(() -> {
-            var server = SERVERS.get(id);
             var docker = server.getDockerClient();
             String container = server.getContainerId();
             docker.pauseContainerCmd(container).exec();
@@ -654,8 +744,11 @@ class PgNodeRuntimeIntegrationTest {
     }
 
     private Future<Void> resumeServer(Vertx vertx, String id) {
+        return resumeContainer(vertx, SERVERS.get(id));
+    }
+
+    private Future<Void> resumeContainer(Vertx vertx, GenericContainer<?> server) {
         return vertx.executeBlocking(() -> {
-            var server = SERVERS.get(id);
             var docker = server.getDockerClient();
             String container = server.getContainerId();
             if (docker.inspectContainerCmd(container).exec().getState().getPaused()) {
@@ -967,7 +1060,7 @@ class PgNodeRuntimeIntegrationTest {
 
     private Future<Void> awaitPositions(Vertx vertx) {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
-        return AsyncLoop.repeatWhile(() -> client.get(nodes.get(WRITER).readPort(), HOST, "/cluster")
+        return AsyncLoop.repeatWhile(() -> client.get(readPort(WRITER), HOST, "/cluster")
             .bearerTokenAuthentication(readTokens.get(WRITER)).timeout(5000).send().compose(reply -> {
                 assertEquals(200, reply.statusCode());
                 var members = reply.bodyAsJsonObject().getJsonArray("members");
@@ -2035,9 +2128,11 @@ class PgNodeRuntimeIntegrationTest {
         return manager.withTransaction(service, connection -> connection
                 .preparedQuery("insert into routed_probe.writes values ($1)").execute(Tuple.of(number)))
             .compose(ignored -> manager.withConnection(service, connection ->
-                connection.query("select count(*) from routed_probe.writes").execute()))
+                connection.query("select id from routed_probe.writes order by id").execute()))
             .map(rows -> {
-                assertEquals((long) number, rows.iterator().next().getLong(0));
+                assertEquals(number, rows.size());
+                int expected = 1;
+                for (var row : rows) assertEquals(expected++, row.getInteger(0));
                 return null;
             });
     }

@@ -54,6 +54,10 @@ public final class PgSupervisedContainer implements AutoCloseable {
         return container.getMappedPort(5432);
     }
 
+    GenericContainer<?> container() {
+        return container;
+    }
+
     public void start() {
         container.start();
     }

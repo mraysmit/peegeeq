@@ -14,6 +14,7 @@ import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.Callable;
+import java.util.function.BooleanSupplier;
 
 /**
  * Linux watchdog device adapter in plain Java. Opening the device arms it, any written byte
@@ -59,9 +60,20 @@ public final class PgDeviceWatchdog implements PgWatchdog {
     }
 
     @Override public Future<Void> keepalive() {
+        return keepalive(() -> true);
+    }
+
+    @Override public Future<Void> keepalive(BooleanSupplier fresh) {
         return blocking("keepalive", () -> {
             synchronized (this) {
                 if (channel == null) throw new PgWatchdogException("The watchdog is not active");
+                boolean owned;
+                try {
+                    owned = Objects.requireNonNull(fresh, "fresh").getAsBoolean();
+                } catch (RuntimeException failure) {
+                    throw new PgWatchdogException("Watchdog ownership check failed", failure);
+                }
+                if (!owned) throw new PgWatchdogException("Ownership expired before watchdog keepalive");
                 write(KEEPALIVE);
                 return null;
             }

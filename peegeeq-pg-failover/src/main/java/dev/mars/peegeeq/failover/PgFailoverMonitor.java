@@ -1047,9 +1047,16 @@ public final class PgFailoverMonitor {
             if (renewal.failed()) return demoteAfter(renewal.cause(), "Lease renewal failed");
             lastHeld = renewal.result();
             if (!armed) return Future.succeededFuture(renewal.result());
-            return watchdog.keepalive().transform(fed -> fed.succeeded()
-                ? Future.succeededFuture(renewal.result())
-                : demoteAfter(fed.cause(), "Watchdog keepalive failed"));
+            return Future.succeededFuture().compose(ignored ->
+                Objects.requireNonNull(watchdog.keepalive(elector::hasFreshOwnership), "watchdog keepalive"))
+                .transform(fed -> {
+                    if (fed.failed()) return demoteAfter(fed.cause(), "Watchdog keepalive failed");
+                    if (!elector.hasFreshOwnership()) {
+                        return demoteAfter(new PgWatchdogException("Ownership expired during watchdog keepalive"),
+                            "Watchdog keepalive failed");
+                    }
+                    return Future.succeededFuture(renewal.result());
+                });
         });
     }
 

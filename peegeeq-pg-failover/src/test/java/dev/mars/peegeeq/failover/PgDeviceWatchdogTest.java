@@ -2,6 +2,7 @@ package dev.mars.peegeeq.failover;
 
 import dev.mars.peegeeq.test.categories.TestCategories;
 import dev.mars.peegeeq.test.logging.ExpectedErrorLog;
+import dev.mars.peegeeq.test.vertx.TestCleanup;
 import io.vertx.core.Vertx;
 import io.vertx.junit5.VertxExtension;
 import io.vertx.junit5.VertxTestContext;
@@ -15,6 +16,7 @@ import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
@@ -129,6 +131,67 @@ class PgDeviceWatchdogTest {
     @Test void disarmWithoutAnActiveWatchdogSucceeds(Vertx vertx, VertxTestContext context) throws IOException {
         var watchdog = new PgDeviceWatchdog(vertx, directory.resolve("watchdog"), timeoutFile("10"));
         watchdog.disarm().onComplete(context.succeedingThenComplete());
+    }
+
+    @Test
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgDeviceWatchdog",
+        message = "Watchdog operation failed: keepalive",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = PgWatchdogException.class)
+    void ownershipExpiresWhileTheKeepaliveWaitsForTheDevice(Vertx vertx, VertxTestContext context)
+            throws IOException {
+        Path device = Files.createFile(directory.resolve("watchdog"));
+        var watchdog = new PgDeviceWatchdog(vertx, device, timeoutFile("10"));
+        watchdog.activate().compose(timeout -> watchdog.keepalive(() -> true)).compose(ignored -> {
+            boolean[] fresh = {true};
+            synchronized (watchdog) {
+                var pending = watchdog.keepalive(() -> fresh[0]);
+                fresh[0] = false;
+                return pending;
+            }
+        }).transform(TestCleanup.cleanup(watchdog::disarm))
+            .onComplete(context.failing(failure -> context.verify(() -> {
+                assertInstanceOf(PgWatchdogException.class, failure);
+                assertEquals("Ownership expired before watchdog keepalive", failure.getMessage());
+                assertArrayEquals(new byte[] {0, 'V'}, Files.readAllBytes(device));
+                context.completeNow();
+            })));
+    }
+
+    @Test
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgDeviceWatchdog",
+        message = "Watchdog operation failed: keepalive",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = IllegalStateException.class)
+    void failedOwnershipCheckPreventsKeepalive(Vertx vertx, VertxTestContext context) throws IOException {
+        rejectedCheck(vertx, context, () -> { throw new IllegalStateException("Unavailable"); },
+            IllegalStateException.class);
+    }
+
+    @Test
+    @ExpectedErrorLog(
+        logger = "dev.mars.peegeeq.failover.PgDeviceWatchdog",
+        message = "Watchdog operation failed: keepalive",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+        throwableType = NullPointerException.class)
+    void missingOwnershipCheckPreventsKeepalive(Vertx vertx, VertxTestContext context) throws IOException {
+        rejectedCheck(vertx, context, null, NullPointerException.class);
+    }
+
+    private void rejectedCheck(Vertx vertx, VertxTestContext context, BooleanSupplier check,
+                               Class<? extends Throwable> cause) throws IOException {
+        Path device = Files.createFile(directory.resolve("watchdog"));
+        var watchdog = new PgDeviceWatchdog(vertx, device, timeoutFile("10"));
+        watchdog.activate().compose(timeout -> watchdog.keepalive(check))
+            .transform(TestCleanup.cleanup(watchdog::disarm))
+            .onComplete(context.failing(failure -> context.verify(() -> {
+                assertInstanceOf(PgWatchdogException.class, failure);
+                assertInstanceOf(cause, failure.getCause());
+                assertArrayEquals(new byte[] {'V'}, Files.readAllBytes(device));
+                context.completeNow();
+            })));
     }
 
     private Path timeoutFile(String content) throws IOException {

@@ -2,6 +2,7 @@ package dev.mars.peegeeq.failover;
 
 import io.vertx.core.Future;
 import java.time.Duration;
+import java.util.function.BooleanSupplier;
 
 /**
  * Watchdog port. Once activated, the watchdog resets the host unless it receives a keepalive
@@ -14,6 +15,11 @@ public interface PgWatchdog {
 
     /** Restarts the timeout. Fails when the watchdog is not active or the keepalive was not delivered. */
     Future<Void> keepalive();
+
+    /** Check ownership at the device immediately before writing. An unguarded adapter cannot renew a writer. */
+    default Future<Void> keepalive(BooleanSupplier fresh) {
+        return Future.failedFuture(new PgWatchdogException("The watchdog cannot check ownership before keepalive"));
+    }
 
     /**
      * Disarms the watchdog. Succeeds when it is not active. A failure means it may still be
