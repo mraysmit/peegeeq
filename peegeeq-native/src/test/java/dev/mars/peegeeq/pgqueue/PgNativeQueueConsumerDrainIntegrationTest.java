@@ -164,6 +164,51 @@ class PgNativeQueueConsumerDrainIntegrationTest {
     }
 
     @Test
+    void reconnectWaitsForTheOccupiedSlotThenExecutesAClaim(VertxTestContext context) {
+        var entered = io.vertx.core.Promise.<Void>promise();
+        var release = io.vertx.core.Promise.<Void>promise();
+        var connections = new AtomicInteger();
+        var claims = new AtomicInteger();
+        var tracked = new VertxPoolAdapter(adapter.getVertx(), adapter.getPool(), new PgDatabaseService(manager)) {
+            @Override
+            public io.vertx.pgclient.PgConnectOptions getConnectOptions() {
+                connections.incrementAndGet();
+                return super.getConnectOptions();
+            }
+        };
+        String topic = "occupied-reconnect";
+        consumer = new PgNativeQueueConsumer<>(tracked, new ObjectMapper(), topic, String.class,
+            null, configuration, listenOnly()) {
+            @Override
+            Future<RowSet<Row>> claimMessages(SqlConnection connection, String sql, Tuple params) {
+                claims.incrementAndGet();
+                return super.claimMessages(connection, sql, params);
+            }
+        };
+        consumer.subscribe(message -> {
+            entered.tryComplete();
+            return release.future();
+        }).compose(v -> enqueue(topic)).compose(v -> {
+            consumer.processAvailableMessages();
+            return entered.future();
+        }).compose(v -> {
+            consumer.closeSubscriberConnectionForTest();
+            return observe(() -> connections.intValue() >= 2);
+        }).compose(v -> {
+            assertFalse(consumer.hasActiveListenConnection());
+            int before = claims.intValue();
+            release.complete();
+            return observe(() -> consumer.hasActiveListenConnection()).map(done -> {
+                assertTrue(claims.intValue() > before, "Readiness requires a new claim");
+                return (Void) null;
+            });
+        }).timeout(10, TimeUnit.SECONDS).transform(TestCleanup.cleanup(() -> {
+            release.tryComplete();
+            return Future.succeededFuture();
+        })).onSuccess(v -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    @Test
     void recoveryEndsBeforeTheNextClaimSettles(VertxTestContext context) {
         var release = io.vertx.core.Promise.<Void>promise();
         var next = io.vertx.core.Promise.<Void>promise();
