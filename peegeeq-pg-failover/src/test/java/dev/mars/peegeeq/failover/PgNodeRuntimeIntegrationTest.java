@@ -76,6 +76,8 @@ class PgNodeRuntimeIntegrationTest {
     private boolean automatic;
     private boolean sharedAgent;
     private PgSupervisorProcess child;
+    private PgSidecarProcess sidecar;
+    private volatile Promise<String> renewalDuringOutage;
     private Duration leaseTtl = Duration.ofSeconds(60);
     private final Map<String, HttpServer> proxies = new HashMap<>();
     private final Map<String, HeldAnswerCommandRunner> held = new HashMap<>();
@@ -139,6 +141,7 @@ class PgNodeRuntimeIntegrationTest {
 
     @AfterEach void tearDown(VertxTestContext context) {
         TestCleanup.run(() -> manager == null ? Future.succeededFuture() : manager.close(),
+                () -> sidecar == null ? Future.succeededFuture() : sidecar.close(),
                 () -> child == null ? Future.succeededFuture() : child.close(),
                 () -> close(THIRD), () -> close(SECOND), () -> close(WRITER),
                 () -> closeProxy(THIRD), () -> closeProxy(SECOND), () -> closeProxy(WRITER),
@@ -191,6 +194,60 @@ class PgNodeRuntimeIntegrationTest {
                     .getJsonArray("requiredStandbyNodeIds").getList());
                 context.completeNow();
             })).onFailure(context::failNow);
+    }
+
+    /** S19. Only the checked listener depends on the sidecar. The protocol listener observes the same writer. */
+    @Test void writerSidecarDeathWithdrawsOnlyItsRoute(Vertx vertx, VertxTestContext context) {
+        automatic = true;
+        leaseTtl = Duration.ofSeconds(15);
+        proxy(vertx, context, WRITER).compose(ignored -> provision(vertx, MEMBERS))
+            .compose(ignored -> awaitPositions(vertx))
+            .compose(ignored -> NODES.node(WRITER).sql(runner, "create role haproxy_check login"))
+            .compose(created -> {
+                assertEquals(0, created.exitCode(), created.output());
+                sidecar = new PgSidecarProcess(vertx, NODES.node(WRITER), stats, directory.resolve("sidecar.log"));
+                return sidecar.start();
+            }).compose(ignored -> {
+                registerPool("checked", sidecar.proxy());
+                return writeThrough("checked", 2);
+            }).compose(ignored -> current(SECOND)).compose(original -> {
+                assertTrue(original.getBoolean("owned"));
+                assertEquals(1L, original.getLong("generation"));
+                assertEquals(WRITER, original.getJsonObject("intent").getString("writerNodeId"));
+                assertEquals("SERVING", original.getJsonObject("intent").getString("phase"));
+                return writerStartedAt().compose(before -> sidecar.crash()
+                    .compose(ignored -> sidecar.awaitRoute(false))
+                    .compose(ignored -> verifyWriterRenewal(original))
+                    .compose(ignored -> verifyTransactionRefused("checked"))
+                    .compose(ignored -> write(3))
+                    .compose(ignored -> verifyStandby(SECOND))
+                    .compose(ignored -> verifyStandby(THIRD))
+                    .compose(ignored -> current(THIRD)).compose(during -> {
+                        assertEquals(original, during);
+                        return sidecar.restart();
+                    }).compose(ignored -> writeThrough("checked", 4))
+                    .compose(ignored -> writerStartedAt()).compose(after -> {
+                        assertEquals(before, after);
+                        return current(SECOND);
+                    }).map(after -> {
+                        assertEquals(original, after);
+                        return null;
+                    }));
+            }).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    private Future<Void> verifyWriterRenewal(JsonObject original) {
+        renewalDuringOutage = Promise.promise();
+        String lock = consulEndpoint(SECOND) + "/v1/kv/peegeeq/pg/routed/" + incarnation + "/primary-lock?consistent";
+        return renewalDuringOutage.future().timeout(leaseTtl.toMillis(), TimeUnit.MILLISECONDS)
+            .compose(session -> stats.getAbs(lock).timeout(5000).send().map(reply -> {
+                assertEquals(200, reply.statusCode());
+                var record = reply.bodyAsJsonArray().getJsonObject(0);
+                assertNotNull(session);
+                assertEquals(session, record.getString("Session"));
+                assertEquals(original.getLong("revision"), record.getLong("ModifyIndex"));
+                return null;
+            }));
     }
 
     @Test void standbyObserverDeathDoesNotTransferOwnership(Vertx vertx, VertxTestContext context) {
@@ -851,9 +908,15 @@ class PgNodeRuntimeIntegrationTest {
                 }
                 // Only a race test routes both standbys through a proxy.
                 Long revision = proxies.containsKey(THIRD) ? acquisitionRevision(id, request.path(), body) : null;
+                // Count only requests that began after HAProxy withdrew the sidecar route.
+                var renewal = WRITER.equals(id) && request.path().startsWith("/v1/session/renew/")
+                    ? renewalDuringOutage : null;
                 return beforeAcquisition(id, revision).compose(ignored ->
                     stats.requestAbs(request.method(), consulEndpoint(id) + request.uri())
                         .putHeader("X-Consul-Token", tls.token).timeout(2000).sendBuffer(body)).compose(reply -> {
+                    if (renewal != null && reply.statusCode() == 200) {
+                        renewal.tryComplete(reply.bodyAsJsonArray().getJsonObject(0).getString("ID"));
+                    }
                     if (interrupt) {
                         assertEquals(200, reply.statusCode());
                         // The transaction is committed. Its supervisor ends before it receives the answer.
@@ -1427,7 +1490,11 @@ class PgNodeRuntimeIntegrationTest {
     }
 
     private Future<Void> verifyTransactionRefused() {
-        return manager.withTransaction("writer", connection ->
+        return verifyTransactionRefused("writer");
+    }
+
+    private Future<Void> verifyTransactionRefused(String service) {
+        return manager.withTransaction(service, connection ->
             Future.failedFuture(new AssertionError("A transaction began without a covered writer")))
             .transform(attempt -> {
                 assertTrue(attempt.failed());
@@ -1739,13 +1806,17 @@ class PgNodeRuntimeIntegrationTest {
             .compose(created -> {
                 assertEquals(0, created.exitCode(), created.output());
                 manager = new PgConnectionManager(vertx);
-                var pool = new PgPoolConfig.Builder().maxSize(2).shared(false)
-                    .connectionTimeout(Duration.ofSeconds(3)).idleTimeout(Duration.ofSeconds(2)).build();
-                var address = new PgConnectionConfig.Builder().host(PROXY.getHost()).port(PROXY.getMappedPort(5400))
-                    .database("postgres").username("postgres").password("postgres").schema("routed_probe").build();
-                manager.getOrCreateReactivePool("writer", address, pool);
+                registerPool("writer", PROXY);
                 return write(1);
             });
+    }
+
+    private void registerPool(String service, GenericContainer<?> proxy) {
+        var pool = new PgPoolConfig.Builder().maxSize(2).shared(false)
+            .connectionTimeout(Duration.ofSeconds(3)).idleTimeout(Duration.ofSeconds(2)).build();
+        var address = new PgConnectionConfig.Builder().host(proxy.getHost()).port(proxy.getMappedPort(5400))
+            .database("postgres").username("postgres").password("postgres").schema("routed_probe").build();
+        manager.getOrCreateReactivePool(service, address, pool);
     }
 
     private Future<Void> start(Vertx vertx, String id, List<String> membership) {
@@ -1957,9 +2028,13 @@ class PgNodeRuntimeIntegrationTest {
     }
 
     private Future<Void> write(int number) {
-        return manager.withTransaction("writer", connection -> connection
+        return writeThrough("writer", number);
+    }
+
+    private Future<Void> writeThrough(String service, int number) {
+        return manager.withTransaction(service, connection -> connection
                 .preparedQuery("insert into routed_probe.writes values ($1)").execute(Tuple.of(number)))
-            .compose(ignored -> manager.withConnection("writer", connection ->
+            .compose(ignored -> manager.withConnection(service, connection ->
                 connection.query("select count(*) from routed_probe.writes").execute()))
             .map(rows -> {
                 assertEquals((long) number, rows.iterator().next().getLong(0));

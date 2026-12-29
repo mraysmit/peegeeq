@@ -30,6 +30,11 @@
         <dependency><groupId>dev.mars</groupId><artifactId>peegeeq-test-support</artifactId><scope>test</scope></dependency>
         <!-- Test scope only (OD-12): the production connection manager verifies a bootstrapped writer. -->
         <dependency><groupId>dev.mars</groupId><artifactId>peegeeq-db</artifactId><scope>test</scope></dependency>
+        <!-- The independent observer runs in a child JVM in the S19 integration test. -->
+        <dependency>
+            <groupId>dev.mars</groupId><artifactId>peegeeq-pg-sidecar</artifactId>
+            <version>${project.version}</version><scope>test</scope>
+        </dependency>
         <dependency><groupId>ch.qos.logback</groupId><artifactId>logback-classic</artifactId><scope>test</scope></dependency>
     </dependencies>
     <build>
