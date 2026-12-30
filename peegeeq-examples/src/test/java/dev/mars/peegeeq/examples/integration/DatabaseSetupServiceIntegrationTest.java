@@ -51,7 +51,7 @@ import dev.mars.peegeeq.test.vertx.TestCleanup;
  * 
  * Tests the complete database setup functionality including:
  * - Template database creation
- * - Schema migrations
+ * - Initial schema creation
  * - Queue table creation
  * - Event store table creation
  * - Resource cleanup
@@ -145,7 +145,7 @@ public class DatabaseSetupServiceIntegrationTest {
                 dbConfig,
                 queues,
                 eventStores,
-                Map.of("test", "true")
+                Map.of()
         );
 
         setupService.createCompleteSetup(request)
@@ -153,11 +153,21 @@ public class DatabaseSetupServiceIntegrationTest {
                     assertNotNull(result);
                     assertEquals(testSetupId, result.getSetupId());
                     assertEquals(DatabaseSetupStatus.ACTIVE, result.getStatus());
-                    assertNotNull(result.getQueueFactories());
-                    assertNotNull(result.getEventStores());
+                    assertEquals(2, result.getQueueFactories().size());
+                    assertEquals(2, result.getEventStores().size());
+                    var factory = result.getQueueFactories().get("orders");
+                    assertNotNull(factory);
+                    try (var producer = factory.createProducer("orders", String.class);
+                         var consumer = factory.createConsumer("orders", String.class)) {
+                        assertNotNull(producer);
+                        assertNotNull(consumer);
+                    }
                     assertTrue(result.getCreatedAt() > 0);
                     logger.info("Setup created successfully: {}", result.getSetupId());
-                    return verifyDatabaseExists(vertx, dbConfig.getDatabaseName());
+                    return factory.isHealthy().compose(healthy -> {
+                        assertTrue(healthy);
+                        return verifyDatabaseExists(vertx, dbConfig.getDatabaseName());
+                    });
                 })
                 .onSuccess(v -> {
                     logger.info("=== Complete Database Setup Creation Test Passed ===");
@@ -280,17 +290,12 @@ public class DatabaseSetupServiceIntegrationTest {
 
         setupService.createCompleteSetup(createMinimalSetupRequest())
                 .compose(result -> setupService.destroySetup(testSetupId))
-                .compose(v -> setupService.getSetupStatus(testSetupId)
-                        .compose(
-                                status -> Future.failedFuture(new AssertionError("Expected getSetupStatus to fail after destroy")),
-                                err -> Future.succeededFuture()
-                        ))
-                .onSuccess(v -> {
-                    logger.info("Setup destroyed successfully");
-                    logger.info("=== Setup Destruction Test Passed ===");
+                .compose(v -> setupService.getSetupStatus(testSetupId))
+                .onComplete(ctx.failing(error -> ctx.verify(() -> {
+                    assertInstanceOf(SetupNotFoundException.class, error);
+                    assertTrue(error.getMessage().contains(testSetupId));
                     ctx.completeNow();
-                })
-                .onFailure(ctx::failNow);
+                })));
     }
 
     @Test
@@ -318,11 +323,11 @@ public class DatabaseSetupServiceIntegrationTest {
         );
 
         setupService.createCompleteSetup(invalidRequest)
-                .onComplete(ctx.failing(err -> {
-                    logger.info("Invalid setup request properly rejected");
-                    logger.info("=== Invalid Setup Request Handling Test Passed ===");
+                .onComplete(ctx.failing(err -> ctx.verify(() -> {
+                    assertInstanceOf(IllegalArgumentException.class, err);
+                    assertTrue(err.getMessage().contains("Schema parameter is required"));
                     ctx.completeNow();
-                }));
+                })));
     }
 
     private DatabaseSetupRequest createMinimalSetupRequest() {

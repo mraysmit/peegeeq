@@ -4,7 +4,6 @@ import dev.mars.peegeeq.api.setup.*;
 import dev.mars.peegeeq.api.database.DatabaseConfig;
 import dev.mars.peegeeq.api.database.QueueConfig;
 import dev.mars.peegeeq.api.database.EventStoreConfig;
-import dev.mars.peegeeq.api.messaging.QueueFactory;
 import dev.mars.peegeeq.db.BaseIntegrationTest;
 import dev.mars.peegeeq.db.config.PgConnectionConfig;
 import dev.mars.peegeeq.db.config.PgPoolConfig;
@@ -45,7 +44,6 @@ public class PeeGeeQDatabaseSetupServiceEnhancedTest extends BaseIntegrationTest
         setupService = new TestPeeGeeQDatabaseSetupService();
         testSetupId = "enhanced-test-setup-" + System.currentTimeMillis();
 
-        // Register available factories for testing (this will register mock, native, and outbox if available)
         TestFactoryRegistration.registerAvailableFactories(manager.getQueueFactoryRegistrar());
 
         logger.info("Starting enhanced test with setup ID: {}", testSetupId);
@@ -88,7 +86,7 @@ public class PeeGeeQDatabaseSetupServiceEnhancedTest extends BaseIntegrationTest
                 dbConfig,
                 List.of(), // No queues to avoid factory registration issues
                 List.of(),
-                Map.of("enhanced_test", "true")
+                Map.of()
         );
 
         // Execute setup
@@ -118,10 +116,7 @@ public class PeeGeeQDatabaseSetupServiceEnhancedTest extends BaseIntegrationTest
 
     @Test
     @Order(2)
-    void testQueueFactoryCreationAndUsage(VertxTestContext ctx) {
-        logger.info("=== Testing Queue Factory Creation and Usage ===");
-
-        // Create setup with queues
+    void testSetupWithoutQueueImplementations(VertxTestContext ctx) {
         DatabaseConfig dbConfig = new DatabaseConfig.Builder()
                 .host(getPostgres().getHost())
                 .port(getPostgres().getFirstMappedPort())
@@ -152,56 +147,18 @@ public class PeeGeeQDatabaseSetupServiceEnhancedTest extends BaseIntegrationTest
                     assertNotNull(result, "Setup result should not be null");
                     assertEquals(testSetupId, result.getSetupId(), "Setup ID should match");
 
-                    logger.info("Setup result status: {}, queue factories count: {}", result.getStatus(), result.getQueueFactories().size());
-
-                    // The setup may fail due to no queue implementations being available in the setup service's manager
-                    if (result.getStatus() == DatabaseSetupStatus.FAILED || result.getQueueFactories().isEmpty()) {
-                        logger.info("Setup failed or has no queue factories as expected due to no queue implementations - this is normal in test environment");
-                        return setupService.destroySetup(testSetupId);
-                    }
-
-                    assertEquals(DatabaseSetupStatus.ACTIVE, result.getStatus(), "Setup should be active");
-                    assertFalse(result.getQueueFactories().isEmpty(), "Should have created queue factories");
-
-                    java.util.List<io.vertx.core.Future<?>> healthFutures = new java.util.ArrayList<>();
-                    for (Map.Entry<String, QueueFactory> entry : result.getQueueFactories().entrySet()) {
-                        String queueName = entry.getKey();
-                        QueueFactory factory = entry.getValue();
-
-                        logger.info("Testing factory for queue: {}", queueName);
-
-                        assertNotNull(factory, "Factory should not be null");
-                        healthFutures.add(factory.isHealthy().map(healthy -> {
-                            assertTrue(healthy, "Factory should be healthy");
-
-                            // Test creating producer and consumer
-                            assertDoesNotThrow(() -> {
-                                var producer = factory.createProducer(queueName, String.class);
-                                var consumer = factory.createConsumer(queueName, String.class);
-
-                                assertNotNull(producer, "Producer should be created");
-                                assertNotNull(consumer, "Consumer should be created");
-
-                                producer.close();
-                                consumer.close();
-                            });
-                            return (Void) null;
-                        }));
-                    }
-
-                    return io.vertx.core.Future.all(healthFutures)
-                            .compose(cf -> setupService.destroySetup(testSetupId));
+                    assertEquals(DatabaseSetupStatus.ACTIVE, result.getStatus());
+                    assertTrue(result.getQueueFactories().isEmpty(),
+                        "The DB module has no queue implementations");
+                    return setupService.destroySetup(testSetupId);
                 })
-                .onSuccess(v -> {
-                    logger.info("Queue factory creation and usage test passed");
-                    ctx.completeNow();
-                })
+                .onSuccess(v -> ctx.completeNow())
                 .onFailure(ctx::failNow);
     }
 
     @Test
     @Order(3)
-    void testDynamicQueueAddition(VertxTestContext ctx) {
+    void testDynamicQueueAdditionWithoutAnImplementationFails(VertxTestContext ctx) {
         logger.info("=== Testing Dynamic Queue Addition ===");
 
         // Create initial setup
@@ -231,33 +188,13 @@ public class PeeGeeQDatabaseSetupServiceEnhancedTest extends BaseIntegrationTest
                             .visibilityTimeoutSeconds(45)
                             .build();
 
-                    // Try to add queue dynamically
-                    return setupService.addQueue(testSetupId, dynamicQueue)
-                            .compose(addResult -> {
-                                logger.info("Add queue result: {}", addResult);
-                                return setupService.getSetupStatus(testSetupId);
-                            })
-                            .map(setupStatus -> {
-                                logger.info("Setup status after adding queue: {}", setupStatus);
-                                return setupStatus;
-                            })
-                            .transform(ar -> {
-                                if (ar.failed()) {
-                                    logger.info("Dynamic queue addition failed as expected due to no queue implementations - this is normal in test environment: {}", ar.cause().getMessage());
-                                }
-                                // This is expected when no queue implementations are available
-                                return io.vertx.core.Future.succeededFuture(null);
-                            });
+                    return setupService.addQueue(testSetupId, dynamicQueue);
                 })
-                .compose(v -> {
-                    // Cleanup
-                    return setupService.destroySetup(testSetupId);
-                })
-                .onSuccess(v -> {
-                    logger.info("Dynamic queue addition test passed");
+                .onComplete(ctx.failing(error -> ctx.verify(() -> {
+                    assertTrue(error.getMessage().contains("dynamic_test_queue"), error.getMessage());
+                    assertTrue(error.getMessage().contains("No queue factories were created"), error.getMessage());
                     ctx.completeNow();
-                })
-                .onFailure(ctx::failNow);
+                })));
     }
 
     @Test
@@ -348,18 +285,13 @@ public class PeeGeeQDatabaseSetupServiceEnhancedTest extends BaseIntegrationTest
                     return setupService.destroySetup(testSetupId);
                 })
                 .compose(v -> {
-                    // Verify it's gone - should fail
-                    return setupService.getSetupStatus(testSetupId)
-                            .transform(ar -> {
-                                // Expected to fail after destruction
-                                return io.vertx.core.Future.succeededFuture(null);
-                            });
+                    return setupService.getSetupStatus(testSetupId);
                 })
-                .onSuccess(v -> {
-                    logger.info("Setup destruction test passed");
+                .onComplete(ctx.failing(error -> ctx.verify(() -> {
+                    assertInstanceOf(SetupNotFoundException.class, error);
+                    assertTrue(error.getMessage().contains(testSetupId));
                     ctx.completeNow();
-                })
-                .onFailure(ctx::failNow);
+                })));
     }
 
     private Future<Void> verifyDatabaseExists(String databaseName) {
@@ -394,7 +326,7 @@ public class PeeGeeQDatabaseSetupServiceEnhancedTest extends BaseIntegrationTest
                                     : Future.failedFuture(new AssertionError("Event store table should exist: " + eventStore.getTableName())))
             ));
         }
-        return chain.compose(v -> verifyMgr.close());
+        return chain.transform(TestCleanup.cleanup(verifyMgr::close));
     }
 
     private Future<Void> verifyEventStoreNotificationFunctionConvention(DatabaseConfig dbConfig, EventStoreConfig eventStore) {
@@ -447,10 +379,10 @@ public class PeeGeeQDatabaseSetupServiceEnhancedTest extends BaseIntegrationTest
                                         "WHERE n.nspname = $1 AND c.relname = $2 AND t.tgname = $3 AND NOT t.tgisinternal")
                                         .execute(Tuple.of(dbConfig.getSchema(), eventStore.getTableName(), triggerName))
                                         .compose(rows -> rows.iterator().hasNext()
-                                                ? Future.succeededFuture()
-                                                : Future.failedFuture(new AssertionError("Notification trigger should exist: " + triggerName)))
+                                                ? Future.<Void>succeededFuture()
+                                                : Future.<Void>failedFuture(new AssertionError("Notification trigger should exist: " + triggerName)))
                         )
-        ).compose(v -> verifyMgr.close());
+        ).transform(TestCleanup.cleanup(verifyMgr::close));
     }
 
     /**
@@ -458,7 +390,7 @@ public class PeeGeeQDatabaseSetupServiceEnhancedTest extends BaseIntegrationTest
      * with an {@link IllegalArgumentException} before any database work is attempted.
      *
      * <p><strong>INTENTIONAL ERROR TEST:</strong> The next ERROR log
-     * ('Schema parameter is required and cannot be null or blank') is EXPECTED 
+     * ('Schema parameter is required and cannot be null or blank') is EXPECTED
      * this test deliberately supplies a null schema to verify the validation guard.
      */
     @Test
@@ -496,19 +428,16 @@ public class PeeGeeQDatabaseSetupServiceEnhancedTest extends BaseIntegrationTest
                 .onSuccess(result -> {
                     ctx.failNow(new AssertionError("Setup should have failed due to null schema"));
                 })
-                .onFailure(exception -> {
-                    try {
-                        // Verify the exception is about null schema
-                        assertTrue(exception.getMessage().contains("Schema parameter is required") ||
-                                   (exception.getCause() != null && exception.getCause().getMessage().contains("Schema parameter is required")),
-                                   "Exception should mention schema parameter requirement");
+                .onFailure(exception -> ctx.verify(() -> {
+                    assertInstanceOf(IllegalArgumentException.class, exception);
+                    // Verify the exception is about null schema
+                    assertTrue(exception.getMessage().contains("Schema parameter is required") ||
+                               (exception.getCause() != null && exception.getCause().getMessage().contains("Schema parameter is required")),
+                               "Exception should mention schema parameter requirement");
 
-                        logger.info("Null schema validation test passed");
-                        ctx.completeNow();
-                    } catch (AssertionError ae) {
-                        ctx.failNow(ae);
-                    }
-                });
+                    logger.info("Null schema validation test passed");
+                    ctx.completeNow();
+                }));
     }
 
     @Test
@@ -521,7 +450,7 @@ public class PeeGeeQDatabaseSetupServiceEnhancedTest extends BaseIntegrationTest
      * schema with an {@link IllegalArgumentException} before any database work is attempted.
      *
      * <p><strong>INTENTIONAL ERROR TEST:</strong> The next ERROR log
-     * ('Schema parameter is required and cannot be null or blank') is EXPECTED 
+     * ('Schema parameter is required and cannot be null or blank') is EXPECTED
      * this test deliberately supplies a blank schema to verify the validation guard.
      */
     @Order(7)
@@ -553,19 +482,16 @@ public class PeeGeeQDatabaseSetupServiceEnhancedTest extends BaseIntegrationTest
                 .onSuccess(result -> {
                     ctx.failNow(new AssertionError("Setup should have failed due to blank schema"));
                 })
-                .onFailure(exception -> {
-                    try {
-                        // Verify the exception is about blank schema
-                        assertTrue(exception.getMessage().contains("Schema parameter is required") ||
-                                   (exception.getCause() != null && exception.getCause().getMessage().contains("Schema parameter is required")),
-                                   "Exception should mention schema parameter requirement");
+                .onFailure(exception -> ctx.verify(() -> {
+                    assertInstanceOf(IllegalArgumentException.class, exception);
+                    // Verify the exception is about blank schema
+                    assertTrue(exception.getMessage().contains("Schema parameter is required") ||
+                               (exception.getCause() != null && exception.getCause().getMessage().contains("Schema parameter is required")),
+                               "Exception should mention schema parameter requirement");
 
-                        logger.info("Blank schema validation test passed");
-                        ctx.completeNow();
-                    } catch (AssertionError ae) {
-                        ctx.failNow(ae);
-                    }
-                });
+                    logger.info("Blank schema validation test passed");
+                    ctx.completeNow();
+                }));
     }
 
     @Test
@@ -602,21 +528,18 @@ public class PeeGeeQDatabaseSetupServiceEnhancedTest extends BaseIntegrationTest
                 .onSuccess(result -> {
                     ctx.failNow(new AssertionError("Setup should have failed due to invalid schema name"));
                 })
-                .onFailure(exception -> {
-                    try {
-                        // Verify the exception is about invalid schema name (case-insensitive match)
-                        String msg = exception.getMessage().toLowerCase();
-                        String causeMsg = exception.getCause() != null ? exception.getCause().getMessage().toLowerCase() : "";
-                        assertTrue((msg.contains("invalid") && msg.contains("schema") && msg.contains("name")) ||
-                                   (causeMsg.contains("invalid") && causeMsg.contains("schema") && causeMsg.contains("name")),
-                                   "Exception should mention invalid schema name");
+                .onFailure(exception -> ctx.verify(() -> {
+                    assertInstanceOf(IllegalArgumentException.class, exception);
+                    // Verify the exception is about invalid schema name (case-insensitive match)
+                    String msg = exception.getMessage().toLowerCase();
+                    String causeMsg = exception.getCause() != null ? exception.getCause().getMessage().toLowerCase() : "";
+                    assertTrue((msg.contains("invalid") && msg.contains("schema") && msg.contains("name")) ||
+                               (causeMsg.contains("invalid") && causeMsg.contains("schema") && causeMsg.contains("name")),
+                               "Exception should mention invalid schema name");
 
-                        logger.info("Invalid schema name validation test passed");
-                        ctx.completeNow();
-                    } catch (AssertionError ae) {
-                        ctx.failNow(ae);
-                    }
-                });
+                    logger.info("Invalid schema name validation test passed");
+                    ctx.completeNow();
+                }));
     }
 
     @Test
@@ -629,7 +552,7 @@ public class PeeGeeQDatabaseSetupServiceEnhancedTest extends BaseIntegrationTest
      * PostgreSQL system schema name ({@code pg_*} prefix) with an {@link IllegalArgumentException}.
      *
      * <p><strong>INTENTIONAL ERROR TEST:</strong> The next ERROR log
-     * ('Schema validation failed: Reserved Schema name') is EXPECTED 
+     * ('Schema validation failed: Reserved Schema name') is EXPECTED
      * this test deliberately uses {@code pg_catalog} to verify the reserved-name guard.
      */
     @Order(9)
@@ -661,21 +584,18 @@ public class PeeGeeQDatabaseSetupServiceEnhancedTest extends BaseIntegrationTest
                 .onSuccess(result -> {
                     ctx.failNow(new AssertionError("Setup should have failed due to reserved schema name"));
                 })
-                .onFailure(exception -> {
-                    try {
-                        // Verify the exception is about reserved schema name (case-insensitive match)
-                        String msg = exception.getMessage().toLowerCase();
-                        String causeMsg = exception.getCause() != null ? exception.getCause().getMessage().toLowerCase() : "";
-                        assertTrue((msg.contains("reserved") && msg.contains("schema") && msg.contains("name")) ||
-                                   (causeMsg.contains("reserved") && causeMsg.contains("schema") && causeMsg.contains("name")),
-                                   "Exception should mention reserved schema name");
+                .onFailure(exception -> ctx.verify(() -> {
+                    assertInstanceOf(IllegalArgumentException.class, exception);
+                    // Verify the exception is about reserved schema name (case-insensitive match)
+                    String msg = exception.getMessage().toLowerCase();
+                    String causeMsg = exception.getCause() != null ? exception.getCause().getMessage().toLowerCase() : "";
+                    assertTrue((msg.contains("reserved") && msg.contains("schema") && msg.contains("name")) ||
+                               (causeMsg.contains("reserved") && causeMsg.contains("schema") && causeMsg.contains("name")),
+                               "Exception should mention reserved schema name");
 
-                        logger.info("Reserved schema name (pg_) validation test passed");
-                        ctx.completeNow();
-                    } catch (AssertionError ae) {
-                        ctx.failNow(ae);
-                    }
-                });
+                    logger.info("Reserved schema name (pg_) validation test passed");
+                    ctx.completeNow();
+                }));
     }
 
     /**
@@ -683,7 +603,7 @@ public class PeeGeeQDatabaseSetupServiceEnhancedTest extends BaseIntegrationTest
      * PostgreSQL schema name {@code information_schema} with an {@link IllegalArgumentException}.
      *
      * <p><strong>INTENTIONAL ERROR TEST:</strong> The next ERROR log
-     * ('Schema validation failed: Reserved Schema name') is EXPECTED 
+     * ('Schema validation failed: Reserved Schema name') is EXPECTED
      * this test deliberately uses {@code information_schema} to verify the reserved-name guard.
      */
     @Test
@@ -720,21 +640,18 @@ public class PeeGeeQDatabaseSetupServiceEnhancedTest extends BaseIntegrationTest
                 .onSuccess(result -> {
                     ctx.failNow(new AssertionError("Setup should have failed due to reserved schema name"));
                 })
-                .onFailure(exception -> {
-                    try {
-                        // Verify the exception is about reserved schema name (case-insensitive match)
-                        String msg = exception.getMessage().toLowerCase();
-                        String causeMsg = exception.getCause() != null ? exception.getCause().getMessage().toLowerCase() : "";
-                        assertTrue((msg.contains("reserved") && msg.contains("schema") && msg.contains("name")) ||
-                                   (causeMsg.contains("reserved") && causeMsg.contains("schema") && causeMsg.contains("name")),
-                                   "Exception should mention reserved schema name");
+                .onFailure(exception -> ctx.verify(() -> {
+                    assertInstanceOf(IllegalArgumentException.class, exception);
+                    // Verify the exception is about reserved schema name (case-insensitive match)
+                    String msg = exception.getMessage().toLowerCase();
+                    String causeMsg = exception.getCause() != null ? exception.getCause().getMessage().toLowerCase() : "";
+                    assertTrue((msg.contains("reserved") && msg.contains("schema") && msg.contains("name")) ||
+                               (causeMsg.contains("reserved") && causeMsg.contains("schema") && causeMsg.contains("name")),
+                               "Exception should mention reserved schema name");
 
-                        logger.info("Reserved schema name (information_schema) validation test passed");
-                        ctx.completeNow();
-                    } catch (AssertionError ae) {
-                        ctx.failNow(ae);
-                    }
-                });
+                    logger.info("Reserved schema name (information_schema) validation test passed");
+                    ctx.completeNow();
+                }));
     }
 
     @Test
@@ -832,7 +749,7 @@ public class PeeGeeQDatabaseSetupServiceEnhancedTest extends BaseIntegrationTest
                                             : Future.failedFuture(new AssertionError(
                                                     "Aggregate summary table should exist: summary_events_aggregate_summary"))));
                 })
-                .compose(v -> verifyMgr.withConnection("verify-summary", conn ->
+                .compose(v -> verifyMgr.withTransaction("verify-summary", conn ->
                         // e1: agg-1/TypeA; e3: agg-1/TypeB (per-type row); e5: NULL aggregate (skipped)
                         conn.query("INSERT INTO summary_events (event_id, event_type, valid_time, payload, aggregate_id) VALUES " +
                                         "('e1', 'TypeA', TIMESTAMPTZ '2026-06-12T10:00:00Z', '{}', 'agg-1'), " +
