@@ -6,6 +6,7 @@ import dev.mars.peegeeq.db.connection.PgConnectionManager;
 import dev.mars.peegeeq.db.config.PgConnectionConfig;
 import dev.mars.peegeeq.db.config.PgPoolConfig;
 import dev.mars.peegeeq.test.categories.TestCategories;
+import dev.mars.peegeeq.test.vertx.TestCleanup;
 import io.vertx.junit5.VertxTestContext;
 import io.vertx.sqlclient.Pool;
 import org.junit.jupiter.api.AfterEach;
@@ -22,14 +23,7 @@ import java.util.HashMap;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * CORE tests for DatabaseTemplateManager using TestContainers.
- *
- * <p>These tests are tagged as CORE because they:
- * <ul>
- *   <li>Run fast (each test completes in <1 second)</li>
- *   <li>Are isolated (each test focuses on a single method)</li>
- *   <li>Test one component at a time (DatabaseTemplateManager only)</li>
- * </ul>
+ * Exercises database creation and teardown against PostgreSQL.
  *
  * @author Mark Andrew Ray-Smith Cityline Ltd
  * @since 2025-11-27
@@ -115,46 +109,29 @@ public class DatabaseTemplateManagerCoreTest extends BaseIntegrationTest {
 
     @Test
     void testCreateDatabaseFromTemplate(VertxTestContext testContext) {
-        String testDbName = "test_db_" + System.currentTimeMillis();
+        assertDatabaseCreated("template0", "UTF8", testContext);
+    }
 
+    @Test
+    void testAcceptsNullTemplateAndEncoding(VertxTestContext testContext) {
+        assertDatabaseCreated(null, null, testContext);
+    }
+
+    private void assertDatabaseCreated(String template, String encoding, VertxTestContext testContext) {
+        String testDbName = "valid_db_name_" + System.currentTimeMillis();
         databaseTemplateManager.createDatabaseFromTemplate(
-            postgres.getHost(),
-            postgres.getFirstMappedPort(),
-            postgres.getUsername(),
-            postgres.getPassword(),
-            testDbName,
-            "template0",
-            "UTF8",
-            new HashMap<>()
-        )
-        .compose(v -> reactivePool.withConnection(connection ->
-            databaseTemplateManager.databaseExists(connection, testDbName)
-        ))
-        .onSuccess(exists -> testContext.verify(() -> {
-            assertTrue(exists);
-            // Clean up - drop the test database
-            databaseTemplateManager.dropDatabaseFromAdmin(
-                postgres.getHost(),
-                postgres.getFirstMappedPort(),
-                postgres.getUsername(),
-                postgres.getPassword(),
-                testDbName
-            )
-            .onSuccess(v -> testContext.completeNow())
+                postgres.getHost(), postgres.getFirstMappedPort(), postgres.getUsername(),
+                postgres.getPassword(), testDbName, template, encoding, new HashMap<>())
+            .compose(v -> reactivePool.withConnection(connection ->
+                databaseTemplateManager.databaseExists(connection, testDbName)))
+            .transform(TestCleanup.cleanup(() -> databaseTemplateManager.dropDatabaseFromAdmin(
+                postgres.getHost(), postgres.getFirstMappedPort(),
+                postgres.getUsername(), postgres.getPassword(), testDbName)))
+            .onSuccess(exists -> testContext.verify(() -> {
+                assertTrue(exists, "Database creation must succeed before cleanup");
+                testContext.completeNow();
+            }))
             .onFailure(testContext::failNow);
-        }))
-        .onFailure(cause -> {
-            // Attempt cleanup on failure
-            databaseTemplateManager.dropDatabaseFromAdmin(
-                postgres.getHost(),
-                postgres.getFirstMappedPort(),
-                postgres.getUsername(),
-                postgres.getPassword(),
-                testDbName
-            )
-            .onSuccess(v -> testContext.failNow(cause))
-            .onFailure(e -> testContext.failNow(cause));
-        });
     }
 
     @Test
@@ -233,92 +210,12 @@ public class DatabaseTemplateManagerCoreTest extends BaseIntegrationTest {
 
     @Test
     void testCreateDatabaseFromTemplateWithNullTemplate(VertxTestContext testContext) {
-        String testDbName = "test_db_null_template_" + System.currentTimeMillis();
-
-        databaseTemplateManager.createDatabaseFromTemplate(
-            postgres.getHost(),
-            postgres.getFirstMappedPort(),
-            postgres.getUsername(),
-            postgres.getPassword(),
-            testDbName,
-            null,  // null template
-            "UTF8",
-            new HashMap<>()
-        )
-        // Verify database was created
-        .compose(v -> reactivePool.withConnection(connection ->
-            databaseTemplateManager.databaseExists(connection, testDbName)
-        ))
-        .onSuccess(exists -> testContext.verify(() -> {
-            assertTrue(exists);
-            // Clean up
-            databaseTemplateManager.dropDatabaseFromAdmin(
-                postgres.getHost(),
-                postgres.getFirstMappedPort(),
-                postgres.getUsername(),
-                postgres.getPassword(),
-                testDbName
-            )
-            .onSuccess(v -> testContext.completeNow())
-            .onFailure(testContext::failNow);
-        }))
-        .onFailure(cause -> {
-            // Attempt cleanup on failure
-            databaseTemplateManager.dropDatabaseFromAdmin(
-                postgres.getHost(),
-                postgres.getFirstMappedPort(),
-                postgres.getUsername(),
-                postgres.getPassword(),
-                testDbName
-            )
-            .onSuccess(v -> testContext.failNow(cause))
-            .onFailure(e -> testContext.failNow(cause));
-        });
+        assertDatabaseCreated(null, "UTF8", testContext);
     }
 
     @Test
     void testCreateDatabaseFromTemplateWithNullEncoding(VertxTestContext testContext) {
-        String testDbName = "test_db_null_encoding_" + System.currentTimeMillis();
-
-        databaseTemplateManager.createDatabaseFromTemplate(
-            postgres.getHost(),
-            postgres.getFirstMappedPort(),
-            postgres.getUsername(),
-            postgres.getPassword(),
-            testDbName,
-            "template0",
-            null,  // null encoding
-            new HashMap<>()
-        )
-        // Verify database was created
-        .compose(v -> reactivePool.withConnection(connection ->
-            databaseTemplateManager.databaseExists(connection, testDbName)
-        ))
-        .onSuccess(exists -> testContext.verify(() -> {
-            assertTrue(exists);
-            // Clean up
-            databaseTemplateManager.dropDatabaseFromAdmin(
-                postgres.getHost(),
-                postgres.getFirstMappedPort(),
-                postgres.getUsername(),
-                postgres.getPassword(),
-                testDbName
-            )
-            .onSuccess(v -> testContext.completeNow())
-            .onFailure(testContext::failNow);
-        }))
-        .onFailure(cause -> {
-            // Attempt cleanup on failure
-            databaseTemplateManager.dropDatabaseFromAdmin(
-                postgres.getHost(),
-                postgres.getFirstMappedPort(),
-                postgres.getUsername(),
-                postgres.getPassword(),
-                testDbName
-            )
-            .onSuccess(v -> testContext.failNow(cause))
-            .onFailure(e -> testContext.failNow(cause));
-        });
+        assertDatabaseCreated("template0", null, testContext);
     }
 
     // ========================================
@@ -372,31 +269,20 @@ public class DatabaseTemplateManagerCoreTest extends BaseIntegrationTest {
     @Test
     void testCreateDatabaseAcceptsValidEncoding(VertxTestContext testContext) {
         String testDbName = "test_db_encoding_" + System.currentTimeMillis();
-        
         databaseTemplateManager.createDatabaseFromTemplate(
-            postgres.getHost(), postgres.getFirstMappedPort(),
-            postgres.getUsername(), postgres.getPassword(),
-            testDbName, "template0", "UTF8", new HashMap<>()
-        )
-        .compose(v -> reactivePool.withConnection(connection ->
-            databaseTemplateManager.databaseExists(connection, testDbName)
-        ))
-        .onSuccess(exists -> testContext.verify(() -> {
-            assertTrue(exists);
-            databaseTemplateManager.dropDatabaseFromAdmin(
+                postgres.getHost(), postgres.getFirstMappedPort(), postgres.getUsername(),
+                postgres.getPassword(), testDbName, "template0", "UTF8", new HashMap<>())
+            .compose(v -> reactivePool.preparedQuery(
+                "SELECT pg_encoding_to_char(encoding) FROM pg_database WHERE datname = $1")
+                .execute(io.vertx.sqlclient.Tuple.of(testDbName)))
+            .transform(TestCleanup.cleanup(() -> databaseTemplateManager.dropDatabaseFromAdmin(
                 postgres.getHost(), postgres.getFirstMappedPort(),
-                postgres.getUsername(), postgres.getPassword(), testDbName
-            )
-            .onSuccess(v -> testContext.completeNow())
+                postgres.getUsername(), postgres.getPassword(), testDbName)))
+            .onSuccess(rows -> testContext.verify(() -> {
+                assertEquals(1, rows.size());
+                assertEquals("UTF8", rows.iterator().next().getString(0));
+                testContext.completeNow();
+            }))
             .onFailure(testContext::failNow);
-        }))
-        .onFailure(cause -> {
-            databaseTemplateManager.dropDatabaseFromAdmin(
-                postgres.getHost(), postgres.getFirstMappedPort(),
-                postgres.getUsername(), postgres.getPassword(), testDbName
-            )
-            .onSuccess(v -> testContext.failNow(cause))
-            .onFailure(e -> testContext.failNow(cause));
-        });
     }
 }

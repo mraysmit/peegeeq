@@ -150,6 +150,16 @@ class ServiceManagerConfigTest {
     }
 
     @Test
+    void rejectsDisabledOrNegativeRequestTimeout() {
+        for (int invalid : new int[]{0, -1}) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> ServiceManagerConfig.builder().requestTimeout(invalid).build());
+            assertThrows(IllegalArgumentException.class,
+                    () -> ServiceManagerConfig.builder().cacheRefreshInterval(invalid).build());
+        }
+    }
+
+    @Test
     @DisplayName("partial builder uses defaults for unset values")
     void partialBuilder_usesDefaultsForUnsetValues() {
         ServiceManagerConfig config = ServiceManagerConfig.builder()

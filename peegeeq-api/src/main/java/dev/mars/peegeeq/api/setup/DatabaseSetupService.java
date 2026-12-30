@@ -21,6 +21,8 @@ import dev.mars.peegeeq.api.database.DatabaseConfig;
 import dev.mars.peegeeq.api.database.QueueConfig;
 import dev.mars.peegeeq.api.database.EventStoreConfig;
 import io.vertx.core.Future;
+import io.vertx.sqlclient.SqlConnection;
+import java.util.function.BiFunction;
 import java.util.Set;
 import java.util.function.Consumer;
 
@@ -130,6 +132,25 @@ public interface DatabaseSetupService extends ServiceProvider {
     Future<DatabaseSetupStatus> getSetupStatus(String setupId);
     Future<DatabaseSetupResult> getSetupResult(String setupId);
     Future<Void> addQueue(String setupId, QueueConfig queueConfig);
+    /**
+     * Unregister a queue, preserving messages. Purging requires a separate explicit operation.
+     * Services with durable registrations must also remove the registry entry.
+     */
+    default Future<Void> removeQueue(String setupId, String queueName) {
+        return getSetupResult(setupId).compose(setup -> {
+            var factory = setup.getQueueFactories().get(queueName);
+            if (setup.getStatus() != DatabaseSetupStatus.ACTIVE || factory == null) {
+                return Future.failedFuture(new java.util.NoSuchElementException("Queue not found: " + queueName));
+            }
+            return factory.close().map(v -> {
+                if (setup.getQueueFactories().remove(queueName, factory)) {
+                    setup.getQueueConfigs().remove(queueName);
+                }
+                return null;
+            });
+        });
+    }
+
     Future<Void> addEventStore(String setupId, EventStoreConfig eventStoreConfig);
     Future<Void> removeEventStore(String setupId, String storeName);
 
@@ -168,9 +189,15 @@ public interface DatabaseSetupService extends ServiceProvider {
         // Default implementation does nothing
     }
 
+    /** Inspect an active setup on a connection owned and released by its administrative service. */
+    default <T> Future<T> withAdminConnection(String setupId,
+            BiFunction<DatabaseConfig, SqlConnection, Future<T>> work) {
+        return Future.failedFuture(new UnsupportedOperationException("Administrative inspection unavailable"));
+    }
+
     /**
      * Gets the database configuration for the specified setup.
-     * Returns host, port, databaseName, and schema (credentials are excluded).
+     * The returned configuration can contain credentials. Do not serialize it in responses.
      *
      * <p>The default implementation returns a failed future. Implementations that
      * store the database configuration should override this method.

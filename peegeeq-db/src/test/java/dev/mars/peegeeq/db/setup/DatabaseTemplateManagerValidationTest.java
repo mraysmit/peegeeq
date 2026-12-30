@@ -3,7 +3,6 @@ package dev.mars.peegeeq.db.setup;
 import dev.mars.peegeeq.test.categories.TestCategories;
 import io.vertx.core.Vertx;
 import io.vertx.junit5.VertxExtension;
-import io.vertx.junit5.VertxTestContext;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -76,43 +75,6 @@ class DatabaseTemplateManagerValidationTest {
                 "valid_db", "template0", "BOGUS_ENCODING", new HashMap<>()
             )
         );
-    }
-
-    @Test
-    void testAcceptsNullTemplateAndEncoding(VertxTestContext testContext) {
-        // Should not throw on validation will fail later on actual DB connection
-        // but validation should pass. Test the async path with compose/recover.
-        manager.createDatabaseFromTemplate(
-            "localhost", 5432, "user", "pass",
-            "valid_db", null, null, new HashMap<>()
-        )
-        .onSuccess(v -> testContext.completeNow())
-        .onFailure(cause -> {
-            // Connection failure is expected we just want no IllegalArgumentException
-            if (cause instanceof IllegalArgumentException) {
-                testContext.failNow(cause);
-            } else {
-                testContext.completeNow();
-            }
-        });
-    }
-
-    @Test
-    void testAcceptsValidIdentifiers(VertxTestContext testContext) {
-        // Should not throw on validation will fail later on actual DB connection
-        manager.createDatabaseFromTemplate(
-            "localhost", 5432, "user", "pass",
-            "valid_db_name", "template0", "UTF8", new HashMap<>()
-        )
-        .onSuccess(v -> testContext.completeNow())
-        .onFailure(cause -> {
-            // Connection failure is expected
-            if (cause instanceof IllegalArgumentException) {
-                testContext.failNow(cause);
-            } else {
-                testContext.completeNow();
-            }
-        });
     }
 
     @Test

@@ -26,6 +26,7 @@ import io.vertx.core.Future;
 import io.vertx.core.json.JsonObject;
 import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.Row;
+import io.vertx.sqlclient.SqlConnection;
 import io.vertx.sqlclient.Tuple;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -158,6 +159,30 @@ public class DeadLetterQueueManager implements DeadLetterService {
         } catch (Exception e) {
             return Future.failedFuture(e);
         }
+    }
+
+    /** Move only rows claimed by this update, inside the caller's write transaction. */
+    public Future<Integer> moveExhaustedConsumerGroups(SqlConnection connection) {
+        String sql = """
+            WITH exhausted AS (
+                UPDATE outbox_consumer_groups g
+                SET status = 'DEAD_LETTER'
+                FROM outbox o
+                WHERE g.message_id = o.id AND g.status = 'FAILED'
+                  AND g.retry_count >= o.max_retries
+                RETURNING g.message_id, g.group_name, g.retry_count, g.error_message,
+                          o.topic, o.payload, o.created_at, o.headers, o.correlation_id, o.message_group
+            )
+            INSERT INTO dead_letter_queue
+                (original_table, original_id, topic, payload, original_created_at, failure_reason,
+                 retry_count, headers, correlation_id, message_group)
+            SELECT 'outbox_consumer_groups', message_id, topic, payload, created_at,
+                   format('Consumer group ''%s'' exhausted %s retries for message %s: %s',
+                          group_name, retry_count, message_id, COALESCE(error_message, 'unknown error')),
+                   retry_count, COALESCE(headers, '{}'::jsonb), correlation_id, message_group
+            FROM exhausted
+            """;
+        return connection.preparedQuery(sql).execute().map(rows -> rows.rowCount());
     }
 
     Future<DeadLetterQueueStats> fetchStatistics() {

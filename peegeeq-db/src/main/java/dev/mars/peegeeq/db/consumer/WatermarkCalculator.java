@@ -76,7 +76,7 @@ public class WatermarkCalculator {
                     END
             RETURNING watermark_id
             """;
-        return connectionManager.withConnection(serviceId, connection ->
+        return connectionManager.withTransaction(serviceId, connection ->
                 connection.preparedQuery(sql)
                         .execute(Tuple.of(topic, newWatermark))
                         .map(rows -> rows.iterator().next().getLong("watermark_id"))
@@ -97,7 +97,7 @@ public class WatermarkCalculator {
               AND id <= $2
               AND status IN ('PENDING', 'PROCESSING')
             """;
-        return connectionManager.withConnection(serviceId, connection ->
+        return connectionManager.withTransaction(serviceId, connection ->
                 connection.preparedQuery(sql)
                         .execute(Tuple.of(topic, watermark))
                         .map(rows -> rows.rowCount())

@@ -24,10 +24,6 @@ import io.vertx.core.Vertx;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import io.vertx.ext.web.RoutingContext;
-import io.vertx.pgclient.PgBuilder;
-import io.vertx.pgclient.PgConnectOptions;
-import io.vertx.sqlclient.Pool;
-import io.vertx.sqlclient.PoolOptions;
 import io.vertx.sqlclient.Row;
 import io.vertx.sqlclient.RowSet;
 import io.vertx.sqlclient.Tuple;
@@ -139,11 +135,9 @@ public class DatabaseTelemetryHandler {
             "WHERE d.datname = current_database()";
 
     private final DatabaseSetupService setupService;
-    private final Vertx vertx;
 
     public DatabaseTelemetryHandler(DatabaseSetupService setupService, Vertx vertx) {
         this.setupService = setupService;
-        this.vertx = vertx;
     }
 
     /**
@@ -153,36 +147,22 @@ public class DatabaseTelemetryHandler {
     public void getDatabaseTelemetry(RoutingContext ctx) {
         String setupId = ctx.pathParam("setupId");
 
-        setupService.getDatabaseConfig(setupId)
-            .compose(dbConfig -> {
-                PgConnectOptions connectOptions = new PgConnectOptions()
-                        .setHost(dbConfig.getHost())
-                        .setPort(dbConfig.getPort())
-                        .setDatabase(dbConfig.getDatabaseName())
-                        .setUser(dbConfig.getUsername())
-                        .setPassword(dbConfig.getPassword());
-
-                Pool tempPool = PgBuilder.pool()
-                        .with(new PoolOptions().setMaxSize(1))
-                        .connectingTo(connectOptions)
-                        .using(vertx)
-                        .build();
-
+        setupService.withAdminConnection(setupId, (dbConfig, connection) -> {
                 long sampledAt = System.currentTimeMillis();
                 String schema = dbConfig.getSchema();
 
-                return tempPool.preparedQuery(TABLE_STATS_SQL)
+                return connection.preparedQuery(TABLE_STATS_SQL)
                         .execute(Tuple.of(schema))
-                        .compose(tableRows -> tempPool.preparedQuery(CLUSTER_STATS_SQL)
+                        .compose(tableRows -> connection.preparedQuery(CLUSTER_STATS_SQL)
                                 .execute()
                                 .map(clusterRows -> buildSnapshot(
                                         setupId, dbConfig.getDatabaseName(), schema,
-                                        sampledAt, tableRows, clusterRows)))
-                        .eventually(() -> tempPool.close());
+                                        sampledAt, tableRows, clusterRows)));
             })
             .onSuccess(snapshot -> ctx.response()
                     .putHeader("Content-Type", "application/json")
-                    .end(snapshot.encode()))
+                    .end(snapshot.encode())
+                    .onFailure(writeFailure -> logger.warn("Failed to send HTTP response", writeFailure)))
             .onFailure(error -> {
                 if (error instanceof SetupNotFoundException) {
                     ErrorResponse.notFound(ctx, PeeGeeQError.setupNotFound(setupId));

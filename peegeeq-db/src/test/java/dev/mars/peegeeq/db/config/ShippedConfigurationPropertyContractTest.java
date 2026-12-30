@@ -56,6 +56,7 @@ class ShippedConfigurationPropertyContractTest {
         "peegeeq.database.schema",
         "peegeeq.database.ssl.enabled",
         "peegeeq.database.pool.max-size",
+        "peegeeq.database.pool.admin-max-size",
         "peegeeq.database.pool.max-wait-queue-size",
         "peegeeq.database.pool.connection-timeout-ms",
         "peegeeq.database.pool.idle-timeout-ms",

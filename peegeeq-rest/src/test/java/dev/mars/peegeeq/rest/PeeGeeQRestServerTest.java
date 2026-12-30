@@ -198,7 +198,7 @@ public class PeeGeeQRestServerTest {
                 .put("priority", 5)
                 .put("headers", new JsonObject().put("source", "test"));
 
-        // Test sending message to non-existent setup (should return 400)
+        // Test sending message to non-existent setup (should return 404)
         client.post(TEST_PORT, "localhost", "/api/v1/queues/nonexistent/orders/messages")
                 .putHeader("content-type", "application/json")
                 .timeout(10000)
@@ -206,7 +206,7 @@ public class PeeGeeQRestServerTest {
                 .onComplete(testContext.succeeding(response -> testContext.verify(() -> {
                     logger.info("Message response: {} - {}", response.statusCode(), response.bodyAsString());
 
-                    assertTrue(response.statusCode() == 400 || response.statusCode() == 404);
+                    assertEquals(404, response.statusCode(), response.bodyAsString());
 
                     logger.info("Message to non-existent setup properly rejected");
                     testContext.completeNow();
@@ -225,7 +225,7 @@ public class PeeGeeQRestServerTest {
                 .onComplete(testContext.succeeding(response -> testContext.verify(() -> {
                     logger.info("Queue stats response: {} - {}", response.statusCode(), response.bodyAsString());
 
-                    assertTrue(response.statusCode() == 404 || response.statusCode() == 400);
+                    assertEquals(404, response.statusCode(), response.bodyAsString());
 
                     logger.info("Queue stats for non-existent setup properly rejected");
                     testContext.completeNow();
@@ -245,7 +245,7 @@ public class PeeGeeQRestServerTest {
                         .put("amount", 99.99))
                 .put("correlationId", "correlation-123");
 
-        // Test storing event to non-existent setup (should return 400)
+        // Test storing event to non-existent setup (should return 404)
         client.post(TEST_PORT, "localhost", "/api/v1/eventstores/nonexistent/order-events/events")
                 .putHeader("content-type", "application/json")
                 .timeout(10000)
@@ -253,7 +253,7 @@ public class PeeGeeQRestServerTest {
                 .onComplete(testContext.succeeding(response -> testContext.verify(() -> {
                     logger.info("Store event response: {} - {}", response.statusCode(), response.bodyAsString());
 
-                    assertTrue(response.statusCode() == 400 || response.statusCode() == 404);
+                    assertEquals(404, response.statusCode(), response.bodyAsString());
 
                     logger.info("Event storage to non-existent setup properly rejected");
                     testContext.completeNow();
@@ -274,7 +274,7 @@ public class PeeGeeQRestServerTest {
                 .onComplete(testContext.succeeding(response -> testContext.verify(() -> {
                     logger.info("Query events response: {} - {}", response.statusCode(), response.bodyAsString());
 
-                    assertTrue(response.statusCode() == 404 || response.statusCode() == 400 || response.statusCode() == 500);
+                    assertEquals(404, response.statusCode(), response.bodyAsString());
 
                     logger.info("Event query from non-existent setup properly rejected");
                     testContext.completeNow();
@@ -336,8 +336,7 @@ public class PeeGeeQRestServerTest {
                         .put("templateDatabase", "template0")
                         .put("encoding", "UTF8"))
                 .put("queues", new JsonArray())
-                .put("eventStores", new JsonArray())
-                .put("additionalProperties", new JsonObject().put("test", true));
+                .put("eventStores", new JsonArray());
     }
 
 }

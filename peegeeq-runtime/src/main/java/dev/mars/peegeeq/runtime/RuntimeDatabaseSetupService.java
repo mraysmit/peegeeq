@@ -29,6 +29,8 @@ import dev.mars.peegeeq.api.setup.DatabaseSetupService;
 import dev.mars.peegeeq.api.setup.DatabaseSetupStatus;
 import dev.mars.peegeeq.api.subscription.SubscriptionService;
 import io.vertx.core.Future;
+import io.vertx.sqlclient.SqlConnection;
+import java.util.function.BiFunction;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -136,6 +138,16 @@ public class RuntimeDatabaseSetupService implements DatabaseSetupService {
     }
 
     @Override
+    public Future<Void> removeQueue(String setupId, String queueName) {
+        return delegate.removeQueue(setupId, queueName);
+    }
+
+    @Override
+    public Future<dev.mars.peegeeq.api.setup.SetupReloadReport> reloadPersistedSetups() {
+        return delegate.reloadPersistedSetups();
+    }
+
+    @Override
     public Future<Void> addEventStore(String setupId, EventStoreConfig eventStoreConfig) {
         return delegate.addEventStore(setupId, eventStoreConfig);
     }
@@ -175,6 +187,12 @@ public class RuntimeDatabaseSetupService implements DatabaseSetupService {
     @Override
     public dev.mars.peegeeq.api.metrics.SetupSaturationSnapshot getSaturationSnapshotForSetup(String setupId) {
         return delegate.getSaturationSnapshotForSetup(setupId);
+    }
+
+    @Override
+    public <T> Future<T> withAdminConnection(String setupId,
+            BiFunction<DatabaseConfig, SqlConnection, Future<T>> work) {
+        return delegate.withAdminConnection(setupId, work);
     }
 
     @Override

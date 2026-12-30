@@ -40,8 +40,8 @@ interface DatabaseSetup {
     key: string
     setupId: string
     databaseName: string
-    host: string
-    port: number
+    host: string | null
+    port: number | null
     /** null = details lookup failed — count unknown, rendered as "—", never a fabricated 0 */
     queues: number | null
     eventStores: number | null
@@ -75,24 +75,22 @@ const DatabaseSetups = () => {
                             return {
                                 key: setupId,
                                 setupId: setupId,
-                                databaseName: setupId, // Simplified - would need actual DB name from backend
-                                host: 'localhost',
-                                port: 5432,
+                                databaseName: details.data.databaseName ?? '—',
+                                host: details.data.host ?? null,
+                                port: details.data.port ?? null,
                                 queues: details.data.queueFactories?.length || 0,
                                 eventStores: details.data.eventStores?.length || 0,
                                 status: details.data.status?.toLowerCase() || 'active',
                                 createdAt: new Date().toISOString()
                             }
                         } catch {
-                            // Surface the failure on the row itself: UNAVAILABLE with unknown
-                            // counts — a failed details lookup must not masquerade as a
-                            // healthy empty setup (no-error-swallowing rule).
+                            message.error(`Failed to load details for setup ${setupId}`)
                             return {
                                 key: setupId,
                                 setupId: setupId,
-                                databaseName: setupId,
-                                host: 'localhost',
-                                port: 5432,
+                                databaseName: '—',
+                                host: null,
+                                port: null,
                                 queues: null,
                                 eventStores: null,
                                 status: 'unavailable' as const,
@@ -112,7 +110,7 @@ const DatabaseSetups = () => {
     }
 
     useEffect(() => {
-        fetchSetups()
+        fetchSetups().catch(error => message.error(error.message))
     }, [])
 
     const handleCreateSetup = () => {
@@ -153,8 +151,7 @@ const DatabaseSetups = () => {
     }
 
     const handleOpenDropModal = async (setup: DatabaseSetup) => {
-        // The table row's databaseName is a placeholder (the setupId); the type-to-confirm guard needs the
-        // setup's REAL database name, so resolve it from the details endpoint before opening the modal.
+        // Refresh the database name before requesting confirmation.
         try {
             const response = await axios.get(getVersionedApiUrl(`setups/${setup.setupId}`))
             const databaseName = response.data?.databaseName
@@ -337,7 +334,8 @@ const DatabaseSetups = () => {
         {
             title: 'Connection',
             key: 'connection',
-            render: (record: DatabaseSetup) => `${record.host}:${record.port}`,
+            render: (record: DatabaseSetup) => record.host && record.port != null
+                ? `${record.host}:${record.port}` : '—',
         },
         {
             title: 'Queues',
@@ -482,7 +480,6 @@ const DatabaseSetups = () => {
                                     name="username"
                                     label="Username"
                                     rules={[{ required: true, message: 'Please enter username' }]}
-                                    initialValue="peegeeq"
                                 >
                                     <Input />
                                 </Form.Item>
@@ -578,7 +575,6 @@ const DatabaseSetups = () => {
                                     name="username"
                                     label="Username"
                                     rules={[{ required: true, message: 'Please enter username' }]}
-                                    initialValue="peegeeq"
                                 >
                                     <Input />
                                 </Form.Item>

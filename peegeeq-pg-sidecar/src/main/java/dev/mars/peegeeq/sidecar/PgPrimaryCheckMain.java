@@ -18,6 +18,7 @@ import java.util.function.Supplier;
  * <pre>
  * java -Dpg.host=db-node-1 \
  *      -Dpg.port=5432 \
+ *      -Dpg.pool.max-size=2 \
  *      -Dpg.database=postgres \
  *      -Dpg.user=haproxy_check \
  *      -Dpg.password= \
@@ -38,14 +39,21 @@ public class PgPrimaryCheckMain {
                 .result();
     }
 
+    static JsonObject configuration(java.util.Properties supplied) {
+        var config = new JsonObject();
+        var defaults = PgPrimaryCheckVerticle.DEFAULTS;
+        for (String key : defaults.keySet()) {
+            String value = supplied.getProperty(key, defaults.getString(key));
+            switch (key) {
+                case "pg.port", "pg.pool.max-size", "http.port" -> config.put(key, Integer.parseInt(value));
+                default -> config.put(key, value);
+            }
+        }
+        return config;
+    }
+
     public static void main(String[] args) {
-        JsonObject config = new JsonObject()
-                .put("pg.host",     System.getProperty("pg.host", "localhost"))
-                .put("pg.port",     Integer.getInteger("pg.port", 5432))
-                .put("pg.database", System.getProperty("pg.database", "postgres"))
-                .put("pg.user",     System.getProperty("pg.user", "haproxy_check"))
-                .put("pg.password", System.getProperty("pg.password", ""))
-                .put("http.port",   Integer.getInteger("http.port", 8008));
+        JsonObject config = configuration(System.getProperties());
 
         logger.info("Starting PgPrimaryCheckVerticle with config: pg={}:{}, http.port={}",
                 config.getString("pg.host"),

@@ -16,7 +16,9 @@ package dev.mars.peegeeq.db.config;
  * limitations under the License.
  */
 
+import io.vertx.sqlclient.PoolOptions;
 import java.time.Duration;
+import java.util.concurrent.TimeUnit;
 import java.util.Objects;
 
 /**
@@ -102,6 +104,19 @@ public final class PgPoolConfig {
         return shared;
     }
 
+    /** Convert the resolved profile to fresh Vert.x options. Vert.x defaults to seconds. */
+    public PoolOptions toPoolOptions(String name) {
+        if (Objects.requireNonNull(name, "name").isBlank()) throw new IllegalArgumentException("Blank pool name");
+        return new PoolOptions().setName(name).setShared(shared)
+            .setMaxSize(maxSize).setMaxWaitQueueSize(maxWaitQueueSize)
+            .setConnectionTimeout(Math.toIntExact(connectionTimeout.toMillis()))
+            .setConnectionTimeoutUnit(TimeUnit.MILLISECONDS)
+            .setIdleTimeout(Math.toIntExact(idleTimeout.toMillis()))
+            .setIdleTimeoutUnit(TimeUnit.MILLISECONDS)
+            .setMaxLifetime(Math.toIntExact(maxLifetime.toMillis()))
+            .setMaxLifetimeUnit(TimeUnit.MILLISECONDS);
+    }
+
     @Override
     public boolean equals(Object o) {
         if (this == o) return true;
@@ -141,14 +156,33 @@ public final class PgPoolConfig {
      * Uses production-ready defaults suitable for most applications.
      */
     public static final class Builder {
-        private int maxSize = 16; // Production default, not test default
-        private int maxWaitQueueSize = 128; // Prevent memory exhaustion under backpressure
-        private Duration connectionTimeout = Duration.ofSeconds(30);
-        private Duration idleTimeout = Duration.ofMinutes(10);
-        private Duration maxLifetime = Duration.ofMinutes(30);
-        private Duration operationTimeout = Duration.ofSeconds(30);
-        private Duration statementTimeout = Duration.ofSeconds(25);
-        private boolean shared = true; // Share pool across verticles with matching configs
+        private int maxSize;
+        private int maxWaitQueueSize;
+        private Duration connectionTimeout;
+        private Duration idleTimeout;
+        private Duration maxLifetime;
+        private Duration operationTimeout;
+        private Duration statementTimeout;
+        private boolean shared;
+
+        public Builder() {
+            this(PeeGeeQConfiguration.defaults());
+        }
+
+        Builder(PeeGeeQConfiguration config) {
+            this(config, config.poolMaxSize());
+        }
+
+        Builder(PeeGeeQConfiguration config, int size) {
+            maxSize(size);
+            maxWaitQueueSize(config.waitQueueSize(size));
+            connectionTimeout(Duration.ofMillis(config.getLong("peegeeq.database.pool.connection-timeout-ms")));
+            idleTimeout(Duration.ofMillis(config.getLong("peegeeq.database.pool.idle-timeout-ms")));
+            maxLifetime(Duration.ofMillis(config.getLong("peegeeq.database.pool.max-lifetime-ms")));
+            operationTimeout(Duration.ofMillis(config.getLong("peegeeq.database.operation-timeout-ms")));
+            statementTimeout(Duration.ofMillis(config.getLong("peegeeq.database.statement-timeout-ms")));
+            shared(config.getBoolean("peegeeq.database.pool.shared"));
+        }
 
         /**
          * Sets the maximum number of connections in the pool.

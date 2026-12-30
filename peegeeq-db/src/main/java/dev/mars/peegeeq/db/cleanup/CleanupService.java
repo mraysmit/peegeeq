@@ -77,7 +77,7 @@ public class CleanupService {
         
         logger.debug("Cleaning up completed messages for topic='{}', batchSize={}", topic, batchSize);
         
-        return connectionManager.withConnection(serviceId, connection -> {
+        return connectionManager.withTransaction(serviceId, connection -> {
             String sql = """
                 DELETE FROM outbox
                 WHERE id IN (

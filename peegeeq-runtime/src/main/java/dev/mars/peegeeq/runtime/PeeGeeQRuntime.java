@@ -17,6 +17,7 @@
 package dev.mars.peegeeq.runtime;
 
 import dev.mars.peegeeq.api.setup.DatabaseSetupService;
+import dev.mars.peegeeq.db.config.PeeGeeQConfiguration;
 import dev.mars.peegeeq.bitemporal.BiTemporalEventStoreFactory;
 import dev.mars.peegeeq.db.setup.PeeGeeQDatabaseSetupService;
 import dev.mars.peegeeq.outbox.OutboxFactoryRegistrar;
@@ -82,6 +83,12 @@ public final class PeeGeeQRuntime {
      * @return a configured DatabaseSetupService
      */
     public static DatabaseSetupService createDatabaseSetupService(RuntimeConfig config) {
+        return createDatabaseSetupService(config, new java.util.Properties());
+    }
+
+    /** Administrative settings apply to both setup operations and REST inspections. */
+    public static DatabaseSetupService createDatabaseSetupService(RuntimeConfig config, java.util.Properties adminSettings) {
+        var admin = new PeeGeeQConfiguration("default", Objects.requireNonNull(adminSettings, "adminSettings"));
         Objects.requireNonNull(config, "RuntimeConfig cannot be null");
         
         logger.info("Creating DatabaseSetupService with config: {}", config);
@@ -90,11 +97,11 @@ public final class PeeGeeQRuntime {
         PeeGeeQDatabaseSetupService delegate;
         if (config.isBiTemporalEventStoreEnabled()) {
             delegate = new PeeGeeQDatabaseSetupService(
-                    manager -> new BiTemporalEventStoreFactory(manager.getVertx(), manager)
+                    manager -> new BiTemporalEventStoreFactory(manager.getVertx(), manager), null, null, admin
             );
             logger.debug("Bi-temporal event store factory enabled");
         } else {
-            delegate = new PeeGeeQDatabaseSetupService();
+            delegate = new PeeGeeQDatabaseSetupService(null, null, null, admin);
             logger.debug("Bi-temporal event store factory disabled");
         }
         

@@ -96,6 +96,7 @@ public class PeeGeeQRestServer extends AbstractVerticle {
     private final ObjectMapper objectMapper;
 
     private HttpServer server;
+    private JvmGcMetrics gcMetrics;
     private volatile long serverStartTime;
 
     // Handlers that manage consumers and need explicit cleanup on shutdown
@@ -122,9 +123,6 @@ public class PeeGeeQRestServer extends AbstractVerticle {
         // Register standard Micrometer binders
         new ClassLoaderMetrics().bindTo(meterRegistry);
         new JvmMemoryMetrics().bindTo(meterRegistry);
-        @SuppressWarnings("resource") // JvmGcMetrics lives for application lifetime - managed by meterRegistry
-        var gcMetrics = new JvmGcMetrics();
-        gcMetrics.bindTo(meterRegistry);
         new ProcessorMetrics().bindTo(meterRegistry);
         new JvmThreadMetrics().bindTo(meterRegistry);
         new FileDescriptorMetrics().bindTo(meterRegistry);
@@ -174,6 +172,8 @@ public class PeeGeeQRestServer extends AbstractVerticle {
         // Create router and start server with composable Future chain
         Future.succeededFuture()
                 .compose(v -> {
+                    gcMetrics = new JvmGcMetrics();
+                    gcMetrics.bindTo(meterRegistry);
                     Router router = createRouter();
                     logger.debug("Router created successfully");
                     return Future.succeededFuture(router);
@@ -192,7 +192,8 @@ public class PeeGeeQRestServer extends AbstractVerticle {
                 .onSuccess(v -> startPromise.complete())
                 .onFailure(cause -> {
                     logger.error("Failed to start PeeGeeQ REST API server", cause);
-                    startPromise.fail(cause);
+                    closeMetrics(dev.mars.peegeeq.api.lifecycle.CloseSteps.after(
+                            Future.failedFuture(cause), logger)).result().onFailure(startPromise::fail);
                 });
     }
 
@@ -225,12 +226,13 @@ public class PeeGeeQRestServer extends AbstractVerticle {
                     .put("status", "UP")
                     .put("type", "websocket")
                     .put("timestamp", System.currentTimeMillis());
-            webSocket.writeTextMessage(healthResponse.encode());
-            webSocket.close();
-            logger.info("WebSocket health check response sent and connection closed");
+            dev.mars.peegeeq.api.lifecycle.CloseSteps.after(webSocket.writeTextMessage(healthResponse.encode()), logger)
+                    .then("health socket", () -> webSocket.close())
+                    .result()
+                    .onFailure(error -> logger.warn("WebSocket health response failed", error));
         } else {
             logger.info("WebSocket connection to unknown path: {}, closing", path);
-            webSocket.close();
+            webSocket.close().onFailure(error -> logger.warn("Failed to close unknown WebSocket path", error));
         }
     }
 
@@ -240,7 +242,8 @@ public class PeeGeeQRestServer extends AbstractVerticle {
      */
     private void closeWithServerError(ServerWebSocket webSocket, String reason) {
         logger.error(reason);
-        webSocket.close((short) 1011, "Internal Server Error");
+        webSocket.close((short) 1011, "Internal Server Error")
+                .onFailure(error -> logger.warn("Failed to send WebSocket error frame", error));
     }
 
     /**
@@ -295,9 +298,23 @@ public class PeeGeeQRestServer extends AbstractVerticle {
             steps.then("HTTP server", () -> server.close()
                     .onSuccess(v -> logger.info("PeeGeeQ REST API server stopped")));
         }
-        steps.result()
+        closeMetrics(steps).result()
                 .onSuccess(v -> stopPromise.complete())
                 .onFailure(stopPromise::fail);
+    }
+
+    private dev.mars.peegeeq.api.lifecycle.CloseSteps closeMetrics(
+            dev.mars.peegeeq.api.lifecycle.CloseSteps steps) {
+        if (gcMetrics != null) {
+            steps.then("JVM GC metrics", () -> {
+                gcMetrics.close();
+                return Future.succeededFuture();
+            });
+        }
+        return steps.then("Prometheus registry", () -> {
+            meterRegistry.close();
+            return Future.succeededFuture();
+        });
     }
 
     private Router createRouter() {
@@ -310,7 +327,26 @@ public class PeeGeeQRestServer extends AbstractVerticle {
         router.route().handler(this::handleRequestTracing);
 
         // Global handlers
-        router.route().handler(LoggerHandler.create());
+        LoggerHandler accessLog = LoggerHandler.create();
+        router.route().handler(ctx -> {
+            if (ctx.request().method() == io.vertx.core.http.HttpMethod.GET
+                    && ctx.normalizedPath().matches("/api/v1/setups/[^/]+/health")) {
+                // A completed health check reports a degraded system with HTTP 503.
+                ctx.addBodyEndHandler(v -> {
+                    int status = ctx.response().getStatusCode();
+                    if (status == 503) {
+                        logger.warn("GET {} reported unhealthy (503)", ctx.normalizedPath());
+                    } else if (status >= 500) {
+                        logger.error("GET {} failed ({})", ctx.normalizedPath(), status);
+                    } else {
+                        logger.info("GET {} ({})", ctx.normalizedPath(), status);
+                    }
+                });
+                ctx.next();
+            } else {
+                accessLog.handle(ctx);
+            }
+        });
         router.route().handler(BodyHandler.create());
         router.route().handler(createCorsHandler());
 
@@ -353,7 +389,8 @@ public class PeeGeeQRestServer extends AbstractVerticle {
                     .put("build", "Phase-5-Management-UI");
             ctx.response()
                     .putHeader("content-type", "application/json")
-                    .end(health.encode());
+                    .end(health.encode())
+                    .onFailure(error -> logger.warn("Response write failed", error));
         });
 
         // SSE health check endpoint
@@ -368,11 +405,8 @@ public class PeeGeeQRestServer extends AbstractVerticle {
             // Send a health event (using default 'message' event type for compatibility)
             String healthEvent = "data: {\"status\":\"UP\",\"type\":\"sse\",\"timestamp\":" + System.currentTimeMillis()
                     + "}\n\n";
-            ctx.response().write(healthEvent);
-
-            // Close the connection immediately after sending health event
-            ctx.response().end();
-            logger.info("SSE health check response sent and connection closed");
+            ctx.response().end(healthEvent)
+                    .onFailure(error -> logger.warn("SSE health response failed", error));
         });
 
         // System monitoring SSE metrics endpoint (versioned + legacy unversioned for backward compat)
@@ -528,20 +562,23 @@ public class PeeGeeQRestServer extends AbstractVerticle {
 
         // Static file serving for Management UI - Phase 5
         router.route("/ui/*").handler(StaticHandler.create("webroot").setIndexPage("index.html"));
-        router.route("/").handler(ctx -> ctx.response().putHeader("location", "/ui/").setStatusCode(302).end());
+        router.route("/").handler(ctx -> ctx.response().putHeader("location", "/ui/").setStatusCode(302).end()
+                .onFailure(error -> logger.warn("Redirect response failed", error)));
 
         // Health check
         router.get("/health").handler(ctx -> {
             ctx.response()
                     .putHeader("content-type", "application/json")
-                    .end("{\"status\":\"UP\",\"service\":\"peegeeq-rest-api\"}");
+                    .end("{\"status\":\"UP\",\"service\":\"peegeeq-rest-api\"}")
+                    .onFailure(error -> logger.warn("Response write failed", error));
         });
 
         // Metrics endpoint
         router.get("/metrics").handler(ctx -> {
             ctx.response()
                     .putHeader("content-type", "text/plain; version=0.0.4; charset=utf-8")
-                    .end(meterRegistry.scrape());
+                    .end(meterRegistry.scrape())
+                    .onFailure(error -> logger.warn("Response write failed", error));
         });
 
         // Global failure handler: catches any unhandled exception from any route handler.
@@ -581,7 +618,8 @@ public class PeeGeeQRestServer extends AbstractVerticle {
                     .end(new JsonObject()
                             .put("error", message)
                             .put("timestamp", System.currentTimeMillis())
-                            .encode());
+                            .encode())
+                    .onFailure(error -> logger.warn("Error response write failed", error));
         });
 
         return router;

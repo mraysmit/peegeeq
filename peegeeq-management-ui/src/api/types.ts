@@ -10,62 +10,78 @@
 export type DatabaseSetupStatus = 'CREATING' | 'ACTIVE' | 'DESTROYING' | 'DESTROYED' | 'FAILED';
 
 export interface ConnectionPoolConfig {
-  minSize: number;
+  minSize?: 0;
   maxSize: number;
-  maxLifetimeMs: number;
-  connectionTimeoutMs: number;
-  idleTimeoutMs: number;
+  // Numeric durations are seconds. Strings use ISO 8601.
+  maxLifetime?: number | string;
+  connectionTimeout?: number | string;
+  idleTimeout?: number | string;
 }
 
 export interface DatabaseConfig {
-  host: string;
-  port: number;
+  host?: string;
+  port?: number;
   databaseName: string;
   username: string;
   password: string;
   schema: string;
-  sslEnabled: boolean;
+  sslEnabled?: boolean;
   templateDatabase?: string;
-  encoding: string;
+  encoding?: string;
   poolConfig?: ConnectionPoolConfig;
 }
 
-export interface QueueConfigDto {
-  queueName: string;
-  visibilityTimeoutMs?: number;
-  maxRetries: number;
-  deadLetterEnabled: boolean;
-  batchSize: number;
-  pollingIntervalMs?: number;
-  fifoEnabled: boolean;
+export type QueueConfigDto = ({ queueName: string } | { name: string }) & {
+  implementationType?: 'native' | 'outbox';
+  visibilityTimeoutSeconds?: number;
+  maxRetries?: number;
+  deadLetterEnabled?: boolean;
+  batchSize?: number;
+  pollingIntervalSeconds?: number;
+  fifoEnabled?: boolean;
   deadLetterQueueName?: string;
-}
+};
 
-export interface EventStoreConfigDto {
-  eventStoreName: string;
+export type EventStoreConfigDto = ({ eventStoreName: string } | { name: string }) & {
   tableName?: string;
-  notificationPrefix: string;
-  queryLimit: number;
-  metricsEnabled: boolean;
-  biTemporalEnabled: boolean;
-  partitionStrategy: string;
-}
+  notificationPrefix?: string;
+  queryLimit?: number;
+  metricsEnabled?: boolean;
+  biTemporalEnabled?: boolean;
+  partitionStrategy?: string;
+};
 
 export interface DatabaseSetupRequest {
   setupId: string;
   databaseConfig: DatabaseConfig;
   queues?: QueueConfigDto[];
   eventStores?: EventStoreConfigDto[];
-  additionalProperties?: Record<string, unknown>;
+  persistBinding?: boolean;
+  credentialRef?: string;
 }
 
 export interface DatabaseSetupResult {
   setupId: string;
   status: DatabaseSetupStatus;
-  connectionUrl?: string;
-  createdAt: number;
-  queueNames?: string[];
-  eventStoreNames?: string[];
+  message: string;
+  queueCount: number;
+  eventStoreCount: number;
+}
+
+export interface SetupDetails {
+  setupId: string;
+  status: DatabaseSetupStatus;
+  host?: string;
+  port?: number;
+  databaseName?: string;
+  schema?: string;
+  queueFactories: string[];
+  eventStores: string[];
+}
+
+export interface SetupListResponse {
+  setupIds: string[];
+  count: number;
 }
 
 // ============================================================================
@@ -96,12 +112,7 @@ export interface DeadLetterStatsInfo {
   averageRetryCount: number;
 }
 
-export interface DeadLetterListResponse {
-  messages: DeadLetterMessageInfo[];
-  total: number;
-  page: number;
-  pageSize: number;
-}
+export type DeadLetterListResponse = DeadLetterMessageInfo[];
 
 // ============================================================================
 // Subscription Types
@@ -129,10 +140,7 @@ export interface SubscriptionInfo {
   backfillCompletedAt?: string; // ISO-8601 timestamp
 }
 
-export interface SubscriptionListResponse {
-  subscriptions: SubscriptionInfo[];
-  total: number;
-}
+export type SubscriptionListResponse = SubscriptionInfo[];
 
 // ============================================================================
 // Health Types
@@ -166,11 +174,10 @@ export type EventQuerySortOrder =
   | 'VERSION_ASC'
   | 'VERSION_DESC';
 
+/** The REST query includes both supplied endpoints. */
 export interface TemporalRange {
   start?: string; // ISO-8601 timestamp
   end?: string; // ISO-8601 timestamp
-  startInclusive: boolean;
-  endInclusive: boolean;
 }
 
 export interface EventQuery {
@@ -180,11 +187,10 @@ export interface EventQuery {
   causationId?: string;
   validTimeRange?: TemporalRange;
   transactionTimeRange?: TemporalRange;
-  headerFilters?: Record<string, string>;
-  limit: number;
-  offset: number;
-  sortOrder: EventQuerySortOrder;
-  includeCorrections: boolean;
+  limit?: number;
+  offset?: number;
+  sortOrder?: EventQuerySortOrder;
+  includeCorrections?: boolean;
   minVersion?: number;
   maxVersion?: number;
   /** Keyset cursor: the previous page's last event. Stable under concurrent appends.
@@ -280,26 +286,22 @@ export interface ConsumerGroupInfo {
   groupName: string;
   queueName: string;
   memberCount: number;
-  pendingMessages: number;
-  lastActivity: string; // ISO-8601 timestamp
+  consumerIds: string[];
+  lastActivity: number;
+  stats?: ConsumerGroupStats;
 }
 
 export interface ConsumerGroupMemberInfo {
-  memberId: string;
+  consumerId: string;
   groupName: string;
-  joinedAt: string; // ISO-8601 timestamp
-  lastHeartbeat: string; // ISO-8601 timestamp
-  messagesProcessed: number;
-  status: 'ACTIVE' | 'IDLE' | 'DISCONNECTED';
+  topic: string;
 }
 
 export interface ConsumerGroupStats {
-  groupName: string;
-  totalMembers: number;
-  activeMembers: number;
-  totalMessagesProcessed: number;
-  messagesPerSecond: number;
-  avgProcessingTimeMs: number;
+  messagesProcessed: number;
+  messagesFiltered: number;
+  messagesFailed: number;
+  averageProcessingTimeMs?: number;
 }
 
 // ============================================================================
@@ -332,13 +334,11 @@ export interface WebhookSubscriptionInfo {
 // Queue Message Types
 // ============================================================================
 
-export interface QueueMessage<T = unknown> {
-  messageId: string;
-  topic: string;
-  payload: T;
-  headers?: Record<string, string>;
-  timestamp: string;
-  deliveryCount: number;
+export interface QueueMessage<T = string> {
+  id: string;
+  payload: T | null;
+  headers: Record<string, string>;
+  createdAt: string | null;
 }
 
 export interface SendMessageRequest<T = unknown> {
@@ -358,21 +358,20 @@ export interface SendMessageResult {
 // ============================================================================
 
 export interface SubscriptionOptionsRequest {
-  maxRetries?: number;
-  retryDelayMs?: number;
-  visibilityTimeoutMs?: number;
-  batchSize?: number;
-  pollIntervalMs?: number;
+  startPosition?: string;
+  startFromMessageId?: number;
+  startFromTimestamp?: string;
+  heartbeatIntervalSeconds?: number;
+  heartbeatTimeoutSeconds?: number;
 }
 
 export interface SubscriptionOptionsInfo {
-  topic: string;
+  setupId: string;
+  queueName: string;
   groupName: string;
-  maxRetries: number;
-  retryDelayMs: number;
-  visibilityTimeoutMs: number;
-  batchSize: number;
-  pollIntervalMs: number;
+  subscriptionOptions: SubscriptionOptionsRequest;
+  status?: string;
+  timestamp: number;
 }
 
 // ============================================================================

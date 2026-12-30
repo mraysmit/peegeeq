@@ -6,8 +6,7 @@ import { test, expect } from '../page-objects'
  * Covers gaps:
  *   2. Port range validation: InputNumber has min=1 / max=65535; entering a value
  *      outside that range should be clamped to the boundary on blur.
- *   3. Form field default values (Host=localhost, Port=5432, Username=peegeeq)
- *      should be pre-filled when the modal opens; Schema has no default and is required.
+ *   3. Only host and port are pre-filled. The user supplies the credentials and schema.
  *
  * No backend calls needed — these are purely form-level assertions.
  */
@@ -28,7 +27,7 @@ test.describe('Database Setups – Form Defaults and Port Range', () => {
             // Prefer clicking the modal's X button — more reliable than Escape
             // because AntD modal animations can exceed a short timeout
             const closeBtn = page.locator('.ant-modal-close')
-            if (await closeBtn.isVisible({ timeout: 1000 }).catch(() => false)) {
+            if (await closeBtn.isVisible()) {
                 await closeBtn.click()
             } else {
                 await page.keyboard.press('Escape')
@@ -50,9 +49,9 @@ test.describe('Database Setups – Form Defaults and Port Range', () => {
         await expect(portInput).toHaveValue('5432')
     })
 
-    test('Username field defaults to "peegeeq"', async ({ page }) => {
+    test('Username field has no default', async ({ page }) => {
         const usernameInput = page.locator('.ant-modal').getByLabel('Username')
-        await expect(usernameInput).toHaveValue('peegeeq')
+        await expect(usernameInput).toHaveValue('')
     })
 
     test('Schema field has no default', async ({ page }) => {

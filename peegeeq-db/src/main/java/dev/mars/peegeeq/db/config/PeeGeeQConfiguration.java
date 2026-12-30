@@ -50,9 +50,20 @@ public class PeeGeeQConfiguration {
         "peegeeq.health-check.timeout", "peegeeq.health.timeout"
     );
     
+    private static final String WAIT_LIMIT = "peegeeq.database.pool.max-wait-queue-size";
+    private static final String WAIT_MULTIPLIER = "peegeeq.database.pool.wait-queue-multiplier";
+
+    private static final class Defaults {
+        private static final PeeGeeQConfiguration INSTANCE = new PeeGeeQConfiguration("default", new Properties());
+    }
+
+    /** The bundled profile for callers without an instance-specific configuration. */
+    public static PeeGeeQConfiguration defaults() {
+        return Defaults.INSTANCE;
+    }
+
     private final Properties properties;
     private final String profile;
-    private final String instanceId;
     
     // The no-arg and single-arg constructors were removed deliberately: the profile is
     // mandatory explicit configuration (no ambient resolution from peegeeq.profile /
@@ -76,13 +87,22 @@ public class PeeGeeQConfiguration {
         this.properties = loadProperties(profile);
         Properties normalizedOverrides = new Properties();
         normalizedOverrides.putAll(overrides);
-        promoteCompatibilityAliasesInSource(normalizedOverrides);
-        normalizedOverrides.forEach((key, value) -> properties.setProperty(key.toString(), value.toString()));
+        merge(properties, normalizedOverrides);
         resolvePlaceholders(this.properties, normalizedOverrides);
-        this.instanceId = getString("peegeeq.metrics.instance-id",
-            "peegeeq-" + UUID.randomUUID().toString().substring(0, 8));
         validateConfiguration();
         logger.info("Loaded PeeGeeQ configuration for profile: {} with programmatic overrides", profile);
+    }
+
+    private static void merge(Properties target, Properties source) {
+        // An explicit limit wins within a source. A higher-priority source can switch modes.
+        if (source.containsKey(WAIT_LIMIT)) {
+            target.remove(WAIT_MULTIPLIER);
+            source.remove(WAIT_MULTIPLIER);
+        } else if (source.containsKey(WAIT_MULTIPLIER)) {
+            target.remove(WAIT_LIMIT);
+        }
+        promoteCompatibilityAliasesInSource(source);
+        source.forEach((key, value) -> target.setProperty(key.toString(), value.toString()));
     }
 
     private static void promoteCompatibilityAliasesInSource(Properties source) {
@@ -125,8 +145,6 @@ public class PeeGeeQConfiguration {
         properties.setProperty("peegeeq.database.schema", dbSchema);
         // No overrides: a profile placeholder outside the database keys resolves only to its default.
         resolvePlaceholders(this.properties, new Properties());
-        this.instanceId = getString("peegeeq.metrics.instance-id", 
-            "peegeeq-" + UUID.randomUUID().toString().substring(0, 8));
         validateConfiguration();
         logger.info("Loaded PeeGeeQ configuration for profile: {} with explicit database config", profile);
     }
@@ -145,8 +163,7 @@ public class PeeGeeQConfiguration {
         if (!"default".equals(profile)) {
             Properties profileProperties = new Properties();
             loadPropertiesFromResource(profileProperties, "/peegeeq-" + profile + ".properties");
-            promoteCompatibilityAliasesInSource(profileProperties);
-            props.putAll(profileProperties);
+            merge(props, profileProperties);
         }
 
         // No PEEGEEQ_* environment-variable sweep: the process environment is ambient state,
@@ -160,11 +177,14 @@ public class PeeGeeQConfiguration {
             if (is != null) {
                 props.load(is);
                 logger.debug("Loaded properties from: {}", resourcePath);
+            } else if ("/peegeeq-default.properties".equals(resourcePath)) {
+                throw new IllegalStateException("Missing required configuration " + resourcePath);
             } else {
                 logger.debug("Properties file not found: {}", resourcePath);
             }
         } catch (IOException e) {
-            logger.warn("Failed to load properties from: {}", resourcePath, e);
+            logger.error("Failed to load properties from: {}", resourcePath, e);
+            throw new IllegalStateException("Failed to load " + resourcePath, e);
         }
     }
     
@@ -242,16 +262,16 @@ public class PeeGeeQConfiguration {
     }
     
     private void validateDatabaseConfig(List<String> errors) {
-        if (getString("peegeeq.database.host", "").isEmpty()) {
+        if (getString("peegeeq.database.host").isEmpty()) {
             errors.add("Database host is required");
         }
         
-        int port = getInt("peegeeq.database.port", 5432);
+        int port = getInt("peegeeq.database.port");
         if (port < 1 || port > 65535) {
             errors.add("Database port must be between 1 and 65535");
         }
 
-        String proxyPort = getString("peegeeq.database.proxy.port", "").trim();
+        String proxyPort = getString("peegeeq.database.proxy.port").trim();
         if (!proxyPort.isEmpty()) {
             try {
                 int parsedProxyPort = Integer.parseInt(proxyPort);
@@ -263,34 +283,37 @@ public class PeeGeeQConfiguration {
             }
         }
         
-        if (getString("peegeeq.database.name", "").isEmpty()) {
+        if (getString("peegeeq.database.name").isEmpty()) {
             errors.add("Database name is required");
         }
         
-        if (getString("peegeeq.database.username", "").isEmpty()) {
+        if (getString("peegeeq.database.username").isEmpty()) {
             errors.add("Database username is required");
         }
 
-        if (getString("peegeeq.database.schema", "").trim().isEmpty()) {
+        if (getString("peegeeq.database.schema").trim().isEmpty()) {
             errors.add("Database schema is required (peegeeq.database.schema) — PeeGeeQ has no default schema");
         }
         
-        if (getString("peegeeq.database.password", "").isEmpty()) {
+        if (getString("peegeeq.database.password").isEmpty()) {
             logger.warn("Database password is empty ensure PostgreSQL is configured for trust/peer authentication");
         }
         
-        long connectionTimeoutMs = getLong("peegeeq.database.pool.connection-timeout-ms", 30000);
+        waitQueueSize(adminMaxSize());
+        waitQueueSize(poolMaxSize());
+        getPipeliningLimit();
+        long connectionTimeoutMs = getLong("peegeeq.database.pool.connection-timeout-ms");
         if (connectionTimeoutMs <= 0) {
             errors.add("Connection timeout must be greater than 0ms");
         }
 
-        long idleTimeoutMs = getLong("peegeeq.database.pool.idle-timeout-ms", 600000);
+        long idleTimeoutMs = getLong("peegeeq.database.pool.idle-timeout-ms");
         if (idleTimeoutMs < 0) {
             errors.add("Idle timeout must be greater than or equal to 0ms");
         }
-        long operation = getLong("peegeeq.database.operation-timeout-ms", 30000);
-        long statement = getLong("peegeeq.database.statement-timeout-ms", 25000);
-        long lifetime = getLong("peegeeq.database.pool.max-lifetime-ms", 1800000);
+        long operation = getLong("peegeeq.database.operation-timeout-ms");
+        long statement = getLong("peegeeq.database.statement-timeout-ms");
+        long lifetime = getLong("peegeeq.database.pool.max-lifetime-ms");
         if (operation <= 0 || statement <= 0 || statement >= operation) {
             errors.add("Database statement timeout must be positive and shorter than the operation timeout");
         }
@@ -302,30 +325,30 @@ public class PeeGeeQConfiguration {
     }
     
     private void validateQueueConfig(List<String> errors) {
-        int maxRetries = getInt("peegeeq.queue.max-retries", 3);
+        int maxRetries = getInt("peegeeq.queue.max-retries");
         if (maxRetries < 0) {
             errors.add("Max retries must be non-negative");
         }
 
-        Duration visibilityTimeout = getDuration("peegeeq.queue.visibility-timeout", Duration.ofSeconds(30));
+        Duration visibilityTimeout = getDuration("peegeeq.queue.visibility-timeout");
         if (visibilityTimeout.toMillis() < 1000) {
             errors.add("Visibility timeout must be at least 1000ms");
         }
 
-        int batchSize = getInt("peegeeq.queue.batch-size", 10);
+        int batchSize = getInt("peegeeq.queue.batch-size");
         if (batchSize < 1 || batchSize > 1000) {
             errors.add("Batch size must be between 1 and 1000");
         }
 
         // Validate recovery configuration
-        boolean recoveryEnabled = getBoolean("peegeeq.queue.recovery.enabled", true);
+        boolean recoveryEnabled = getBoolean("peegeeq.queue.recovery.enabled");
         if (recoveryEnabled) {
-            Duration processingTimeout = getDuration("peegeeq.queue.recovery.processing-timeout", Duration.ofMinutes(5));
+            Duration processingTimeout = getDuration("peegeeq.queue.recovery.processing-timeout");
             if (processingTimeout.toMillis() < 60000) { // At least 1 minute
                 errors.add("Recovery processing timeout must be at least 1 minute");
             }
 
-            Duration checkInterval = getDuration("peegeeq.queue.recovery.check-interval", Duration.ofMinutes(10));
+            Duration checkInterval = getDuration("peegeeq.queue.recovery.check-interval");
             if (checkInterval.toMillis() < 60000) { // At least 1 minute
                 errors.add("Recovery check interval must be at least 1 minute");
             }
@@ -337,18 +360,18 @@ public class PeeGeeQConfiguration {
         }
 
         // Validate dead consumer detection configuration
-        boolean deadConsumerDetectionEnabled = getBoolean("peegeeq.queue.dead-consumer-detection.enabled", true);
+        boolean deadConsumerDetectionEnabled = getBoolean("peegeeq.queue.dead-consumer-detection.enabled");
         if (deadConsumerDetectionEnabled) {
-            Duration detectionInterval = getDuration("peegeeq.queue.dead-consumer-detection.interval", Duration.ofMinutes(1));
+            Duration detectionInterval = getDuration("peegeeq.queue.dead-consumer-detection.interval");
             if (detectionInterval.toMillis() < 10000) { // At least 10 seconds
                 errors.add("Dead consumer detection interval must be at least 10 seconds");
             }
         }
 
         // Validate consumer group retry configuration
-        boolean consumerGroupRetryEnabled = getBoolean("peegeeq.queue.consumer-group-retry.enabled", true);
+        boolean consumerGroupRetryEnabled = getBoolean("peegeeq.queue.consumer-group-retry.enabled");
         if (consumerGroupRetryEnabled) {
-            Duration retryInterval = getDuration("peegeeq.queue.consumer-group-retry.interval", Duration.ofSeconds(30));
+            Duration retryInterval = getDuration("peegeeq.queue.consumer-group-retry.interval");
             if (retryInterval.toMillis() < 10000) { // At least 10 seconds
                 errors.add("Consumer group retry interval must be at least 10 seconds");
             }
@@ -356,13 +379,13 @@ public class PeeGeeQConfiguration {
     }
     
     private void validateMetricsConfig(List<String> errors) {
-        boolean metricsEnabled = getBoolean("peegeeq.metrics.enabled", true);
+        boolean metricsEnabled = getBoolean("peegeeq.metrics.enabled");
         if (metricsEnabled) {
             Duration reportingInterval = getDuration("peegeeq.metrics.reporting-interval", Duration.ofMinutes(1));
             if (reportingInterval.toMillis() < 1000) {
                 errors.add("Metrics reporting interval must be at least 1000ms");
             }
-            Duration depthCacheInterval = getDuration("peegeeq.metrics.depth-cache-interval", Duration.ofSeconds(5));
+            Duration depthCacheInterval = getDuration("peegeeq.metrics.depth-cache-interval");
             if (depthCacheInterval.toMillis() < 1000) {
                 errors.add("Metrics depth cache interval must be at least 1000ms");
             }
@@ -370,49 +393,39 @@ public class PeeGeeQConfiguration {
     }
     
     private void validateCircuitBreakerConfig(List<String> errors) {
-        boolean circuitBreakerEnabled = getBoolean("peegeeq.circuit-breaker.enabled", true);
-        if (circuitBreakerEnabled) {
-            int minimumNumberOfCalls = getIntWithAlias(
-                "peegeeq.circuit-breaker.minimum-number-of-calls",
-                "peegeeq.circuit-breaker.failure-threshold", 5);
+        var breaker = getCircuitBreakerConfig();
+        if (breaker.isEnabled()) {
+            int minimumNumberOfCalls = breaker.getMinimumNumberOfCalls();
             if (minimumNumberOfCalls < 1) {
                 errors.add("Circuit breaker minimum number of calls must be at least 1");
             }
 
-            int slidingWindowSize = getIntWithAlias(
-                "peegeeq.circuit-breaker.sliding-window-size",
-                "peegeeq.circuit-breaker.ring-buffer-size", 100);
+            int slidingWindowSize = breaker.getSlidingWindowSize();
             if (slidingWindowSize < minimumNumberOfCalls) {
                 errors.add("Circuit breaker sliding window size must be at least the minimum number of calls");
             }
 
-            Duration waitDurationInOpenState = getDurationWithAlias(
-                "peegeeq.circuit-breaker.wait-duration-in-open-state",
-                "peegeeq.circuit-breaker.wait-duration", Duration.ofMinutes(1));
+            Duration waitDurationInOpenState = breaker.getWaitDurationInOpenState();
             if (waitDurationInOpenState.toMillis() < 1000) {
                 errors.add("Circuit breaker wait duration in open state must be at least 1000ms");
             }
 
-            int permittedCallsInHalfOpenState = getInt(
-                "peegeeq.circuit-breaker.permitted-calls-in-half-open-state", 3);
+            int permittedCallsInHalfOpenState = breaker.getPermittedCallsInHalfOpenState();
             if (permittedCallsInHalfOpenState < 1) {
                 errors.add("Circuit breaker permitted calls in half-open state must be at least 1");
             }
 
-            double failureRateThreshold = getDouble(
-                "peegeeq.circuit-breaker.failure-rate-threshold", 50.0);
+            double failureRateThreshold = breaker.getFailureRateThreshold();
             if (failureRateThreshold <= 0.0 || failureRateThreshold > 100.0) {
                 errors.add("Circuit breaker failure rate threshold must be greater than 0 and at most 100");
             }
 
-            double slowCallRateThreshold = getDouble(
-                "peegeeq.circuit-breaker.slow-call-rate-threshold", 100.0);
+            double slowCallRateThreshold = breaker.getSlowCallRateThreshold();
             if (slowCallRateThreshold <= 0.0 || slowCallRateThreshold > 100.0) {
                 errors.add("Circuit breaker slow call rate threshold must be greater than 0 and at most 100");
             }
 
-            Duration slowCallDurationThreshold = getDuration(
-                "peegeeq.circuit-breaker.slow-call-duration-threshold", Duration.ofSeconds(60));
+            Duration slowCallDurationThreshold = breaker.getSlowCallDurationThreshold();
             if (slowCallDurationThreshold.isZero() || slowCallDurationThreshold.isNegative()) {
                 errors.add("Circuit breaker slow call duration threshold must be greater than 0");
             }
@@ -433,10 +446,11 @@ public class PeeGeeQConfiguration {
     }
     
     public int getInt(String key, int defaultValue) {
-        String value = properties.getProperty(key);
-        if (value == null) {
-            return defaultValue;
-        }
+        return properties.containsKey(key) ? getInt(key) : defaultValue;
+    }
+
+    public int getInt(String key) {
+        String value = getString(key);
         try {
             return Integer.parseInt(value);
         } catch (NumberFormatException e) {
@@ -445,10 +459,11 @@ public class PeeGeeQConfiguration {
     }
 
     public long getLong(String key, long defaultValue) {
-        String value = properties.getProperty(key);
-        if (value == null) {
-            return defaultValue;
-        }
+        return properties.containsKey(key) ? getLong(key) : defaultValue;
+    }
+
+    public long getLong(String key) {
+        String value = getString(key);
         try {
             return Long.parseLong(value);
         } catch (NumberFormatException e) {
@@ -457,10 +472,11 @@ public class PeeGeeQConfiguration {
     }
 
     public boolean getBoolean(String key, boolean defaultValue) {
-        String value = properties.getProperty(key);
-        if (value == null) {
-            return defaultValue;
-        }
+        return properties.containsKey(key) ? getBoolean(key) : defaultValue;
+    }
+
+    public boolean getBoolean(String key) {
+        String value = getString(key);
         // Boolean.parseBoolean reads every value other than "true" as false, so "yes" or a
         // mistyped "ture" switched a feature off without a trace.
         if ("true".equalsIgnoreCase(value.trim())) {
@@ -473,10 +489,11 @@ public class PeeGeeQConfiguration {
     }
 
     public Duration getDuration(String key, Duration defaultValue) {
-        String value = properties.getProperty(key);
-        if (value == null) {
-            return defaultValue;
-        }
+        return properties.containsKey(key) ? getDuration(key) : defaultValue;
+    }
+
+    public Duration getDuration(String key) {
+        String value = getString(key);
         try {
             return Duration.parse(value);
         } catch (java.time.format.DateTimeParseException e) {
@@ -493,142 +510,164 @@ public class PeeGeeQConfiguration {
                 + ", got '" + value + "'", cause);
     }
     
+    /** Derive a factory configuration without exposing or re-resolving credentials. */
+    public PeeGeeQConfiguration forQueue(dev.mars.peegeeq.api.database.QueueConfig queue) {
+        return new PeeGeeQConfiguration(this, queue);
+    }
+
+    private PeeGeeQConfiguration(PeeGeeQConfiguration source, dev.mars.peegeeq.api.database.QueueConfig queue) {
+        profile = source.profile;
+        properties = new Properties();
+        properties.putAll(source.properties);
+        properties.setProperty("peegeeq.queue.max-retries", Integer.toString(queue.getMaxRetries()));
+        properties.setProperty("peegeeq.queue.visibility-timeout", queue.getVisibilityTimeout().toString());
+        properties.setProperty("peegeeq.queue.polling-interval", queue.getPollingInterval().toString());
+        properties.setProperty("peegeeq.queue.batch-size", Integer.toString(queue.getBatchSize()));
+        properties.setProperty("peegeeq.queue.dead-letter.enabled", Boolean.toString(queue.isDeadLetterEnabled()));
+        validateConfiguration();
+    }
+
     // Specific configuration builders
     public PgConnectionConfig getDatabaseConfig() {
         return new PgConnectionConfig.Builder()
             .host(getEffectiveDatabaseHost())
             .port(getEffectiveDatabasePort())
-            .database(getString("peegeeq.database.name", "peegeeq"))
-            .username(getString("peegeeq.database.username", "peegeeq"))
-            .password(getString("peegeeq.database.password", ""))
-            .schema(getString("peegeeq.database.schema", null))
-            .sslEnabled(getBoolean("peegeeq.database.ssl.enabled", false))
+            .database(getString("peegeeq.database.name"))
+            .username(getString("peegeeq.database.username"))
+            .password(getString("peegeeq.database.password"))
+            .schema(getString("peegeeq.database.schema"))
+            .sslEnabled(getBoolean("peegeeq.database.ssl.enabled"))
             .build();
     }
 
     private String getEffectiveDatabaseHost() {
-        String proxyHost = getString("peegeeq.database.proxy.host", "").trim();
+        String proxyHost = getString("peegeeq.database.proxy.host").trim();
         return proxyHost.isEmpty()
-            ? getString("peegeeq.database.host", "localhost")
+            ? getString("peegeeq.database.host")
             : proxyHost;
     }
 
     private int getEffectiveDatabasePort() {
-        String proxyPort = getString("peegeeq.database.proxy.port", "").trim();
+        String proxyPort = getString("peegeeq.database.proxy.port").trim();
         return proxyPort.isEmpty()
-            ? getInt("peegeeq.database.port", 5432)
+            ? getInt("peegeeq.database.port")
             : Integer.parseInt(proxyPort);
     }
     
+    int poolMaxSize() {
+        return positiveInt("peegeeq.database.pool.max-size");
+    }
+
+    public int getPipeliningLimit() {
+        // A limit of one permits only one outstanding command.
+        return getBoolean("peegeeq.database.pipelining.enabled")
+            ? positiveInt("peegeeq.database.pipelining.limit") : 1;
+    }
+
+    int waitQueueSize(int maxSize) {
+        if (properties.containsKey(WAIT_LIMIT)) {
+            int limit = getInt(WAIT_LIMIT);
+            if (limit < -1) throw invalidValue(WAIT_LIMIT, Integer.toString(limit), "at least -1", null);
+            return limit;
+        }
+        int multiplier = getInt(WAIT_MULTIPLIER);
+        long size = (long) maxSize * multiplier;
+        if (multiplier < 0 || size > Integer.MAX_VALUE) {
+            throw invalidValue(WAIT_MULTIPLIER, Integer.toString(multiplier), "a valid queue multiplier", null);
+        }
+        return (int) size;
+    }
+
     public PgPoolConfig getPoolConfig() {
-        return new PgPoolConfig.Builder()
-            .maxSize(getInt("peegeeq.database.pool.max-size", 32))
-            .maxWaitQueueSize(getInt("peegeeq.database.pool.max-wait-queue-size", 128))
-            .connectionTimeout(java.time.Duration.ofMillis(getLong("peegeeq.database.pool.connection-timeout-ms", 30000)))
-            .idleTimeout(java.time.Duration.ofMillis(getLong("peegeeq.database.pool.idle-timeout-ms", 600000)))
-            .maxLifetime(Duration.ofMillis(getLong("peegeeq.database.pool.max-lifetime-ms", 1800000)))
-            .operationTimeout(Duration.ofMillis(getLong("peegeeq.database.operation-timeout-ms", 30000)))
-            .statementTimeout(Duration.ofMillis(getLong("peegeeq.database.statement-timeout-ms", 25000)))
-            .shared(getBoolean("peegeeq.database.pool.shared", true))
-            .build();
+        return new PgPoolConfig.Builder(this).build();
+    }
+
+    private int adminMaxSize() {
+        return positiveInt("peegeeq.database.pool.admin-max-size");
+    }
+
+    private int positiveInt(String key) {
+        int size = getInt(key);
+        if (size < 1) throw invalidValue(key, Integer.toString(size), "positive", null);
+        return size;
+    }
+
+    public io.vertx.sqlclient.PoolOptions getAdminPoolOptions() {
+        return new PgPoolConfig.Builder(this, adminMaxSize()).shared(false)
+            .build().toPoolOptions("peegeeq-admin");
     }
     
     public QueueConfig getQueueConfig() {
         return new QueueConfig(
-            getInt("peegeeq.queue.max-retries", 3),
-            getDuration("peegeeq.queue.visibility-timeout", Duration.ofSeconds(30)),
-            getInt("peegeeq.queue.batch-size", 10),
-            getDuration("peegeeq.queue.polling-interval", Duration.ofSeconds(5)),
+            getInt("peegeeq.queue.max-retries"),
+            getDuration("peegeeq.queue.visibility-timeout"),
+            getInt("peegeeq.queue.batch-size"),
+            getDuration("peegeeq.queue.polling-interval"),
             getBoolean("peegeeq.queue.dead-letter.enabled", true),
             getInt("peegeeq.queue.priority.default", 5),
-            getInt("peegeeq.consumer.threads", 1),
-            getBoolean("peegeeq.queue.recovery.enabled", true),
-            getDuration("peegeeq.queue.recovery.processing-timeout", Duration.ofMinutes(5)),
-            getDuration("peegeeq.queue.recovery.check-interval", Duration.ofMinutes(10)),
-            getBoolean("peegeeq.queue.dead-consumer-detection.enabled", true),
-            getDuration("peegeeq.queue.dead-consumer-detection.interval", Duration.ofMinutes(1)),
-            getBoolean("peegeeq.queue.consumer-group-retry.enabled", true),
-            getDuration("peegeeq.queue.consumer-group-retry.interval", Duration.ofSeconds(30))
+            getInt("peegeeq.consumer.threads"),
+            getBoolean("peegeeq.queue.recovery.enabled"),
+            getDuration("peegeeq.queue.recovery.processing-timeout"),
+            getDuration("peegeeq.queue.recovery.check-interval"),
+            getBoolean("peegeeq.queue.dead-consumer-detection.enabled"),
+            getDuration("peegeeq.queue.dead-consumer-detection.interval"),
+            getBoolean("peegeeq.queue.consumer-group-retry.enabled"),
+            getDuration("peegeeq.queue.consumer-group-retry.interval")
         );
     }
 
     public NoticeHandlerConfig getNoticeHandlerConfig() {
         return new NoticeHandlerConfig.Builder()
-            .peeGeeQInfoLoggingEnabled(getBoolean("peegeeq.notices.info.enabled", true))
-            .peeGeeQInfoLogLevel(getString("peegeeq.notices.info.level", "INFO"))
-            .otherNoticesLoggingEnabled(getBoolean("peegeeq.notices.other.enabled", false))
-            .otherNoticesLogLevel(getString("peegeeq.notices.other.level", "DEBUG"))
-            .metricsEnabled(getBoolean("peegeeq.notices.metrics.enabled", true))
+            .peeGeeQInfoLoggingEnabled(getBoolean("peegeeq.notices.info.enabled"))
+            .peeGeeQInfoLogLevel(getString("peegeeq.notices.info.level"))
+            .otherNoticesLoggingEnabled(getBoolean("peegeeq.notices.other.enabled"))
+            .otherNoticesLogLevel(getString("peegeeq.notices.other.level"))
+            .metricsEnabled(getBoolean("peegeeq.notices.metrics.enabled"))
             .build();
     }
     
     public MetricsConfig getMetricsConfig() {
         return new MetricsConfig(
-            getBoolean("peegeeq.metrics.enabled", true),
+            getBoolean("peegeeq.metrics.enabled"),
             getDuration("peegeeq.metrics.reporting-interval", Duration.ofMinutes(1)),
-            getDuration("peegeeq.metrics.depth-cache-interval", Duration.ofSeconds(5)),
-            instanceId
+            getDuration("peegeeq.metrics.depth-cache-interval"),
+            getString("peegeeq.metrics.instance-id")
         );
     }
     
     public CircuitBreakerConfig getCircuitBreakerConfig() {
         return new CircuitBreakerConfig(
-            getBoolean("peegeeq.circuit-breaker.enabled", true),
-            getIntWithAlias("peegeeq.circuit-breaker.minimum-number-of-calls",
-                "peegeeq.circuit-breaker.failure-threshold", 5),
-            getDurationWithAlias("peegeeq.circuit-breaker.wait-duration-in-open-state",
-                "peegeeq.circuit-breaker.wait-duration", Duration.ofMinutes(1)),
-            getIntWithAlias("peegeeq.circuit-breaker.sliding-window-size",
-                "peegeeq.circuit-breaker.ring-buffer-size", 100),
-            getDouble("peegeeq.circuit-breaker.failure-rate-threshold", 50.0),
-            getDouble("peegeeq.circuit-breaker.slow-call-rate-threshold", 100.0),
-            getDuration("peegeeq.circuit-breaker.slow-call-duration-threshold", Duration.ofSeconds(60)),
-            getInt("peegeeq.circuit-breaker.permitted-calls-in-half-open-state", 3)
+            getBoolean("peegeeq.circuit-breaker.enabled"),
+            getInt("peegeeq.circuit-breaker.minimum-number-of-calls"),
+            getDuration("peegeeq.circuit-breaker.wait-duration-in-open-state"),
+            getInt("peegeeq.circuit-breaker.sliding-window-size"),
+            getDouble("peegeeq.circuit-breaker.failure-rate-threshold"),
+            getDouble("peegeeq.circuit-breaker.slow-call-rate-threshold"),
+            getDuration("peegeeq.circuit-breaker.slow-call-duration-threshold"),
+            getInt("peegeeq.circuit-breaker.permitted-calls-in-half-open-state")
         );
     }
 
     public HealthCheckConfig getHealthCheckConfig() {
         return new HealthCheckConfig(
-            getBooleanWithAlias("peegeeq.health.enabled", "peegeeq.health-check.enabled", true),
-            getBooleanWithAlias("peegeeq.health.queue-checks-enabled",
-                "peegeeq.health-check.queue-checks-enabled", true),
-            getDurationWithAlias("peegeeq.health.check-interval",
-                "peegeeq.health-check.interval", Duration.ofSeconds(30)),
-            getDurationWithAlias("peegeeq.health.timeout",
-                "peegeeq.health-check.timeout", Duration.ofSeconds(5))
+            getBoolean("peegeeq.health.enabled"),
+            getBoolean("peegeeq.health.queue-checks-enabled"),
+            getDuration("peegeeq.health.check-interval"),
+            getDuration("peegeeq.health.timeout")
         );
     }
     
-    private double getDouble(String key, double defaultValue) {
-        String value = properties.getProperty(key);
-        if (value == null) {
-            return defaultValue;
-        }
+    private double getDouble(String key) {
+        String value = getString(key);
         try {
-            return Double.parseDouble(value);
+            double parsed = Double.parseDouble(value);
+            if (!Double.isFinite(parsed)) throw invalidValue(key, value, "finite", null);
+            return parsed;
         } catch (NumberFormatException e) {
             throw invalidValue(key, value, "a number", e);
         }
     }
 
-    private int getIntWithAlias(String canonicalKey, String aliasKey, int defaultValue) {
-        return properties.containsKey(canonicalKey)
-            ? getInt(canonicalKey, defaultValue)
-            : getInt(aliasKey, defaultValue);
-    }
-
-    private Duration getDurationWithAlias(String canonicalKey, String aliasKey, Duration defaultValue) {
-        return properties.containsKey(canonicalKey)
-            ? getDuration(canonicalKey, defaultValue)
-            : getDuration(aliasKey, defaultValue);
-    }
-
-    private boolean getBooleanWithAlias(String canonicalKey, String aliasKey, boolean defaultValue) {
-        return properties.containsKey(canonicalKey)
-            ? getBoolean(canonicalKey, defaultValue)
-            : getBoolean(aliasKey, defaultValue);
-    }
-    
     // Configuration data classes
     public static class QueueConfig {
         private final int maxRetries;
@@ -717,7 +756,9 @@ public class PeeGeeQConfiguration {
         public CircuitBreakerConfig(boolean enabled, int failureThreshold, Duration waitDuration,
                                   int ringBufferSize, double failureRateThreshold) {
             this(enabled, failureThreshold, waitDuration, ringBufferSize, failureRateThreshold,
-                100.0, Duration.ofSeconds(60), 3);
+                defaults().getDouble("peegeeq.circuit-breaker.slow-call-rate-threshold"),
+                defaults().getDuration("peegeeq.circuit-breaker.slow-call-duration-threshold"),
+                defaults().getInt("peegeeq.circuit-breaker.permitted-calls-in-half-open-state"));
         }
 
         public CircuitBreakerConfig(boolean enabled, int minimumNumberOfCalls,

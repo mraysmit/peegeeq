@@ -23,7 +23,10 @@ import org.junit.jupiter.api.*;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
 import java.time.Duration;
+import java.util.Collections;
+import java.util.List;
 import java.util.Properties;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -32,23 +35,23 @@ import static org.junit.jupiter.api.Assertions.*;
  * BUSINESS SCENARIO: Configuration Management for Enterprise Message Queue System
  * 
  * BUSINESS VALUE:
- * - Ensures system properties correctly override configuration files for deployment flexibility
+ * - Ensures explicit settings take precedence over configuration files for deployment flexibility
  * - Validates configuration injection works across different deployment environments
  * - Prevents configuration-related production issues through comprehensive validation
  * 
  * TECHNICAL VALIDATION:
- * - System property override mechanism functions correctly
+ * - Explicit configuration takes precedence over profile defaults
  * - Configuration loading and injection works as expected
  * - Property name conventions are consistent and correct
  * 
  * SUCCESS CRITERIA:
- * - All system properties override their corresponding configuration file values
+ * - Callers can replace individual values from a file
  * - Configuration objects are properly initialized with correct values
  * - Property naming follows established conventions
  * 
  * REAL-WORLD RELEVANCE:
  * - DevOps teams need to override configuration for different environments (dev/staging/prod)
- * - Kubernetes deployments use environment variables and system properties for configuration
+ * - Kubernetes deployments use environment variables and explicit overrides for configuration
  * - Configuration validation prevents runtime failures in production systems
  * 
  * CONSOLIDATED FROM:
@@ -75,13 +78,13 @@ public class ConfigurationValidationTest {
     /**
      * BUSINESS SCENARIO: DevOps Configuration Override for Production Deployment
      * 
-     * Tests that system properties correctly override configuration file values,
+     * Tests that explicit settings take precedence over configuration file values,
      * which is essential for Kubernetes and Docker deployments where configuration
      * is injected via environment variables.
      */
     @Test
-    void testSystemPropertiesOverrideConfigurationFiles() throws Exception {
-        logger.info("=== Testing System Properties Override Configuration Files ===");
+    void testExplicitOverridesTakePrecedenceOverConfigurationFiles() throws Exception {
+        logger.info("=== Testing Configuration Precedence ===");
         
         // Get baseline configuration from files
         PeeGeeQConfiguration baseConfig = new PeeGeeQConfiguration("test", new Properties());
@@ -92,7 +95,7 @@ public class ConfigurationValidationTest {
         logger.info("Base configuration - MaxRetries: {}, BatchSize: {}, PollingInterval: {}", 
             baseMaxRetries, baseBatchSize, basePollingInterval);
         
-        // Set system properties to different values (simulating production override)
+        // Set explicit overrides to different values (simulating production override)
         int overrideMaxRetries = baseMaxRetries + 5;
         int overrideBatchSize = baseBatchSize + 10;
         Duration overridePollingInterval = basePollingInterval.plusSeconds(2);
@@ -105,17 +108,17 @@ public class ConfigurationValidationTest {
         // Create new configuration with explicit override properties
         PeeGeeQConfiguration overriddenConfig = new PeeGeeQConfiguration("test", overrideProps);
         
-        // BUSINESS VALIDATION: System properties must override file values
+        // BUSINESS VALIDATION: Explicit settings must take precedence over file values
         assertEquals(overrideMaxRetries, overriddenConfig.getQueueConfig().getMaxRetries(),
-            "System property must override max-retries for production deployment flexibility");
+            "Explicit value must override max-retries for production deployment flexibility");
         
         assertEquals(overrideBatchSize, overriddenConfig.getQueueConfig().getBatchSize(),
-            "System property must override batch-size for performance tuning in production");
+            "Explicit value must override batch-size for performance tuning in production");
         
         assertEquals(overridePollingInterval, overriddenConfig.getQueueConfig().getPollingInterval(),
-            "System property must override polling-interval for environment-specific optimization");
+            "Explicit value must override polling-interval for environment-specific optimization");
         
-        logger.info("Verified system properties override configuration file values:");
+        logger.info("Verified configuration precedence");
         logger.info("  MaxRetries: {} -> {} (production reliability tuning)", baseMaxRetries, overrideMaxRetries);
         logger.info("  BatchSize: {} -> {} (performance optimization)", baseBatchSize, overrideBatchSize);
         logger.info("  PollingInterval: {} -> {} (environment tuning)", basePollingInterval, overridePollingInterval);
@@ -126,7 +129,7 @@ public class ConfigurationValidationTest {
     /**
      * BUSINESS SCENARIO: Database Connection Configuration for Multi-Environment Deployment
      * 
-     * Tests that database connection properties can be overridden via system properties,
+     * Tests that callers can supply database connection properties,
      * which is critical for connecting to different databases in dev/staging/production.
      */
     @Test
@@ -140,16 +143,14 @@ public class ConfigurationValidationTest {
         dbProps.setProperty("peegeeq.database.name", "peegeeq_production");
         dbProps.setProperty("peegeeq.database.username", "peegeeq_prod_user");
         dbProps.setProperty("peegeeq.database.password", "secure_prod_password");
-        new PeeGeeQConfiguration("test", dbProps);
-        
-        // BUSINESS VALIDATION: Properties must be readable for database connection
-        assertEquals("prod-postgres.company.com", dbProps.getProperty("peegeeq.database.host"),
-            "Database host must be configurable for multi-environment deployment");
-        assertEquals("5432", dbProps.getProperty("peegeeq.database.port"),
-            "Database port must be configurable for different infrastructure setups");
-        assertEquals("peegeeq_production", dbProps.getProperty("peegeeq.database.name"),
-            "Database name must be configurable for environment isolation");
-        
+        dbProps.setProperty("peegeeq.database.schema", "example_schema");
+        var database = new PeeGeeQConfiguration("test", dbProps).getDatabaseConfig();
+        assertEquals("prod-postgres.company.com", database.getHost());
+        assertEquals(5432, database.getPort());
+        assertEquals("peegeeq_production", database.getDatabase());
+        assertEquals("peegeeq_prod_user", database.getUsername());
+        assertEquals("example_schema", database.getSchema());
+
         logger.info("Database connection properties successfully configured for production environment");
         logger.info("Database connection override test completed successfully");
     }
@@ -164,27 +165,40 @@ public class ConfigurationValidationTest {
     void testProfileBasedConfiguration() {
         logger.info("=== Testing Profile-Based Configuration ===");
         
-        // Test explicit profile setting (production deployment scenario).
-        // Override the env-var placeholders from peegeeq-production.properties so the
-        // constructor does not throw in the test environment (no PEEGEEQ_* vars set).
         Properties prodOverrides = new Properties();
-        prodOverrides.setProperty("peegeeq.db.url", "jdbc:postgresql://localhost:5432/prod");
-        prodOverrides.setProperty("peegeeq.db.username", "prod_user");
-        prodOverrides.setProperty("peegeeq.db.password", "prod_pass");
-        prodOverrides.setProperty("peegeeq.connection.pool.size", "20");
-        prodOverrides.setProperty("peegeeq.consumer.threads", "4");
+        prodOverrides.setProperty("DB_HOST", "postgres.example.com");
+        prodOverrides.setProperty("DB_PORT", "5433");
+        prodOverrides.setProperty("DB_NAME", "prod");
+        prodOverrides.setProperty("DB_USERNAME", "prod_user");
+        prodOverrides.setProperty("DB_PASSWORD", "test-only");
+        prodOverrides.setProperty("DB_SCHEMA", "example_schema");
         PeeGeeQConfiguration prodConfig = new PeeGeeQConfiguration("production", prodOverrides);
-        assertEquals("production", prodConfig.getProfile(),
-            "Profile must be settable for environment-specific configuration");
+        assertEquals("production", prodConfig.getProfile());
+        var database = prodConfig.getDatabaseConfig();
+        assertEquals("postgres.example.com", database.getHost());
+        assertEquals(5433, database.getPort());
+        assertEquals("prod", database.getDatabase());
+        assertEquals("prod_user", database.getUsername());
+        assertEquals("test-only", database.getPassword());
+        assertEquals("example_schema", database.getSchema());
+        assertTrue(database.isSslEnabled());
 
-        // Test default profile behavior (development scenario)
         PeeGeeQConfiguration devConfig = new PeeGeeQConfiguration("development", new Properties());
-        String defaultProfile = devConfig.getProfile();
-        assertTrue(defaultProfile.equals("development") || defaultProfile.equals("test"),
-            "Default profile must be appropriate for development environment");
-        
+        assertEquals("development", devConfig.getProfile());
+        assertFalse(devConfig.getDatabaseConfig().isSslEnabled());
         logger.info("Profile-based configuration working correctly");
         logger.info("Profile configuration test completed successfully");
+    }
+
+    @Test
+    void testApplicationTemplatesCannotShadowDatabaseProfiles() throws IOException {
+        var loader = PeeGeeQConfiguration.class.getClassLoader();
+        for (String profile : List.of("development", "production")) {
+            String name = "peegeeq-" + profile + ".properties";
+            var profiles = Collections.list(loader.getResources(name));
+            assertEquals(1, profiles.size(), () -> "Expected one " + name + " but found " + profiles);
+            assertNotNull(loader.getResource("application-templates/" + name));
+        }
     }
 
     /**
@@ -194,7 +208,7 @@ public class ConfigurationValidationTest {
      * which is important for documentation, automation, and developer experience.
      */
     @Test
-    void testConfigurationPropertyNamingConventions() {
+    void testConfigurationPropertyNamingConventions() throws IOException {
         logger.info("=== Testing Configuration Property Naming Conventions ===");
         
         String[] expectedProperties = {
@@ -209,8 +223,13 @@ public class ConfigurationValidationTest {
             "peegeeq.queue.batch-size"
         };
         
-        // BUSINESS VALIDATION: Consistent naming enables automation and reduces errors
+        Properties defaults = new Properties();
+        try (var input = PeeGeeQConfiguration.class.getResourceAsStream("/peegeeq-default.properties")) {
+            assertNotNull(input);
+            defaults.load(input);
+        }
         for (String property : expectedProperties) {
+            assertTrue(defaults.containsKey(property), () -> "Missing default property " + property);
             assertTrue(property.startsWith("peegeeq."),
                 "All properties must use 'peegeeq.' prefix for namespace consistency");
             assertFalse(property.contains("_"),

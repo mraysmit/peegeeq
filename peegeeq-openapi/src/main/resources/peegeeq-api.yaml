@@ -16,8 +16,6 @@ info:
 servers:
   - url: http://localhost:8080
     description: Local development server
-  - url: http://localhost:8080/api/v1
-    description: API v1 base path
 
 tags:
   - name: Database Setup
@@ -45,6 +43,30 @@ paths:
   # ============================================================================
   # Database Setup Endpoints
   # ============================================================================
+  /api/v1/database-setup/connect:
+    post:
+      tags: [Database Setup]
+      operationId: connectToExistingSetup
+      summary: Attach to a previously provisioned database
+      description: The server restores queues and event stores from the database registry. It ignores the request lists.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DatabaseSetupRequest'
+      responses:
+        '200':
+          description: Setup connected
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SetupCreatedResponse'
+        '400':
+          description: Invalid configuration or missing schema
+        '503':
+          description: Database unavailable
+
   /api/v1/setups:
     post:
       tags:
@@ -121,19 +143,15 @@ paths:
       tags:
         - Database Setup
       summary: Delete Setup
-      description: Deletes a setup and all associated resources.
+      description: Releases the setup.
       operationId: deleteSetup
       parameters:
         - $ref: '#/components/parameters/SetupIdPath'
       responses:
-        '200':
-          description: Setup deleted
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/SetupDeletedResponse'
-        '404':
-          description: Setup not found
+        '204':
+          description: Setup released
+        '503':
+          description: Could not release setup
           content:
             application/json:
               schema:
@@ -162,30 +180,24 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
-  /api/v1/setups/{setupId}/destroy:
-    post:
-      tags:
-        - Database Setup
-      summary: Destroy Setup
-      description: Destroys a setup and cleans up all resources including database tables.
-      operationId: destroySetup
+  /api/v1/setups/{setupId}/queues:
+    get:
+      tags: [Database Setup]
+      operationId: listSetupQueues
       parameters:
         - $ref: '#/components/parameters/SetupIdPath'
       responses:
         '200':
-          description: Setup destroyed
+          description: Names in this setup
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/SetupDestroyedResponse'
-        '404':
-          description: Setup not found
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-
-  /api/v1/setups/{setupId}/queues:
+                type: object
+                properties:
+                  count: { type: integer }
+                  queues:
+                    type: array
+                    items: { type: string }
     post:
       tags:
         - Database Setup
@@ -227,6 +239,23 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
 
   /api/v1/setups/{setupId}/eventstores:
+    get:
+      tags: [Database Setup]
+      operationId: listSetupEventStores
+      parameters:
+        - $ref: '#/components/parameters/SetupIdPath'
+      responses:
+        '200':
+          description: Names in this setup
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  count: { type: integer }
+                  eventStores:
+                    type: array
+                    items: { type: string }
     post:
       tags:
         - Database Setup
@@ -388,6 +417,26 @@ paths:
   # Queue Message Operations
   # ============================================================================
   /api/v1/queues/{setupId}/{queueName}/messages:
+    get:
+      tags: [Queue Messages]
+      summary: Browse messages without consuming them
+      operationId: browseMessages
+      parameters:
+        - $ref: '#/components/parameters/SetupIdPath'
+        - $ref: '#/components/parameters/QueueNamePath'
+        - name: count
+          in: query
+          schema: { type: integer, default: 10 }
+        - name: offset
+          in: query
+          schema: { type: integer, default: 0 }
+      responses:
+        '200':
+          description: Queue snapshot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessagesResponse'
     post:
       tags:
         - Queue Messages
@@ -454,114 +503,6 @@ paths:
                 $ref: '#/components/schemas/BatchSentResponse'
         '400':
           description: Invalid request
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-
-  /api/v1/queues/{setupId}/{queueName}/messages/next:
-    get:
-      tags:
-        - Queue Messages
-      summary: Get Next Message
-      description: Gets the next available message from a queue.
-      operationId: getNextMessage
-      parameters:
-        - $ref: '#/components/parameters/SetupIdPath'
-        - $ref: '#/components/parameters/QueueNamePath'
-        - name: visibilityTimeout
-          in: query
-          description: Visibility timeout in seconds
-          schema:
-            type: integer
-            default: 30
-        - name: waitTimeSeconds
-          in: query
-          description: Long polling wait time in seconds
-          schema:
-            type: integer
-            default: 0
-            maximum: 20
-      responses:
-        '200':
-          description: Message retrieved
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/MessageResponse'
-        '204':
-          description: No messages available
-        '404':
-          description: Queue not found
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-
-  /api/v1/queues/{setupId}/{queueName}/messages/batch/receive:
-    get:
-      tags:
-        - Queue Messages
-      summary: Get Multiple Messages
-      description: Gets multiple messages from a queue.
-      operationId: getMessages
-      parameters:
-        - $ref: '#/components/parameters/SetupIdPath'
-        - $ref: '#/components/parameters/QueueNamePath'
-        - name: maxMessages
-          in: query
-          description: Maximum number of messages to retrieve
-          schema:
-            type: integer
-            default: 10
-            maximum: 100
-        - name: visibilityTimeout
-          in: query
-          description: Visibility timeout in seconds
-          schema:
-            type: integer
-            default: 30
-        - name: waitTimeSeconds
-          in: query
-          description: Long polling wait time in seconds
-          schema:
-            type: integer
-            default: 0
-            maximum: 20
-      responses:
-        '200':
-          description: Messages retrieved
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/MessagesResponse'
-        '404':
-          description: Queue not found
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-
-  /api/v1/queues/{setupId}/{queueName}/messages/{messageId}/ack:
-    post:
-      tags:
-        - Queue Messages
-      summary: Acknowledge Message
-      description: Acknowledges successful processing of a message.
-      operationId: acknowledgeMessage
-      parameters:
-        - $ref: '#/components/parameters/SetupIdPath'
-        - $ref: '#/components/parameters/QueueNamePath'
-        - $ref: '#/components/parameters/MessageIdPath'
-      responses:
-        '200':
-          description: Message acknowledged
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/AckResponse'
-        '404':
-          description: Message not found
           content:
             application/json:
               schema:
@@ -678,7 +619,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
-  /api/v1/queues/{setupId}/{queueName}/consumer-groups/{groupName}/join:
+  /api/v1/queues/{setupId}/{queueName}/consumer-groups/{groupName}/members:
     post:
       tags:
         - Consumer Groups
@@ -690,13 +631,13 @@ paths:
         - $ref: '#/components/parameters/QueueNamePath'
         - $ref: '#/components/parameters/GroupNamePath'
       requestBody:
-        required: false
+        required: true
         content:
           application/json:
             schema:
               $ref: '#/components/schemas/JoinConsumerGroupRequest'
       responses:
-        '200':
+        '201':
           description: Joined consumer group
           content:
             application/json:
@@ -709,8 +650,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
-  /api/v1/queues/{setupId}/{queueName}/consumer-groups/{groupName}/leave:
-    post:
+  /api/v1/queues/{setupId}/{queueName}/consumer-groups/{groupName}/members/{memberId}:
+    delete:
       tags:
         - Consumer Groups
       summary: Leave Consumer Group
@@ -720,12 +661,11 @@ paths:
         - $ref: '#/components/parameters/SetupIdPath'
         - $ref: '#/components/parameters/QueueNamePath'
         - $ref: '#/components/parameters/GroupNamePath'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/LeaveConsumerGroupRequest'
+        - name: memberId
+          in: path
+          required: true
+          description: Consumer ID returned when joining
+          schema: { type: string }
       responses:
         '200':
           description: Left consumer group
@@ -743,15 +683,16 @@ paths:
   # ============================================================================
   # Subscription Lifecycle Endpoints
   # ============================================================================
-  /api/v1/setups/{setupId}/subscriptions:
+  /api/v1/setups/{setupId}/subscriptions/{topic}:
     get:
       tags:
         - Subscriptions
       summary: List Subscriptions
-      description: Lists all subscriptions for a setup.
+      description: Lists subscriptions for a topic.
       operationId: listSubscriptions
       parameters:
         - $ref: '#/components/parameters/SetupIdPath'
+        - $ref: '#/components/parameters/TopicPath'
       responses:
         '200':
           description: List of subscriptions
@@ -807,7 +748,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/SubscriptionCancelledResponse'
+                $ref: '#/components/schemas/SubscriptionActionResponse'
         '404':
           description: Subscription not found
           content:
@@ -826,19 +767,13 @@ paths:
         - $ref: '#/components/parameters/SetupIdPath'
         - $ref: '#/components/parameters/TopicPath'
         - $ref: '#/components/parameters/GroupNamePath'
-      requestBody:
-        required: false
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/PauseSubscriptionRequest'
       responses:
         '200':
           description: Subscription paused
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/SubscriptionPausedResponse'
+                $ref: '#/components/schemas/SubscriptionActionResponse'
         '404':
           description: Subscription not found
           content:
@@ -869,7 +804,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/SubscriptionResumedResponse'
+                $ref: '#/components/schemas/SubscriptionActionResponse'
         '404':
           description: Subscription not found
           content:
@@ -900,7 +835,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/HeartbeatResponse'
+                $ref: '#/components/schemas/SubscriptionActionResponse'
         '404':
           description: Subscription not found
           content:
@@ -911,7 +846,7 @@ paths:
   # ============================================================================
   # Dead Letter Queue Endpoints
   # ============================================================================
-  /api/v1/queues/{setupId}/{queueName}/dlq:
+  /api/v1/setups/{setupId}/deadletter/messages:
     get:
       tags:
         - Dead Letter Queue
@@ -920,14 +855,15 @@ paths:
       operationId: listDeadLetterMessages
       parameters:
         - $ref: '#/components/parameters/SetupIdPath'
-        - $ref: '#/components/parameters/QueueNamePath'
+        - name: topic
+          in: query
+          schema: { type: string }
         - name: limit
           in: query
           description: Maximum number of messages to return
           schema:
             type: integer
             default: 50
-            maximum: 1000
         - name: offset
           in: query
           description: Offset for pagination
@@ -942,13 +878,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/DeadLetterListResponse'
         '404':
-          description: Queue not found
+          description: Setup not found
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
-  /api/v1/queues/{setupId}/{queueName}/dlq/stats:
+  /api/v1/setups/{setupId}/deadletter/stats:
     get:
       tags:
         - Dead Letter Queue
@@ -957,7 +893,6 @@ paths:
       operationId: getDeadLetterStats
       parameters:
         - $ref: '#/components/parameters/SetupIdPath'
-        - $ref: '#/components/parameters/QueueNamePath'
       responses:
         '200':
           description: Dead letter queue statistics
@@ -966,13 +901,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/DeadLetterStatsResponse'
         '404':
-          description: Queue not found
+          description: Setup not found
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
-  /api/v1/queues/{setupId}/{queueName}/dlq/{messageId}:
+  /api/v1/setups/{setupId}/deadletter/messages/{messageId}:
     get:
       tags:
         - Dead Letter Queue
@@ -981,7 +916,6 @@ paths:
       operationId: getDeadLetterMessage
       parameters:
         - $ref: '#/components/parameters/SetupIdPath'
-        - $ref: '#/components/parameters/QueueNamePath'
         - $ref: '#/components/parameters/MessageIdPath'
       responses:
         '200':
@@ -989,7 +923,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/DeadLetterMessageResponse'
+                $ref: '#/components/schemas/DeadLetterMessage'
         '404':
           description: Message not found
           content:
@@ -1005,15 +939,13 @@ paths:
       operationId: deleteDeadLetterMessage
       parameters:
         - $ref: '#/components/parameters/SetupIdPath'
-        - $ref: '#/components/parameters/QueueNamePath'
         - $ref: '#/components/parameters/MessageIdPath'
+        - name: reason
+          in: query
+          schema: { type: string }
       responses:
-        '200':
+        '204':
           description: Message deleted
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/DeadLetterDeletedResponse'
         '404':
           description: Message not found
           content:
@@ -1021,7 +953,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
-  /api/v1/queues/{setupId}/{queueName}/dlq/{messageId}/reprocess:
+  /api/v1/setups/{setupId}/deadletter/messages/{messageId}/reprocess:
     post:
       tags:
         - Dead Letter Queue
@@ -1030,8 +962,15 @@ paths:
       operationId: reprocessDeadLetterMessage
       parameters:
         - $ref: '#/components/parameters/SetupIdPath'
-        - $ref: '#/components/parameters/QueueNamePath'
         - $ref: '#/components/parameters/MessageIdPath'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: { type: string }
       responses:
         '200':
           description: Message reprocessed
@@ -1046,7 +985,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
-  /api/v1/queues/{setupId}/{queueName}/dlq/cleanup:
+  /api/v1/setups/{setupId}/deadletter/cleanup:
     post:
       tags:
         - Dead Letter Queue
@@ -1055,13 +994,9 @@ paths:
       operationId: cleanupDeadLetterQueue
       parameters:
         - $ref: '#/components/parameters/SetupIdPath'
-        - $ref: '#/components/parameters/QueueNamePath'
-      requestBody:
-        required: false
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/DeadLetterCleanupRequest'
+        - name: retentionDays
+          in: query
+          schema: { type: integer, default: 30 }
       responses:
         '200':
           description: Cleanup completed
@@ -1070,7 +1005,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/DeadLetterCleanupResponse'
         '404':
-          description: Queue not found
+          description: Setup not found
           content:
             application/json:
               schema:
@@ -1331,7 +1266,6 @@ paths:
     get:
       tags:
         - Event Store
-        - Streaming
       summary: Stream Events (SSE)
       description: Streams events in real-time via Server-Sent Events.
       operationId: streamEvents
@@ -1564,7 +1498,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
-  /api/v1/management/queues/{queueId}:
+  /api/v1/management/queues/{setupId}/{queueName}:
     put:
       tags:
         - Management
@@ -1572,12 +1506,8 @@ paths:
       description: Updates queue configuration.
       operationId: updateQueueViaManagement
       parameters:
-        - name: queueId
-          in: path
-          required: true
-          description: Queue ID in format setupId-queueName
-          schema:
-            type: string
+        - $ref: '#/components/parameters/SetupIdPath'
+        - $ref: '#/components/parameters/QueueNamePath'
       requestBody:
         required: true
         content:
@@ -1605,12 +1535,8 @@ paths:
       description: Deletes a queue from a setup.
       operationId: deleteQueueViaManagement
       parameters:
-        - name: queueId
-          in: path
-          required: true
-          description: Queue ID in format setupId-queueName
-          schema:
-            type: string
+        - $ref: '#/components/parameters/SetupIdPath'
+        - $ref: '#/components/parameters/QueueNamePath'
       responses:
         '200':
           description: Queue deleted
@@ -1666,7 +1592,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
-  /api/v1/management/consumer-groups/{groupId}:
+  /api/v1/management/consumer-groups/{setupId}/{queueName}/{groupName}:
     delete:
       tags:
         - Management
@@ -1674,12 +1600,9 @@ paths:
       description: Deletes a consumer group via management API.
       operationId: deleteConsumerGroupViaManagement
       parameters:
-        - name: groupId
-          in: path
-          required: true
-          description: Group ID in format setupId-groupName
-          schema:
-            type: string
+        - $ref: '#/components/parameters/SetupIdPath'
+        - $ref: '#/components/parameters/QueueNamePath'
+        - $ref: '#/components/parameters/GroupNamePath'
       responses:
         '200':
           description: Consumer group deleted
@@ -1867,7 +1790,7 @@ paths:
   # ============================================================================
   # Real-time Streaming Endpoints
   # ============================================================================
-  /api/v1/queues/{setupId}/{queueName}/stream:
+  /api/v1/queues/{setupId}/{queueName}/messages/stream:
     get:
       tags:
         - Streaming
@@ -1877,17 +1800,6 @@ paths:
       parameters:
         - $ref: '#/components/parameters/SetupIdPath'
         - $ref: '#/components/parameters/QueueNamePath'
-        - name: consumerGroup
-          in: query
-          description: Consumer group name
-          schema:
-            type: string
-        - name: autoAck
-          in: query
-          description: Auto-acknowledge messages
-          schema:
-            type: boolean
-            default: false
       responses:
         '200':
           description: Message stream
@@ -1942,7 +1854,8 @@ components:
       required: true
       description: The message ID
       schema:
-        type: string
+        type: integer
+        format: int64
 
     EventStoreNamePath:
       name: eventStoreName
@@ -1981,26 +1894,105 @@ components:
     # --------------------------------------------------------------------------
     # Database Setup Schemas
     # --------------------------------------------------------------------------
+    ConnectionPoolConfig:
+      type: object
+      description: Omit this object to inherit the deployment profile. Use ISO 8601 duration strings with millisecond precision. The REST parser also accepts seconds as numbers.
+      additionalProperties: false
+      required: [maxSize]
+      properties:
+        maxSize:
+          type: integer
+          minimum: 1
+        minSize:
+          type: integer
+          minimum: 0
+          maximum: 0
+          default: 0
+        connectionTimeout:
+          type: string
+          description: Positive acquisition timeout.
+          example: PT30S
+        idleTimeout:
+          type: string
+          description: Set PT0S to disable idle expiry.
+          example: PT10M
+        maxLifetime:
+          type: string
+          description: Positive maximum connection lifetime.
+          example: PT30M
+
+    DatabaseConfig:
+      type: object
+      additionalProperties: false
+      required: [databaseName, username, password, schema]
+      properties:
+        host:
+          type: string
+          default: localhost
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+          default: 5432
+        databaseName:
+          type: string
+          minLength: 1
+        username:
+          type: string
+          minLength: 1
+        password:
+          type: string
+          format: password
+          writeOnly: true
+        schema:
+          type: string
+          minLength: 1
+        sslEnabled:
+          type: boolean
+          default: false
+        templateDatabase:
+          type: string
+          default: template0
+        encoding:
+          type: string
+          default: UTF8
+        poolConfig:
+          $ref: '#/components/schemas/ConnectionPoolConfig'
+
     DatabaseSetupRequest:
       type: object
+      additionalProperties: false
       required:
         - setupId
-        - connectionString
+        - databaseConfig
+      example:
+        setupId: inventory
+        databaseConfig:
+          databaseName: inventory_db
+          schema: inventory
+          username: "${DB_USER}"
+          password: "${DB_PASSWORD}"
+          sslEnabled: false
+          poolConfig:
+            maxSize: 4
+            connectionTimeout: PT5S
+        queues:
+          - name: orders
+            implementationType: native
       properties:
         setupId:
           type: string
+          minLength: 1
           description: Unique identifier for the setup
-        connectionString:
+        databaseConfig:
+          $ref: '#/components/schemas/DatabaseConfig'
+        persistBinding:
+          type: boolean
+          default: false
+          description: Requires a configured registry and credentialRef.
+        credentialRef:
           type: string
-          description: PostgreSQL connection string
-        poolSize:
-          type: integer
-          description: Connection pool size
-          default: 10
-        implementationType:
-          type: string
-          enum: [peegeeq-native, peegeeq-outbox]
-          default: peegeeq-native
+          description: Reference resolved by the credential provider on reload.
         queues:
           type: array
           items:
@@ -2018,6 +2010,9 @@ components:
         name:
           type: string
           description: Queue name
+        implementationType:
+          type: string
+          enum: [native, outbox]
         maxRetries:
           type: integer
           description: Maximum retry attempts
@@ -2071,26 +2066,21 @@ components:
           type: string
         status:
           type: string
-        queuesCreated:
+        queueCount:
           type: integer
-        eventStoresCreated:
+        eventStoreCount:
           type: integer
-        timestamp:
-          type: integer
-          format: int64
 
     SetupListResponse:
       type: object
+      required: [setupIds, count]
       properties:
-        setups:
+        setupIds:
           type: array
           items:
-            $ref: '#/components/schemas/SetupSummary'
+            type: string
         count:
           type: integer
-        timestamp:
-          type: integer
-          format: int64
 
     SetupSummary:
       type: object
@@ -2116,37 +2106,22 @@ components:
           type: string
         status:
           type: string
-        implementationType:
+        host:
           type: string
-        connectionString:
-          type: string
-        poolSize:
+        port:
           type: integer
-        queues:
+        databaseName:
+          type: string
+        schema:
+          type: string
+        queueFactories:
           type: array
           items:
-            $ref: '#/components/schemas/QueueConfig'
+            type: string
         eventStores:
           type: array
           items:
-            $ref: '#/components/schemas/EventStoreConfig'
-        createdAt:
-          type: integer
-          format: int64
-        timestamp:
-          type: integer
-          format: int64
-
-    SetupDeletedResponse:
-      type: object
-      properties:
-        message:
-          type: string
-        setupId:
-          type: string
-        timestamp:
-          type: integer
-          format: int64
+            type: string
 
     SetupStatusResponse:
       type: object
@@ -2163,19 +2138,6 @@ components:
         eventStoreCount:
           type: integer
         activeConnections:
-          type: integer
-        timestamp:
-          type: integer
-          format: int64
-
-    SetupDestroyedResponse:
-      type: object
-      properties:
-        message:
-          type: string
-        setupId:
-          type: string
-        tablesDropped:
           type: integer
         timestamp:
           type: integer
@@ -2464,59 +2426,23 @@ components:
         error:
           type: string
 
-    MessageResponse:
-      type: object
-      properties:
-        messageId:
-          type: string
-        payload:
-          type: object
-        messageType:
-          type: string
-        priority:
-          type: integer
-        headers:
-          type: object
-          additionalProperties:
-            type: string
-        correlationId:
-          type: string
-        receiptHandle:
-          type: string
-        approximateReceiveCount:
-          type: integer
-        sentTimestamp:
-          type: integer
-          format: int64
-        firstReceiveTimestamp:
-          type: integer
-          format: int64
-
     MessagesResponse:
       type: object
       properties:
+        setupId: { type: string }
+        queueName: { type: string }
+        messageCount: { type: integer }
         messages:
           type: array
           items:
-            $ref: '#/components/schemas/MessageResponse'
-        count:
-          type: integer
-        timestamp:
-          type: integer
-          format: int64
-
-    AckResponse:
-      type: object
-      properties:
-        message:
-          type: string
-        messageId:
-          type: string
-        acknowledged:
-          type: boolean
-        timestamp:
-          type: integer
-          format: int64
+            type: object
+            properties:
+              id: { type: string }
+              payload: { type: string, nullable: true }
+              createdAt: { type: string, format: date-time, nullable: true }
+              headers:
+                type: object
+                additionalProperties: { type: string }
 
     # --------------------------------------------------------------------------
     # Consumer Group Schemas
@@ -2627,36 +2553,19 @@ components:
     JoinConsumerGroupRequest:
       type: object
       properties:
-        consumerId:
-          type: string
-          description: Optional consumer ID (auto-generated if not provided)
-        metadata:
-          type: object
-          additionalProperties:
-            type: string
+        memberName: { type: string }
 
     JoinConsumerGroupResponse:
       type: object
       properties:
-        consumerId:
-          type: string
-        groupName:
-          type: string
-        assignedPartitions:
-          type: array
-          items:
-            type: integer
-        timestamp:
-          type: integer
-          format: int64
-
-    LeaveConsumerGroupRequest:
-      type: object
-      required:
-        - consumerId
-      properties:
-        consumerId:
-          type: string
+        consumerId: { type: string }
+        memberName: { type: string }
+        groupName: { type: string }
+        topic: { type: string }
+        isActive: { type: boolean }
+        joinedAt: { type: string, format: date-time, nullable: true }
+        memberCount: { type: integer }
+        timestamp: { type: integer, format: int64 }
 
     LeaveConsumerGroupResponse:
       type: object
@@ -2675,276 +2584,87 @@ components:
     # Subscription Schemas
     # --------------------------------------------------------------------------
     SubscriptionListResponse:
-      type: object
-      properties:
-        setupId:
-          type: string
-        subscriptions:
-          type: array
-          items:
-            $ref: '#/components/schemas/SubscriptionSummary'
-        count:
-          type: integer
-        timestamp:
-          type: integer
-          format: int64
-
-    SubscriptionSummary:
-      type: object
-      properties:
-        topic:
-          type: string
-        groupName:
-          type: string
-        status:
-          type: string
-          enum: [ACTIVE, PAUSED, CANCELLED]
-        consumerCount:
-          type: integer
-        messagesDelivered:
-          type: integer
-          format: int64
+      type: array
+      items:
+        $ref: '#/components/schemas/SubscriptionDetailsResponse'
 
     SubscriptionDetailsResponse:
       type: object
       properties:
-        topic:
-          type: string
-        groupName:
-          type: string
-        status:
-          type: string
-        config:
-          type: object
-          additionalProperties: true
-        consumers:
-          type: array
-          items:
-            $ref: '#/components/schemas/ConsumerInfo'
-        stats:
-          $ref: '#/components/schemas/SubscriptionStats'
-        createdAt:
-          type: integer
-          format: int64
-        timestamp:
-          type: integer
-          format: int64
+        id: { type: integer, format: int64 }
+        topic: { type: string }
+        groupName: { type: string }
+        state: { type: string }
+        subscribedAt: { type: string, format: date-time }
+        lastActiveAt: { type: string, format: date-time }
+        lastHeartbeatAt: { type: string, format: date-time }
+        startFromMessageId: { type: integer, format: int64 }
+        startFromTimestamp: { type: string, format: date-time }
+        heartbeatIntervalSeconds: { type: integer }
+        heartbeatTimeoutSeconds: { type: integer }
+        backfillStatus: { type: string }
+        backfillCheckpointId: { type: integer, format: int64 }
+        backfillProcessedMessages: { type: integer, format: int64 }
+        backfillTotalMessages: { type: integer, format: int64 }
+        backfillStartedAt: { type: string, format: date-time }
+        backfillCompletedAt: { type: string, format: date-time }
 
-    SubscriptionStats:
+    SubscriptionActionResponse:
       type: object
       properties:
-        messagesDelivered:
-          type: integer
-          format: int64
-        messagesAcknowledged:
-          type: integer
-          format: int64
-        messagesFailed:
-          type: integer
-          format: int64
-        avgDeliveryTimeMs:
-          type: number
-          format: double
-
-    SubscriptionCancelledResponse:
-      type: object
-      properties:
-        message:
-          type: string
-        topic:
-          type: string
-        groupName:
-          type: string
-        timestamp:
-          type: integer
-          format: int64
-
-    PauseSubscriptionRequest:
-      type: object
-      properties:
-        reason:
-          type: string
-          description: Optional reason for pausing
-
-    SubscriptionPausedResponse:
-      type: object
-      properties:
-        message:
-          type: string
-        topic:
-          type: string
-        groupName:
-          type: string
-        pausedAt:
-          type: integer
-          format: int64
-        timestamp:
-          type: integer
-          format: int64
-
-    SubscriptionResumedResponse:
-      type: object
-      properties:
-        message:
-          type: string
-        topic:
-          type: string
-        groupName:
-          type: string
-        resumedAt:
-          type: integer
-          format: int64
-        timestamp:
-          type: integer
-          format: int64
-
-    HeartbeatResponse:
-      type: object
-      properties:
-        message:
-          type: string
-        topic:
-          type: string
-        groupName:
-          type: string
-        nextHeartbeatDue:
-          type: integer
-          format: int64
-        timestamp:
-          type: integer
-          format: int64
+        success: { type: boolean }
+        topic: { type: string }
+        groupName: { type: string }
+        action: { type: string }
 
     # --------------------------------------------------------------------------
     # Dead Letter Queue Schemas
     # --------------------------------------------------------------------------
     DeadLetterListResponse:
-      type: object
-      properties:
-        setupId:
-          type: string
-        queueName:
-          type: string
-        messages:
-          type: array
-          items:
-            $ref: '#/components/schemas/DeadLetterMessage'
-        total:
-          type: integer
-          format: int64
-        limit:
-          type: integer
-        offset:
-          type: integer
-        timestamp:
-          type: integer
-          format: int64
+      type: array
+      items:
+        $ref: '#/components/schemas/DeadLetterMessage'
 
     DeadLetterMessage:
       type: object
       properties:
-        messageId:
-          type: string
-        originalMessageId:
-          type: string
-        payload:
+        id: { type: integer, format: int64 }
+        originalTable: { type: string }
+        originalId: { type: integer, format: int64 }
+        topic: { type: string }
+        payload: { type: string }
+        originalCreatedAt: { type: string, format: date-time }
+        failedAt: { type: string, format: date-time }
+        failureReason: { type: string }
+        retryCount: { type: integer }
+        headers:
           type: object
-        messageType:
-          type: string
-        failureReason:
-          type: string
-        failureCount:
-          type: integer
-        originalQueue:
-          type: string
-        failedAt:
-          type: integer
-          format: int64
-        originalSentAt:
-          type: integer
-          format: int64
+          additionalProperties: { type: string }
+        correlationId: { type: string }
+        messageGroup: { type: string }
 
     DeadLetterStatsResponse:
       type: object
       properties:
-        setupId:
-          type: string
-        queueName:
-          type: string
-        totalMessages:
-          type: integer
-          format: int64
-        oldestMessageAge:
-          type: integer
-          format: int64
-          description: Age in milliseconds
-        newestMessageAge:
-          type: integer
-          format: int64
-        byFailureReason:
-          type: object
-          additionalProperties:
-            type: integer
-        timestamp:
-          type: integer
-          format: int64
-
-    DeadLetterMessageResponse:
-      type: object
-      properties:
-        message:
-          $ref: '#/components/schemas/DeadLetterMessage'
-        timestamp:
-          type: integer
-          format: int64
-
-    DeadLetterDeletedResponse:
-      type: object
-      properties:
-        message:
-          type: string
-        messageId:
-          type: string
-        timestamp:
-          type: integer
-          format: int64
+        totalMessages: { type: integer, format: int64 }
+        uniqueTopics: { type: integer }
+        uniqueTables: { type: integer }
+        oldestFailure: { type: string, format: date-time }
+        newestFailure: { type: string, format: date-time }
+        averageRetryCount: { type: number, format: double }
 
     DeadLetterReprocessedResponse:
       type: object
       properties:
-        message:
-          type: string
-        messageId:
-          type: string
-        newMessageId:
-          type: string
-        targetQueue:
-          type: string
-        timestamp:
-          type: integer
-          format: int64
-
-    DeadLetterCleanupRequest:
-      type: object
-      properties:
-        olderThanDays:
-          type: integer
-          default: 30
-          description: Delete messages older than this many days
-        maxMessages:
-          type: integer
-          description: Maximum messages to delete
+        success: { type: boolean }
+        message: { type: string }
 
     DeadLetterCleanupResponse:
       type: object
       properties:
-        message:
-          type: string
-        messagesDeleted:
-          type: integer
-          format: int64
-        timestamp:
-          type: integer
-          format: int64
+        success: { type: boolean }
+        messagesDeleted: { type: integer, format: int64 }
+        retentionDays: { type: integer }
 
     # --------------------------------------------------------------------------
     # Event Store Schemas

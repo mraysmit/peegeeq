@@ -29,6 +29,8 @@ import dev.mars.peegeeq.test.schema.PeeGeeQTestSchemaInitializer;
 import dev.mars.peegeeq.test.schema.PeeGeeQTestSchemaInitializer.SchemaComponent;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.vertx.core.Future;
+import dev.mars.peegeeq.test.config.PeeGeeQTestConfig;
+import dev.mars.peegeeq.test.vertx.TestCleanup;
 import io.vertx.core.Vertx;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -69,15 +71,13 @@ class MultiTenantSchemaIsolationTest {
         return PostgreSQLTestConstants.createStandardContainer();
     }
 
-    private Vertx vertx;
+    private EventStore<TestEvent> eventStoreTenantA;
+    private EventStore<TestEvent> eventStoreTenantB;
     private PeeGeeQManager managerTenantA;
     private PeeGeeQManager managerTenantB;
-    private BiTemporalEventStoreFactory factoryTenantA;
-    private BiTemporalEventStoreFactory factoryTenantB;
 
     @BeforeEach
     void setUp(Vertx vertx, VertxTestContext testContext) {
-        this.vertx = vertx;
         logger.info("========== SETUP STARTING ==========");
 
         // Initialize two separate tenant schemas
@@ -94,37 +94,22 @@ class MultiTenantSchemaIsolationTest {
                 SchemaComponent.BITEMPORAL);
         logger.info("Finished initializing schema for Tenant B");
 
-        // Create configuration for Tenant A using programmatic constructor
-        PeeGeeQConfiguration configTenantA = new PeeGeeQConfiguration(
-                "tenant-a",
-                postgres.getHost(),
-                postgres.getFirstMappedPort(),
-                postgres.getDatabaseName(),
-                postgres.getUsername(),
-                postgres.getPassword(),
-                schemaTenantA
-        );
-        managerTenantA = new PeeGeeQManager(configTenantA, new SimpleMeterRegistry());
-
-        // Create configuration for Tenant B using programmatic constructor
-        PeeGeeQConfiguration configTenantB = new PeeGeeQConfiguration(
-                "tenant-b",
-                postgres.getHost(),
-                postgres.getFirstMappedPort(),
-                postgres.getDatabaseName(),
-                postgres.getUsername(),
-                postgres.getPassword(),
-                schemaTenantB
-        );
-        managerTenantB = new PeeGeeQManager(configTenantB, new SimpleMeterRegistry());
+        managerTenantA = new PeeGeeQManager(new PeeGeeQConfiguration("tenant-a",
+            PeeGeeQTestConfig.builder().from(postgres).schema(schemaTenantA)
+                    .property("peegeeq.database.pool.shared", "true").build()), new SimpleMeterRegistry(), vertx);
+        managerTenantB = new PeeGeeQManager(new PeeGeeQConfiguration("tenant-b",
+            PeeGeeQTestConfig.builder().from(postgres).schema(schemaTenantB)
+                    .property("peegeeq.database.pool.shared", "true").build()), new SimpleMeterRegistry(), vertx);
 
         // Create factories for both tenants
         ObjectMapper objectMapper = new ObjectMapper().registerModule(new JavaTimeModule());
         managerTenantA.start()
                 .compose(v -> managerTenantB.start())
                 .map(v -> {
-                    factoryTenantA = new BiTemporalEventStoreFactory(vertx, managerTenantA, objectMapper);
-                    factoryTenantB = new BiTemporalEventStoreFactory(vertx, managerTenantB, objectMapper);
+                    eventStoreTenantA = new BiTemporalEventStoreFactory(vertx, managerTenantA, objectMapper)
+                            .createEventStore(TestEvent.class, "bitemporal_event_log");
+                    eventStoreTenantB = new BiTemporalEventStoreFactory(vertx, managerTenantB, objectMapper)
+                            .createEventStore(TestEvent.class, "bitemporal_event_log");
                     logger.info("========== SETUP COMPLETED ==========");
                     return (Void) null;
                 })
@@ -136,20 +121,33 @@ class MultiTenantSchemaIsolationTest {
     void tearDown(VertxTestContext testContext) {
         logger.info("========== TEARDOWN STARTING ==========");
 
-        Future<Void> closeTenantAFuture = managerTenantA != null ? managerTenantA.closeReactive() : Future.succeededFuture();
-        Future<Void> closeTenantBFuture = managerTenantB != null ? managerTenantB.closeReactive() : Future.succeededFuture();
-
-        // Clean up test data to ensure isolation between tests
-        closeTenantAFuture
-                .transform(ar -> Future.<Void>succeededFuture())
-                .compose(v -> closeTenantBFuture.transform(ar -> Future.<Void>succeededFuture()))
-                .onSuccess(v -> {
+        TestCleanup.run(
+                () -> eventStoreTenantB == null ? Future.succeededFuture() : eventStoreTenantB.close(),
+                () -> eventStoreTenantA == null ? Future.succeededFuture() : eventStoreTenantA.close(),
+                () -> managerTenantB == null ? Future.succeededFuture() : managerTenantB.closeReactive(),
+                () -> managerTenantA == null ? Future.succeededFuture() : managerTenantA.closeReactive())
+                .onSuccess(v -> testContext.verify(() -> {
                     PeeGeeQTestSchemaInitializer.cleanupTestData(postgres, "tenant_a", SchemaComponent.BITEMPORAL);
                     PeeGeeQTestSchemaInitializer.cleanupTestData(postgres, "tenant_b", SchemaComponent.BITEMPORAL);
-                    logger.info("========== TEARDOWN COMPLETED ==========");
                     testContext.completeNow();
-                })
+                }))
                 .onFailure(testContext::failNow);
+    }
+
+    @Test
+    void tenantPoolsHaveDistinctNamesAndUseTheManagersDeadlines() {
+        var first = (PgBiTemporalEventStore<?>) eventStoreTenantA;
+        var second = (PgBiTemporalEventStore<?>) eventStoreTenantB;
+        var read = first.readPoolOptions();
+        assertNotSame(managerTenantA.getPool(), managerTenantB.getPool());
+        assertNotEquals(read.getName(), second.readPoolOptions().getName());
+        assertTrue(read.isShared());
+        assertTrue(second.readPoolOptions().isShared());
+        assertEquals(3, read.getMaxSize());
+        assertEquals(5000, read.getConnectionTimeout());
+        assertEquals(java.util.concurrent.TimeUnit.MILLISECONDS, read.getConnectionTimeoutUnit());
+        assertEquals(2000, read.getIdleTimeout());
+        assertEquals(java.util.concurrent.TimeUnit.MILLISECONDS, read.getIdleTimeoutUnit());
     }
 
     @Test
@@ -157,9 +155,7 @@ class MultiTenantSchemaIsolationTest {
         logger.info("========== TEST: testEventIsolationBetweenTenants ==========");
 
         // Tenant A appends an event
-        EventStore<TestEvent> eventStoreTenantA = factoryTenantA.createEventStore(TestEvent.class, "bitemporal_event_log");
         TestEvent eventA = new TestEvent("tenant-a-id", "tenant-a-data", 100);
-        EventStore<TestEvent> eventStoreTenantB = factoryTenantB.createEventStore(TestEvent.class, "bitemporal_event_log");
         eventStoreTenantA.appendBuilder()
                 .eventType("TenantAEvent")
                 .payload(eventA)
@@ -188,8 +184,6 @@ class MultiTenantSchemaIsolationTest {
         logger.info("========== TEST: testQueryIsolationBetweenTenants ==========");
 
         // Both tenants append events with the same event type
-        EventStore<TestEvent> eventStoreTenantA = factoryTenantA.createEventStore(TestEvent.class, "bitemporal_event_log");
-        EventStore<TestEvent> eventStoreTenantB = factoryTenantB.createEventStore(TestEvent.class, "bitemporal_event_log");
 
         TestEvent eventA = new TestEvent("tenant-a-id", "tenant-a-data", 100);
         TestEvent eventB = new TestEvent("tenant-b-id", "tenant-b-data", 200);
@@ -225,9 +219,6 @@ class MultiTenantSchemaIsolationTest {
 
         // Both tenants use the same aggregate ID
         String sharedAggregateId = "shared-aggregate-123";
-
-        EventStore<TestEvent> eventStoreTenantA = factoryTenantA.createEventStore(TestEvent.class, "bitemporal_event_log");
-        EventStore<TestEvent> eventStoreTenantB = factoryTenantB.createEventStore(TestEvent.class, "bitemporal_event_log");
 
         TestEvent eventA = new TestEvent("tenant-a-id", "tenant-a-data", 100);
         TestEvent eventB = new TestEvent("tenant-b-id", "tenant-b-data", 200);

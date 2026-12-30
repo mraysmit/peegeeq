@@ -102,7 +102,7 @@ public class PgQueueFactoryProvider implements QueueFactoryProvider, QueueFactor
             // Prepare configuration with PeeGeeQConfiguration if available
             Map<String, Object> effectiveConfiguration = configuration != null ? new HashMap<>(configuration) : new HashMap<>();
             if (peeGeeQConfiguration != null) {
-                effectiveConfiguration.put("peeGeeQConfiguration", peeGeeQConfiguration);
+                effectiveConfiguration.putIfAbsent("peeGeeQConfiguration", peeGeeQConfiguration);
             }
 
             QueueFactory factory = creator.create(databaseService, effectiveConfiguration);

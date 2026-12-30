@@ -155,11 +155,10 @@ public class PeeGeeQRestPerformanceTest {
                 long duration = endTime - startTime;
 
                 logger.info("Concurrent setup creation completed in {} ms", duration);
-                logger.info("Successful setups: {}/{}", successCount.get(), concurrentSetups);
+                logger.info("Successful setups: {}/{}", successCount.intValue(), concurrentSetups);
 
                 testContext.verify(() -> {
-                    assertTrue(successCount.get() >= concurrentSetups / 2,
-                            "At least half of concurrent setups should succeed");
+                    assertEquals(concurrentSetups, successCount.intValue());
                     assertTrue(duration < 120000, "Should complete within 2 minutes");
                 });
 
@@ -181,6 +180,7 @@ public class PeeGeeQRestPerformanceTest {
                 .timeout(60000)
                 .sendJsonObject(setupRequest)
                 .compose(createResponse -> {
+                    assertEquals(201, createResponse.statusCode(), createResponse.bodyAsString());
                     logger.info("Setup created for message performance test");
                     
                     int messageCount = 100;
@@ -216,14 +216,13 @@ public class PeeGeeQRestPerformanceTest {
                             .map(result -> {
                                 long endTime = System.currentTimeMillis();
                                 long duration = endTime - startTime;
-                                double throughput = (double) messageSuccessCount.get() / (duration / 1000.0);
+                                double throughput = (double) messageSuccessCount.intValue() / (duration / 1000.0);
                                 
                                 logger.info("Message sending completed in {} ms", duration);
-                                logger.info("Successful messages: {}/{}", messageSuccessCount.get(), messageCount);
+                                logger.info("Successful messages: {}/{}", messageSuccessCount.intValue(), messageCount);
                                 logger.info("Throughput: {:.2f} messages/second", throughput);
                                 
-                                assertTrue(messageSuccessCount.get() >= messageCount * 0.5,
-                                        "At least 50% of messages should be sent successfully");
+                                assertEquals(messageCount, messageSuccessCount.intValue());
                                 assertTrue(throughput > 1, "Should achieve at least 1 message/second");
                                 
                                 return null;
@@ -246,6 +245,7 @@ public class PeeGeeQRestPerformanceTest {
                 .timeout(60000)
                 .sendJsonObject(setupRequest)
                 .compose(createResponse -> {
+                    assertEquals(201, createResponse.statusCode(), createResponse.bodyAsString());
                     logger.info("Setup created for event storage performance test");
                     
                     int eventCount = 50;
@@ -282,14 +282,13 @@ public class PeeGeeQRestPerformanceTest {
                             .map(result -> {
                                 long endTime = System.currentTimeMillis();
                                 long duration = endTime - startTime;
-                                double throughput = (double) eventSuccessCount.get() / (duration / 1000.0);
+                                double throughput = (double) eventSuccessCount.intValue() / (duration / 1000.0);
                                 
                                 logger.info("Event storage completed in {} ms", duration);
-                                logger.info("Successful events: {}/{}", eventSuccessCount.get(), eventCount);
+                                logger.info("Successful events: {}/{}", eventSuccessCount.intValue(), eventCount);
                                 logger.info("Throughput: {:.2f} events/second", throughput);
                                 
-                                assertTrue(eventSuccessCount.get() >= eventCount * 0.9, 
-                                        "At least 90% of events should be stored successfully");
+                                assertEquals(eventCount, eventSuccessCount.intValue());
                                 assertTrue(throughput > 5, "Should achieve at least 5 events/second");
                                 
                                 return null;
@@ -312,6 +311,7 @@ public class PeeGeeQRestPerformanceTest {
                 .timeout(60000)
                 .sendJsonObject(setupRequest)
                 .compose(createResponse -> {
+                    assertEquals(201, createResponse.statusCode(), createResponse.bodyAsString());
                     logger.info("Complete setup created for throughput test");
                     
                     List<Future<?>> allOperations = new ArrayList<>();
@@ -347,7 +347,7 @@ public class PeeGeeQRestPerformanceTest {
                                 .timeout(30000)
                                 .sendJsonObject(eventRequest)
                                 .compose(response -> {
-                                    if (response.statusCode() == 200) totalSuccessCount.incrementAndGet();
+                                    if (response.statusCode() == 201) totalSuccessCount.incrementAndGet();
                                     return Future.succeededFuture();
                                 });
                         
@@ -370,14 +370,13 @@ public class PeeGeeQRestPerformanceTest {
                             .map(result -> {
                                 long endTime = System.currentTimeMillis();
                                 long duration = endTime - startTime;
-                                double throughput = (double) totalSuccessCount.get() / (duration / 1000.0);
+                                double throughput = (double) totalSuccessCount.intValue() / (duration / 1000.0);
                                 
                                 logger.info("Load test completed in {} ms", duration);
-                                logger.info("Total successful operations: {}/{}", totalSuccessCount.get(), allOperations.size());
+                                logger.info("Total successful operations: {}/{}", totalSuccessCount.intValue(), allOperations.size());
                                 logger.info("Overall throughput: {:.2f} operations/second", throughput);
                                 
-                                assertTrue(totalSuccessCount.get() >= allOperations.size() * 0.3,
-                                        "At least 30% of operations should succeed under load");
+                                assertEquals(allOperations.size(), totalSuccessCount.intValue());
                                 assertTrue(throughput > 1, "Should maintain at least 1 operation/second under load");
                                 
                                 return null;
@@ -403,8 +402,7 @@ public class PeeGeeQRestPerformanceTest {
                         .put("password", postgres.getPassword())
                         .put("schema", PostgreSQLTestConstants.TEST_SCHEMA))
                 .put("queues", new JsonArray())
-                .put("eventStores", new JsonArray())
-                .put("additionalProperties", new JsonObject().put("performance", true));
+                .put("eventStores", new JsonArray());
     }
     
     private JsonObject createPerformanceTestSetupRequestWithQueue() {

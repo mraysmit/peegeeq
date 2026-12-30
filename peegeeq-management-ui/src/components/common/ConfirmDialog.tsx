@@ -63,8 +63,7 @@ export const showDeleteQueueConfirm = (queueName: string, onOk: () => void | Pro
     title: `Delete Queue "${queueName}"?`,
     content: (
       <div>
-        <p>This will permanently delete the queue and all its messages.</p>
-        <p><strong>This action cannot be undone.</strong></p>
+        <p>This removes the queue registration and configuration. Messages remain in the database.</p>
       </div>
     ),
     okText: 'Delete Queue',

@@ -14,6 +14,8 @@ import type {
 import { validateQueueListResponse } from '../../types/queue.validation';
 import { dynamicBaseQuery } from './apiBase';
 
+export const DEFAULT_VISIBILITY_SECONDS = 30;
+
 export const queuesApi = createApi({
     reducerPath: 'queuesApi',
     baseQuery: dynamicBaseQuery,
@@ -78,7 +80,7 @@ export const queuesApi = createApi({
                     tags: raw.tags,
                     config: {
                         type: queueType,
-                        visibilityTimeoutSeconds: cfg.visibilityTimeoutSeconds ?? 300,
+                        visibilityTimeoutSeconds: cfg.visibilityTimeoutSeconds ?? DEFAULT_VISIBILITY_SECONDS,
                         maxRetries: cfg.maxRetries ?? 3,
                         deadLetterEnabled: cfg.deadLetterEnabled ?? true,
                         batchSize: cfg.batchSize ?? 10,

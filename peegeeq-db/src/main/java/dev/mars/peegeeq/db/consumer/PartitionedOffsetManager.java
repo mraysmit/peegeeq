@@ -78,7 +78,7 @@ public class PartitionedOffsetManager {
                       pending_offset, pending_since, generation
             """;
 
-        return connectionManager.withConnection(serviceId, connection ->
+        return connectionManager.withTransaction(serviceId, connection ->
             connection.preparedQuery(sql)
                 .execute(Tuple.of(topic, groupName, partitionKey, generation))
                 .map(rows -> {
@@ -133,7 +133,7 @@ public class PartitionedOffsetManager {
               AND committed_offset < $4
             """;
 
-        return connectionManager.withConnection(serviceId, connection ->
+        return connectionManager.withTransaction(serviceId, connection ->
             connection.preparedQuery(sql)
                 .execute(Tuple.of(topic, groupName, partitionKey, newOffset, generation))
                 .map(rows -> {
@@ -210,7 +210,7 @@ public class PartitionedOffsetManager {
               AND generation = $5
             """;
 
-        return connectionManager.withConnection(serviceId, connection ->
+        return connectionManager.withTransaction(serviceId, connection ->
             connection.preparedQuery(sql)
                 .execute(Tuple.of(topic, groupName, partitionKey, pendingOffset, generation))
                 .map(rows -> {
@@ -254,7 +254,7 @@ public class PartitionedOffsetManager {
             RETURNING generation
             """;
 
-        return connectionManager.withConnection(serviceId, connection ->
+        return connectionManager.withTransaction(serviceId, connection ->
             connection.preparedQuery(sql)
                 .execute(Tuple.of(topic, groupName, partitionKey))
                 .map(rows -> {

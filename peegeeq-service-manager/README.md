@@ -18,14 +18,14 @@ failover boundary.
 | Tags | `version=<v>`, `environment=<e>`, `region=<r>`, and one `key=value` tag per metadata entry. |
 | Instance health | The registration asks Consul to call `http://<host>:<port>/health` on the instance every 10 seconds (read in code, not run). For an instance registered with environment `test` the service registers no Consul check at all; for environment `test-unhealthy` it registers a check that always fails. |
 | Discovery | A Consul health query for `peegeeq-instance` that returns passing instances only. |
-| Cache | Instances are cached in memory. A timer refreshes the cache from Consul every 30 seconds. |
+| Cache | Instances are cached in memory. A timer refreshes the cache from Consul at the configured interval. The default is 30 seconds. |
 | Who registers instances | Nothing in PeeGeeQ registers itself. An operator or a deployment script calls `POST /api/v1/instances/register` for each instance. |
 
 The PeeGeeQ REST server's `/health` returns a fixed `UP` body without reading its database
 (`docs/PEEGEEQ_REST_API_GUIDE.md`). A passing Consul check therefore means the
 instance's HTTP server answers, not that its database is reachable (read in code, not run).
 
-The service also registers itself in Consul as `peegeeq-service-manager`, with the ID
+By default the service also registers itself in Consul as `peegeeq-service-manager`, with the ID
 `peegeeq-service-manager-<start time in ms>`, the address `localhost`, and an HTTP check on
 `http://localhost:<port>/health` every 10 seconds. It does not deregister itself when it stops (D43). When
 Consul cannot be reached at startup, the service logs a warning and starts without the self
@@ -55,19 +55,30 @@ argument `9090`.
 | `consulHost` | `localhost` |
 | `consulPort` | `8500` |
 
-There are no system properties, environment variables or configuration files. A port argument that
-is not a number fails with `NumberFormatException` before the service starts. `ServiceManagerConfig`
-exists in the module, but `main` and the verticle do not use it.
+The command line uses the defaults from `ServiceManagerConfig`. A nonnumeric port fails
+with `NumberFormatException` before startup. Embedded deployments can pass a JSON object
+through `DeploymentOptions.setConfig`. Explicit constructor arguments take precedence over
+the corresponding deployment settings.
 
-To embed the service, deploy the verticle with its three-argument constructor:
+| Deployment setting | Default | Purpose |
+|---|---|---|
+| `service.port` | 9090 | HTTP listener |
+| `consul.host` | localhost | Consul host |
+| `consul.port` | 8500 | Consul port |
+| `service.name` | peegeeq-service-manager | Registration and health response |
+| `request.timeout` | 10000 | Per-instance HTTP timeout in milliseconds |
+| `cache.refresh.interval` | 30000 | Discovery refresh interval in milliseconds |
+
+Both intervals require positive integers. The following deployment uses a custom timeout.
 
 ```java
-vertx.deployVerticle(new PeeGeeQServiceManager(9090, consulHost, consulPort))
+var options = new DeploymentOptions().setConfig(new JsonObject().put("request.timeout", 2000));
+vertx.deployVerticle(new PeeGeeQServiceManager(9090, consulHost, consulPort), options)
     .onSuccess(id -> logger.info("Service manager deployed: {}", id))
     .onFailure(error -> logger.error("Service manager failed to start", error));
 ```
 
-`ServiceDiscoveryExampleTest` in `peegeeq-examples` deploys it this way against a Consul
+`ServiceDiscoveryExampleTest` in `peegeeq-examples` uses the three-argument constructor against a Consul
 Testcontainer.
 
 ## Routes
@@ -212,7 +223,7 @@ The response is always 200. `status` is `healthy` when the ID is among Consul's 
 ### Federated endpoints
 
 Each federated endpoint discovers the passing instances, calls the matching
-`/api/v1/management/...` endpoint on every one of them with a 10-second timeout, and combines the
+`/api/v1/management/...` endpoint on every one of them with the configured request timeout, and combines the
 results. Read in code, not run:
 
 - An instance whose call fails at the transport level (connection refused, timeout, a body that is
@@ -272,7 +283,6 @@ returns the instance's response body with status 200. Read in code, not run:
   `LoadBalancingStrategy` defines `ROUND_ROBIN`, `RANDOM`, `FIRST_AVAILABLE`, `LEAST_CONNECTIONS` and
   `WEIGHTED_ROUND_ROBIN`; `LoadBalancer` implements the first three and falls back to round robin for
   the other two. Only the unit tests use it.
-- `ServiceManagerConfig` is used only by its unit test.
 - The service records no metrics. The `pom.xml` declares `micrometer-core`,
   `resilience4j-circuitbreaker` and `vertx-service-discovery`; no main class uses them (D43).
 - No Consul `DeregisterCriticalServiceAfter` is set. An instance whose check fails stays in Consul

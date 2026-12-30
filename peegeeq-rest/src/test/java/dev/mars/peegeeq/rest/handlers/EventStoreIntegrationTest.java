@@ -101,8 +101,7 @@ public class EventStoreIntegrationTest {
                                 .put("tableName", "summary_events")
                                 .put("biTemporalEnabled", true)
                                 .put("notificationPrefix", "summary_events_")
-                                .put("aggregateSummaryEnabled", true)))
-                .put("additionalProperties", new JsonObject().put("test", "eventstore"));
+                                .put("aggregateSummaryEnabled", true)));
 
         logger.info("Creating database setup via REST API: {}", testSetupId);
 
@@ -140,15 +139,14 @@ public class EventStoreIntegrationTest {
             client.delete(TEST_PORT, "localhost", "/api/v1/database-setup/" + testSetupId)
                     .timeout(30000)
                     .send()
-                    .compose(response -> {
-                        client.close();
-                        if (response.statusCode() == 200 || response.statusCode() == 204) {
-                            logger.info("Cleanup completed");
-                        } else {
-                            logger.warn(" Cleanup failed with status: {}", response.statusCode());
-                        }
-                        return vertx.undeploy(deploymentId);
+                    .map(response -> {
+                        assertEquals(204, response.statusCode(), response.bodyAsString());
+                        return (Void) null;
                     })
+                    .transform(dev.mars.peegeeq.test.vertx.TestCleanup.cleanup(() -> {
+                        client.close();
+                        return vertx.undeploy(deploymentId);
+                    }))
                     .onSuccess(v -> {
                         logger.info("=== EVENTSTORE TEST CLEANUP COMPLETE ===");
                         testContext.completeNow();
@@ -970,9 +968,7 @@ public class EventStoreIntegrationTest {
                 .onComplete(testContext.succeeding(response -> testContext.verify(() -> {
                     logger.info("Missing fields response: {} - {}", response.statusCode(), response.bodyAsString());
 
-                    // Should return error (400 or 500 depending on validation)
-                    assertTrue(response.statusCode() >= 400, 
-                            "Should return error status for missing required fields");
+                    assertEquals(400, response.statusCode(), response.bodyAsString());
 
                     JsonObject responseBody = response.bodyAsJsonObject();
                     assertNotNull(responseBody, "Response body should not be null");
@@ -1579,9 +1575,9 @@ public class EventStoreIntegrationTest {
                                                 "Connection event should contain eventStoreName");
 
                                         // Close the connection and complete the test
-                                        response.request().connection().close();
-                                        logger.info("=== TEST METHOD COMPLETED: testEventStoreSSEStreamConnection ===");
-                                        testContext.completeNow();
+                                        response.request().connection().close()
+                                                .onSuccess(v -> testContext.completeNow())
+                                                .onFailure(testContext::failNow);
                                     }
                                 });
 
@@ -1631,9 +1627,9 @@ public class EventStoreIntegrationTest {
                                         assertTrue(receivedData.toString().contains("\"eventTypeFilter\":\"" + eventTypeFilter + "\""),
                                                 "Connection event should contain eventTypeFilter");
 
-                                        response.request().connection().close();
-                                        logger.info("=== TEST METHOD COMPLETED: testEventStoreSSEStreamWithEventTypeFilter ===");
-                                        testContext.completeNow();
+                                        response.request().connection().close()
+                                                .onSuccess(v -> testContext.completeNow())
+                                                .onFailure(testContext::failNow);
                                     }
                                 });
 
@@ -1679,9 +1675,9 @@ public class EventStoreIntegrationTest {
                                         assertTrue(receivedData.toString().contains("\"aggregateIdFilter\":\"" + aggregateIdFilter + "\""),
                                                 "Connection event should contain aggregateIdFilter");
 
-                                        response.request().connection().close();
-                                        logger.info("=== TEST METHOD COMPLETED: testEventStoreSSEStreamWithAggregateIdFilter ===");
-                                        testContext.completeNow();
+                                        response.request().connection().close()
+                                                .onSuccess(v -> testContext.completeNow())
+                                                .onFailure(testContext::failNow);
                                     }
                                 });
 
@@ -1729,33 +1725,18 @@ public class EventStoreIntegrationTest {
                                                         receivedData.toString().contains("Event store not found"),
                                                 "Error should indicate store not found");
 
-                                        response.request().connection().close();
-                                        logger.info("=== TEST METHOD COMPLETED: testEventStoreSSEStreamNonExistentStore ===");
-                                        testContext.completeNow();
+                                        response.request().connection().close()
+                                                .onSuccess(v -> testContext.completeNow())
+                                                .onFailure(testContext::failNow);
                                     }
                                 });
 
-                                vertx.setTimer(5000, timerId -> {
-                                    if (!testContext.completed()) {
-                                        // If we got connection event but no error, that's also acceptable
-                                        // as the error might come later when subscription is attempted
-                                        if (receivedData.toString().contains("event: connection")) {
-                                            logger.info("Connection established, waiting for subscription error...");
-                                        } else {
-                                            testContext.failNow(new AssertionError(
-                                                    "Timeout waiting for SSE error event. Received: " + receivedData));
-                                        }
-                                    }
-                                });
-
-                                // Extended timeout for subscription error
                                 vertx.setTimer(8000, timerId -> {
                                     if (!testContext.completed()) {
-                                        response.request().connection().close();
-                                        // If we got connection but no error after 8 seconds,
-                                        // the store might exist or error handling is different
-                                        logger.warn("No error received for non-existent store after 8s. Received: {}", receivedData);
-                                        testContext.completeNow();
+                                        response.request().connection().close()
+                                                .onSuccess(v -> testContext.failNow(new AssertionError(
+                                                        "Missing SSE error event: " + receivedData)))
+                                                .onFailure(testContext::failNow);
                                     }
                                 });
                             })));
@@ -1771,23 +1752,14 @@ public class EventStoreIntegrationTest {
         webClient.get(TEST_PORT, "localhost", "/api/v1/setups/" + testSetupId + "/deadletter/stats")
                 .send()
                 .onSuccess(response -> testContext.verify(() -> {
-                    logger.info("Dead letter stats response: {} - {}", response.statusCode(), response.bodyAsString());
-
-                    if (response.statusCode() == 200) {
-                        JsonObject stats = response.bodyAsJsonObject();
-                        assertNotNull(stats);
-                        assertTrue(stats.containsKey("totalMessages"));
-                        assertTrue(stats.containsKey("uniqueTopics"));
-                        assertTrue(stats.containsKey("uniqueTables"));
-                        assertTrue(stats.containsKey("averageRetryCount"));
-                        testContext.completeNow();
-                    } else if (response.statusCode() == 404) {
-                        // Setup might not be found - this is acceptable for this test
-                        logger.warn("Setup not found for dead letter stats test");
-                        testContext.completeNow();
-                    } else {
-                        testContext.failNow(new AssertionError("Unexpected status: " + response.statusCode()));
-                    }
+                    assertEquals(200, response.statusCode(), response.bodyAsString());
+                    JsonObject stats = response.bodyAsJsonObject();
+                    assertNotNull(stats);
+                    assertTrue(stats.containsKey("totalMessages"));
+                    assertTrue(stats.containsKey("uniqueTopics"));
+                    assertTrue(stats.containsKey("uniqueTables"));
+                    assertTrue(stats.containsKey("averageRetryCount"));
+                    testContext.completeNow();
                 }))
                 .onFailure(testContext::failNow);
     }
@@ -1798,21 +1770,10 @@ public class EventStoreIntegrationTest {
         webClient.get(TEST_PORT, "localhost", "/api/v1/setups/" + testSetupId + "/deadletter/messages")
                 .send()
                 .onSuccess(response -> testContext.verify(() -> {
-                    logger.info("Dead letter messages response: {} - {}", response.statusCode(), response.bodyAsString());
-
-                    if (response.statusCode() == 200) {
-                        JsonArray messages = response.bodyAsJsonArray();
-                        assertNotNull(messages);
-                        // Initially should be empty or have test data
-                        logger.info("Found {} dead letter messages", messages.size());
-                        testContext.completeNow();
-                    } else if (response.statusCode() == 404) {
-                        // Setup might not be found - this is acceptable for this test
-                        logger.warn("Setup not found for dead letter messages test");
-                        testContext.completeNow();
-                    } else {
-                        testContext.failNow(new AssertionError("Unexpected status: " + response.statusCode()));
-                    }
+                    assertEquals(200, response.statusCode(), response.bodyAsString());
+                    JsonArray messages = response.bodyAsJsonArray();
+                    assertTrue(messages.isEmpty());
+                    testContext.completeNow();
                 }))
                 .onFailure(testContext::failNow);
     }
@@ -1826,18 +1787,10 @@ public class EventStoreIntegrationTest {
                 .addQueryParam("offset", "0")
                 .send()
                 .onSuccess(response -> testContext.verify(() -> {
-                    logger.info("Dead letter messages with filter response: {} - {}", response.statusCode(), response.bodyAsString());
-
-                    if (response.statusCode() == 200) {
-                        JsonArray messages = response.bodyAsJsonArray();
-                        assertNotNull(messages);
-                        testContext.completeNow();
-                    } else if (response.statusCode() == 404) {
-                        logger.warn("Setup not found for dead letter messages filter test");
-                        testContext.completeNow();
-                    } else {
-                        testContext.failNow(new AssertionError("Unexpected status: " + response.statusCode()));
-                    }
+                    assertEquals(200, response.statusCode(), response.bodyAsString());
+                    JsonArray messages = response.bodyAsJsonArray();
+                    assertTrue(messages.isEmpty());
+                    testContext.completeNow();
                 }))
                 .onFailure(testContext::failNow);
     }
@@ -1847,19 +1800,11 @@ public class EventStoreIntegrationTest {
     void testDeadLetterGetNonExistentMessage(Vertx vertx, VertxTestContext testContext) {
         webClient.get(TEST_PORT, "localhost", "/api/v1/setups/" + testSetupId + "/deadletter/messages/999999")
                 .send()
-                .onSuccess(response -> {
-                    logger.info("Dead letter get message response: {} - {}", response.statusCode(), response.bodyAsString());
-
-                    if (response.statusCode() == 404) {
-                        // Expected - message doesn't exist
-                        testContext.completeNow();
-                    } else if (response.statusCode() == 200) {
-                        // Unexpected but acceptable if message exists
-                        testContext.completeNow();
-                    } else {
-                        testContext.failNow(new AssertionError("Unexpected status: " + response.statusCode()));
-                    }
-                })
+                .onSuccess(response -> testContext.verify(() -> {
+                    assertEquals(404, response.statusCode(), response.bodyAsString());
+                    assertTrue(response.bodyAsJsonObject().getString("error").contains("not found"));
+                    testContext.completeNow();
+                }))
                 .onFailure(testContext::failNow);
     }
 
@@ -1870,21 +1815,13 @@ public class EventStoreIntegrationTest {
                 .addQueryParam("retentionDays", "30")
                 .send()
                 .onSuccess(response -> testContext.verify(() -> {
-                    logger.info("Dead letter cleanup response: {} - {}", response.statusCode(), response.bodyAsString());
-
-                    if (response.statusCode() == 200) {
-                        JsonObject result = response.bodyAsJsonObject();
-                        assertNotNull(result);
-                        assertTrue(result.getBoolean("success"));
-                        assertTrue(result.containsKey("messagesDeleted"));
-                        assertEquals(30, result.getInteger("retentionDays"));
-                        testContext.completeNow();
-                    } else if (response.statusCode() == 404) {
-                        logger.warn("Setup not found for dead letter cleanup test");
-                        testContext.completeNow();
-                    } else {
-                        testContext.failNow(new AssertionError("Unexpected status: " + response.statusCode()));
-                    }
+                    assertEquals(200, response.statusCode(), response.bodyAsString());
+                    JsonObject result = response.bodyAsJsonObject();
+                    assertNotNull(result);
+                    assertTrue(result.getBoolean("success"));
+                    assertTrue(result.containsKey("messagesDeleted"));
+                    assertEquals(30, result.getInteger("retentionDays"));
+                    testContext.completeNow();
                 }))
                 .onFailure(testContext::failNow);
     }
@@ -1895,20 +1832,11 @@ public class EventStoreIntegrationTest {
         webClient.get(TEST_PORT, "localhost", "/api/v1/setups/" + testSetupId + "/deadletter/messages/invalid")
                 .send()
                 .onSuccess(response -> testContext.verify(() -> {
-                    logger.info("Dead letter invalid ID response: {} - {}", response.statusCode(), response.bodyAsString());
-
-                    if (response.statusCode() == 400) {
-                        // Expected - invalid message ID
-                        JsonObject error = response.bodyAsJsonObject();
-                        assertNotNull(error);
-                        assertTrue(error.containsKey("error"));
-                        testContext.completeNow();
-                    } else if (response.statusCode() == 404) {
-                        // Setup not found is also acceptable
-                        testContext.completeNow();
-                    } else {
-                        testContext.failNow(new AssertionError("Unexpected status: " + response.statusCode()));
-                    }
+                    assertEquals(400, response.statusCode(), response.bodyAsString());
+                    JsonObject error = response.bodyAsJsonObject();
+                    assertNotNull(error);
+                    assertTrue(error.containsKey("error"));
+                    testContext.completeNow();
                 }))
                 .onFailure(testContext::failNow);
     }
@@ -1916,121 +1844,81 @@ public class EventStoreIntegrationTest {
     // ==================== Subscription Lifecycle REST API Tests ====================
 
     @Test
-    @DisplayName("Subscription - GET /subscriptions/:topic returns empty list or error if table missing")
+    @DisplayName("Subscription - GET /subscriptions/:topic returns an empty list")
     void testSubscriptionListEmpty(Vertx vertx, VertxTestContext testContext) {
         webClient.get(TEST_PORT, "localhost", "/api/v1/setups/" + testSetupId + "/subscriptions/test_topic")
                 .send()
                 .onSuccess(response -> testContext.verify(() -> {
-                    logger.info("Subscription list response: {} - {}", response.statusCode(), response.bodyAsString());
-
-                    if (response.statusCode() == 200) {
-                        JsonArray subscriptions = response.bodyAsJsonArray();
-                        assertNotNull(subscriptions);
-                        logger.info("Found {} subscriptions", subscriptions.size());
-                        testContext.completeNow();
-                    } else if (response.statusCode() == 404 || response.statusCode() == 500 || response.statusCode() == 503) {
-                        // 404: Setup not found, 503: Table doesn't exist (no queues created)
-                        // All are acceptable for this test since we only create event stores
-                        testContext.completeNow();
-                    } else {
-                        testContext.failNow(new AssertionError("Unexpected status: " + response.statusCode()));
-                    }
+                    assertEquals(200, response.statusCode(), response.bodyAsString());
+                    JsonArray subscriptions = response.bodyAsJsonArray();
+                    assertTrue(subscriptions.isEmpty());
+                    testContext.completeNow();
                 }))
                 .onFailure(testContext::failNow);
     }
 
     @Test
-    @DisplayName("Subscription - GET /subscriptions/:topic/:groupName returns 404 or error for non-existent")
+    @DisplayName("Subscription - GET /subscriptions/:topic/:groupName returns 404 for an unknown group")
     void testSubscriptionGetNonExistent(Vertx vertx, VertxTestContext testContext) {
         webClient.get(TEST_PORT, "localhost", "/api/v1/setups/" + testSetupId + "/subscriptions/test_topic/nonexistent_group")
                 .send()
-                .onSuccess(response -> {
-                    logger.info("Subscription get response: {} - {}", response.statusCode(), response.bodyAsString());
-
-                    if (response.statusCode() == 404 || response.statusCode() == 500 || response.statusCode() == 503) {
-                        // 404: Subscription doesn't exist, 503: Table doesn't exist
-                        // All are acceptable for this test
-                        testContext.completeNow();
-                    } else if (response.statusCode() == 200) {
-                        // Unexpected but acceptable if subscription exists
-                        testContext.completeNow();
-                    } else {
-                        testContext.failNow(new AssertionError("Unexpected status: " + response.statusCode()));
-                    }
-                })
+                .onSuccess(response -> testContext.verify(() -> {
+                    assertEquals(404, response.statusCode(), response.bodyAsString());
+                    assertTrue(response.bodyAsJsonObject().getString("error").contains("not found"));
+                    testContext.completeNow();
+                }))
                 .onFailure(testContext::failNow);
     }
 
     @Test
-    @DisplayName("Subscription - POST /subscriptions/:topic/:groupName/pause handles non-existent gracefully")
+    @DisplayName("Subscription - POST /subscriptions/:topic/:groupName/pause returns 404 for an unknown group")
     void testSubscriptionPauseNonExistent(Vertx vertx, VertxTestContext testContext) {
         webClient.post(TEST_PORT, "localhost", "/api/v1/setups/" + testSetupId + "/subscriptions/test_topic/nonexistent_group/pause")
                 .send()
-                .onSuccess(response -> {
-                    logger.info("Subscription pause response: {} - {}", response.statusCode(), response.bodyAsString());
-
-                    // Either 200 (success), 404 (not found), or 503 (error) are acceptable
-                    // depending on whether the subscription exists
-                    if (response.statusCode() == 200 || response.statusCode() == 404 || response.statusCode() == 500 || response.statusCode() == 503) {
-                        testContext.completeNow();
-                    } else {
-                        testContext.failNow(new AssertionError("Unexpected status: " + response.statusCode()));
-                    }
-                })
+                .onSuccess(response -> testContext.verify(() -> {
+                    assertEquals(404, response.statusCode(), response.bodyAsString());
+                    assertTrue(response.bodyAsJsonObject().getString("error").contains("not found"));
+                    testContext.completeNow();
+                }))
                 .onFailure(testContext::failNow);
     }
 
     @Test
-    @DisplayName("Subscription - POST /subscriptions/:topic/:groupName/resume handles non-existent gracefully")
+    @DisplayName("Subscription - POST /subscriptions/:topic/:groupName/resume returns 404 for an unknown group")
     void testSubscriptionResumeNonExistent(Vertx vertx, VertxTestContext testContext) {
         webClient.post(TEST_PORT, "localhost", "/api/v1/setups/" + testSetupId + "/subscriptions/test_topic/nonexistent_group/resume")
                 .send()
-                .onSuccess(response -> {
-                    logger.info("Subscription resume response: {} - {}", response.statusCode(), response.bodyAsString());
-
-                    // Either 200 (success), 404 (not found), or 503 (error) are acceptable
-                    if (response.statusCode() == 200 || response.statusCode() == 404 || response.statusCode() == 500 || response.statusCode() == 503) {
-                        testContext.completeNow();
-                    } else {
-                        testContext.failNow(new AssertionError("Unexpected status: " + response.statusCode()));
-                    }
-                })
+                .onSuccess(response -> testContext.verify(() -> {
+                    assertEquals(404, response.statusCode(), response.bodyAsString());
+                    assertTrue(response.bodyAsJsonObject().getString("error").contains("not found"));
+                    testContext.completeNow();
+                }))
                 .onFailure(testContext::failNow);
     }
 
     @Test
-    @DisplayName("Subscription - POST /subscriptions/:topic/:groupName/heartbeat handles non-existent gracefully")
+    @DisplayName("Subscription - POST /subscriptions/:topic/:groupName/heartbeat returns 404 for an unknown group")
     void testSubscriptionHeartbeatNonExistent(Vertx vertx, VertxTestContext testContext) {
         webClient.post(TEST_PORT, "localhost", "/api/v1/setups/" + testSetupId + "/subscriptions/test_topic/nonexistent_group/heartbeat")
                 .send()
-                .onSuccess(response -> {
-                    logger.info("Subscription heartbeat response: {} - {}", response.statusCode(), response.bodyAsString());
-
-                    // Either 200 (success), 404 (not found), or 503 (error) are acceptable
-                    if (response.statusCode() == 200 || response.statusCode() == 404 || response.statusCode() == 500 || response.statusCode() == 503) {
-                        testContext.completeNow();
-                    } else {
-                        testContext.failNow(new AssertionError("Unexpected status: " + response.statusCode()));
-                    }
-                })
+                .onSuccess(response -> testContext.verify(() -> {
+                    assertEquals(404, response.statusCode(), response.bodyAsString());
+                    assertTrue(response.bodyAsJsonObject().getString("error").contains("not found"));
+                    testContext.completeNow();
+                }))
                 .onFailure(testContext::failNow);
     }
 
     @Test
-    @DisplayName("Subscription - DELETE /subscriptions/:topic/:groupName handles non-existent gracefully")
+    @DisplayName("Subscription - DELETE /subscriptions/:topic/:groupName returns 404 for an unknown group")
     void testSubscriptionCancelNonExistent(Vertx vertx, VertxTestContext testContext) {
         webClient.delete(TEST_PORT, "localhost", "/api/v1/setups/" + testSetupId + "/subscriptions/test_topic/nonexistent_group")
                 .send()
-                .onSuccess(response -> {
-                    logger.info("Subscription cancel response: {} - {}", response.statusCode(), response.bodyAsString());
-
-                    // Either 200 (success), 404 (not found), or 503 (error) are acceptable
-                    if (response.statusCode() == 200 || response.statusCode() == 404 || response.statusCode() == 500 || response.statusCode() == 503) {
-                        testContext.completeNow();
-                    } else {
-                        testContext.failNow(new AssertionError("Unexpected status: " + response.statusCode()));
-                    }
-                })
+                .onSuccess(response -> testContext.verify(() -> {
+                    assertEquals(404, response.statusCode(), response.bodyAsString());
+                    assertTrue(response.bodyAsJsonObject().getString("error").contains("not found"));
+                    testContext.completeNow();
+                }))
                 .onFailure(testContext::failNow);
     }
 
@@ -2042,21 +1930,12 @@ public class EventStoreIntegrationTest {
         webClient.get(TEST_PORT, "localhost", "/api/v1/setups/" + testSetupId + "/health")
                 .send()
                 .onSuccess(response -> testContext.verify(() -> {
-                    logger.info("Health response: {} - {}", response.statusCode(), response.bodyAsString());
-
-                    if (response.statusCode() == 200 || response.statusCode() == 503) {
-                        // 200: healthy, 503: unhealthy - both are valid responses
-                        JsonObject health = response.bodyAsJsonObject();
-                        assertNotNull(health);
-                        assertTrue(health.containsKey("status"));
-                        assertTrue(health.containsKey("timestamp"));
-                        testContext.completeNow();
-                    } else if (response.statusCode() == 404 || response.statusCode() == 500 || response.statusCode() == 503) {
-                        // Setup not found or health service not available
-                        testContext.completeNow();
-                    } else {
-                        testContext.failNow(new AssertionError("Unexpected status: " + response.statusCode()));
-                    }
+                    JsonObject health = response.bodyAsJsonObject();
+                    assertNotNull(health.getBoolean("healthy"));
+                    assertEquals(health.getBoolean("healthy") ? 200 : 503, response.statusCode());
+                    assertEquals(health.getBoolean("healthy") ? "UP" : "DOWN", health.getString("status"));
+                    assertTrue(health.containsKey("timestamp"));
+                    testContext.completeNow();
                 }))
                 .onFailure(testContext::failNow);
     }
@@ -2067,19 +1946,10 @@ public class EventStoreIntegrationTest {
         webClient.get(TEST_PORT, "localhost", "/api/v1/setups/" + testSetupId + "/health/components")
                 .send()
                 .onSuccess(response -> testContext.verify(() -> {
-                    logger.info("Health components response: {} - {}", response.statusCode(), response.bodyAsString());
-
-                    if (response.statusCode() == 200) {
-                        JsonArray components = response.bodyAsJsonArray();
-                        assertNotNull(components);
-                        logger.info("Found {} health components", components.size());
-                        testContext.completeNow();
-                    } else if (response.statusCode() == 404 || response.statusCode() == 500 || response.statusCode() == 503) {
-                        // Setup not found or health service not available
-                        testContext.completeNow();
-                    } else {
-                        testContext.failNow(new AssertionError("Unexpected status: " + response.statusCode()));
-                    }
+                    assertEquals(200, response.statusCode(), response.bodyAsString());
+                    JsonArray components = response.bodyAsJsonArray();
+                    assertFalse(components.isEmpty());
+                    testContext.completeNow();
                 }))
                 .onFailure(testContext::failNow);
     }
@@ -2089,19 +1959,11 @@ public class EventStoreIntegrationTest {
     void testHealthComponentNotFound(Vertx vertx, VertxTestContext testContext) {
         webClient.get(TEST_PORT, "localhost", "/api/v1/setups/" + testSetupId + "/health/components/nonexistent_component")
                 .send()
-                .onSuccess(response -> {
-                    logger.info("Health component response: {} - {}", response.statusCode(), response.bodyAsString());
-
-                    if (response.statusCode() == 404 || response.statusCode() == 500 || response.statusCode() == 503) {
-                        // 404: Component not found, 503: Health service not available
-                        testContext.completeNow();
-                    } else if (response.statusCode() == 200) {
-                        // Unexpected but acceptable if component exists
-                        testContext.completeNow();
-                    } else {
-                        testContext.failNow(new AssertionError("Unexpected status: " + response.statusCode()));
-                    }
-                })
+                .onSuccess(response -> testContext.verify(() -> {
+                    assertEquals(404, response.statusCode(), response.bodyAsString());
+                    assertTrue(response.bodyAsJsonObject().getString("error").contains("not found"));
+                    testContext.completeNow();
+                }))
                 .onFailure(testContext::failNow);
     }
 
@@ -2245,8 +2107,7 @@ public class EventStoreIntegrationTest {
                         logger.info("Inverted range query response: {} - {}", queryResponse.statusCode(), queryResponse.bodyAsString());
 
                         // Server validates that start time cannot be after end time  returns error response
-                        assertTrue(queryResponse.statusCode() >= 400,
-                                "Inverted time range should return a 4xx or 5xx error, got: " + queryResponse.statusCode());
+                        assertEquals(400, queryResponse.statusCode(), queryResponse.bodyAsString());
 
                         logger.info("Inverted valid time range correctly rejected with status {}", queryResponse.statusCode());
                         testContext.completeNow();

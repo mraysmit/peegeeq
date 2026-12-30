@@ -1,5 +1,6 @@
 package dev.mars.peegeeq.db.setup;
 
+import dev.mars.peegeeq.api.database.ConnectionPoolConfig;
 import dev.mars.peegeeq.api.database.DatabaseConfig;
 import dev.mars.peegeeq.db.BaseIntegrationTest;
 import dev.mars.peegeeq.db.config.PgConnectionConfig;
@@ -15,6 +16,7 @@ import io.vertx.sqlclient.Tuple;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
@@ -94,6 +96,42 @@ class SetupBindingRegistryIntegrationTest extends BaseIntegrationTest {
     }
 
     @Test
+    void poolOverridesAreIsolatedAcrossRegistrySchemas(Vertx vertx, VertxTestContext ctx) {
+        SetupBindingRegistry first = new SetupBindingRegistry(vertx, registryDb(uniqueSchema("registry_a")));
+        SetupBindingRegistry second = new SetupBindingRegistry(vertx, registryDb(uniqueSchema("registry_b")));
+        SetupBinding inherited = containerBinding("orders", "orders_b", false, null);
+        ConnectionPoolConfig limits = new ConnectionPoolConfig(0, 7, Duration.ofMinutes(3),
+                Duration.ofMillis(1750), Duration.ofSeconds(12));
+        SetupBinding explicit = new SetupBinding(inherited.setupId(), inherited.host(), inherited.port(),
+                inherited.databaseName(), "orders_a", inherited.username(), false, null, limits);
+
+        first.ensureSchema()
+                .compose(v -> second.ensureSchema())
+                .compose(v -> first.saveBinding(explicit))
+                .compose(v -> second.saveBinding(inherited))
+                .compose(v -> first.listBindings())
+                .compose(bindings -> {
+                    assertEquals(1, bindings.size());
+                    SetupBinding stored = bindings.get(0);
+                    assertEquals(explicit.setupId(), stored.setupId());
+                    assertEquals(explicit.schemaName(), stored.schemaName());
+                    assertNotNull(stored.poolConfig());
+                    assertEquals(limits.getMaxSize(), stored.poolConfig().getMaxSize());
+                    assertEquals(limits.getConnectionTimeout(), stored.poolConfig().getConnectionTimeout());
+                    assertEquals(limits.getIdleTimeout(), stored.poolConfig().getIdleTimeout());
+                    assertEquals(limits.getMaxLifetime(), stored.poolConfig().getMaxLifetime());
+                    return second.listBindings();
+                })
+                .onSuccess(bindings -> ctx.verify(() -> {
+                    assertEquals(1, bindings.size());
+                    assertEquals(inherited, bindings.get(0));
+                    assertNull(bindings.get(0).poolConfig());
+                    ctx.completeNow();
+                }))
+                .onFailure(ctx::failNow);
+    }
+
+    @Test
     void saveBindingUpsertsOnSameSetupId(Vertx vertx, VertxTestContext ctx) {
         String schema = uniqueSchema("binding_upsert");
         SetupBindingRegistry registry = new SetupBindingRegistry(vertx, registryDb(schema));
@@ -139,7 +177,7 @@ class SetupBindingRegistryIntegrationTest extends BaseIntegrationTest {
 
     @Test
     void bindingsTableStoresNoPassword(Vertx vertx, VertxTestContext ctx) {
-        // §11 pinned as a schema contract: the registry holds coordinates + credential_ref ONLY.
+        // §11 pinned as a schema contract: the registry holds coordinates, numeric pool limits and credential_ref.
         String schema = uniqueSchema("binding_nopass");
         SetupBindingRegistry registry = new SetupBindingRegistry(vertx, registryDb(schema));
 
@@ -163,20 +201,21 @@ class SetupBindingRegistryIntegrationTest extends BaseIntegrationTest {
                                             + "WHERE table_schema = $1 AND table_name = 'peegeeq_setup_bindings'")
                                     .execute(Tuple.of(schema)));
                 })
+                .transform(TestCleanup.cleanup(verifyMgr::close))
                 .onSuccess(rows -> ctx.verify(() -> {
                     Set<String> columns = java.util.stream.StreamSupport.stream(rows.spliterator(), false)
                             .map(row -> row.getString("column_name"))
                             .collect(Collectors.toSet());
                     assertEquals(
                             Set.of("setup_id", "host", "port", "database_name", "schema_name",
-                                    "username", "ssl_enabled", "credential_ref", "created_at", "updated_at"),
+                                    "username", "ssl_enabled", "credential_ref", "created_at", "updated_at",
+                                    "pool_max_size", "connection_timeout_ms", "idle_timeout_ms", "max_lifetime_ms"),
                             columns,
-                            "bindings table must hold exactly the coordinate columns — no credential material");
+                            "bindings table must hold only coordinates, reference and numeric limits — no credential material");
                     assertTrue(columns.stream().noneMatch(c -> c.contains("password")),
                             "the registry must never gain a password column");
                     ctx.completeNow();
                 }))
-                .transform(TestCleanup.cleanup(() -> verifyMgr.close()))
                 .onFailure(ctx::failNow);
     }
 

@@ -20,6 +20,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 
 /**
  * Lifecycle tests for {@link PgPrimaryCheckVerticle}.
@@ -61,11 +62,21 @@ class PgPrimaryCheckLifecycleTest {
     }
 
     @Test
+    void invalidPoolSizeFailsDeployment(Vertx vertx, VertxTestContext ctx) {
+        var options = new DeploymentOptions().setConfig(configForPort(0).put("pg.pool.max-size", 0));
+        vertx.deployVerticle(new PgPrimaryCheckVerticle(), options)
+                .onComplete(ctx.failing(failure -> ctx.verify(() -> {
+                    assertInstanceOf(IllegalArgumentException.class, failure);
+                    ctx.completeNow();
+                })));
+    }
+
+    @Test
     @DisplayName("Verticle undeploys cleanly  pool close completes without error")
     void verticleUndeploysCleanly(Vertx vertx, VertxTestContext ctx) {
         vertx.deployVerticle(
                 new PgPrimaryCheckVerticle(),
-                new DeploymentOptions().setConfig(configForPort(18010))
+                new DeploymentOptions().setConfig(configForPort(18010).put("pg.pool.max-size", 3))
         ).compose(id -> {
             logger.info("Deployed (id={}), now undeploying", id);
             return vertx.undeploy(id);

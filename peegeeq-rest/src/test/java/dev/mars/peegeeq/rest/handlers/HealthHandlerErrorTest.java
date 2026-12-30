@@ -66,6 +66,9 @@ class HealthHandlerErrorTest {
 
     @AfterAll
     void tearDown(Vertx vertx, VertxTestContext testContext) {
+        if (webClient != null) {
+            webClient.close();
+        }
         (deploymentId != null ? vertx.undeploy(deploymentId) : Future.<Void>succeededFuture())
                 .onComplete(testContext.succeeding(v -> testContext.completeNow()));
     }
@@ -166,9 +169,8 @@ class HealthHandlerErrorTest {
             throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
             throwableType = RuntimeException.class)
     @ExpectedErrorLog(
-            logger = "io.vertx.ext.web.handler.LoggerHandler",
-            message = "127.0.0.1 - - [",
-            messageMatch = ExpectedErrorLog.MessageMatch.PREFIX,
+            logger = "dev.mars.peegeeq.rest.PeeGeeQRestServer",
+            message = "GET /api/v1/setups/test-id/health failed (500)",
             throwable = ExpectedErrorLog.ThrowablePolicy.NONE)
     void getOverallHealth_asyncFails_returns500(Vertx vertx, VertxTestContext testContext) {
         logger.info("--- EXPECTED ERROR (E1: getOverallHealth async failure → 500, RuntimeException) ---");

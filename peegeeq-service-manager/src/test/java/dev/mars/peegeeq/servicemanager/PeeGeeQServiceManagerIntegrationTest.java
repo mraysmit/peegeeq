@@ -3,6 +3,8 @@ package dev.mars.peegeeq.servicemanager;
 import dev.mars.peegeeq.test.categories.TestCategories;
 import dev.mars.peegeeq.test.containers.TestContainerImages;
 import io.vertx.core.Vertx;
+import io.vertx.core.DeploymentOptions;
+import dev.mars.peegeeq.test.vertx.TestCleanup;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import io.vertx.ext.web.client.WebClient;
@@ -47,7 +49,8 @@ class PeeGeeQServiceManagerIntegrationTest {
         // The Consul address is passed to the constructor; PeeGeeQ reads no system properties.
         serviceManager = new PeeGeeQServiceManager(TEST_PORT, consul.getHost(), consul.getFirstMappedPort());
 
-        vertx.deployVerticle(serviceManager)
+        vertx.deployVerticle(serviceManager, new DeploymentOptions()
+                .setConfig(new JsonObject().put("request.timeout", 400).put("service.name", "manager-test")))
             .onSuccess(deploymentId -> {
                 logger.info("Service Manager deployed successfully");
 
@@ -92,6 +95,7 @@ class PeeGeeQServiceManagerIntegrationTest {
                     JsonObject health = response.bodyAsJsonObject();
                     assertNotNull(health);
                     assertEquals("UP", health.getString("status"));
+                    assertEquals("manager-test", health.getString("service"));
                     assertEquals("registered", health.getString("consul"),
                             "the service manager registered with the real Consul: " + health.encode());
                     assertTrue(health.containsKey("timestamp"));
@@ -241,10 +245,7 @@ class PeeGeeQServiceManagerIntegrationTest {
                 .sendJsonObject(registrationData)
                 .compose(registerResponse -> {
                     assertEquals(201, registerResponse.statusCode());
-                    return vertx.timer(1000)
-                            .compose(timerId -> webClient.get(TEST_PORT, "localhost",
-                                            "/api/v1/instances/" + instanceId + "/health")
-                                    .send());
+                    return webClient.get(TEST_PORT, "localhost", "/api/v1/instances/" + instanceId + "/health").send();
                 })
                 .onComplete(testContext.succeeding(response -> testContext.verify(() -> {
                     assertEquals(200, response.statusCode());
@@ -288,10 +289,7 @@ class PeeGeeQServiceManagerIntegrationTest {
                 })
                 .compose(westResponse -> {
                     assertEquals(201, westResponse.statusCode());
-                    return vertx.timer(1000)
-                            .compose(timerId -> webClient.get(TEST_PORT, "localhost",
-                                            "/api/v1/instances?environment=test&region=us-east-1")
-                                    .send());
+                    return webClient.get(TEST_PORT, "localhost", "/api/v1/instances?environment=test&region=us-east-1").send();
                 })
                 .onComplete(testContext.succeeding(response -> testContext.verify(() -> {
                     assertEquals(200, response.statusCode());
@@ -315,6 +313,39 @@ class PeeGeeQServiceManagerIntegrationTest {
                 })));
     }
     
+    @Test
+    void federationBoundsUnresponsiveBackend(Vertx vertx, VertxTestContext testContext) {
+        var upstream = vertx.createHttpServer();
+        var received = new java.util.concurrent.atomic.AtomicBoolean();
+        String id = "slow-federation";
+        upstream.requestHandler(request -> received.set(request.path().equals("/api/v1/management/metrics")))
+                .listen(0, "127.0.0.1")
+                .compose(server -> webClient.post(TEST_PORT, "localhost", "/api/v1/instances/register")
+                        .sendJsonObject(new JsonObject().put("instanceId", id).put("host", "127.0.0.1")
+                                .put("port", server.actualPort()).put("version", "1.0.0").put("environment", "test")))
+                .compose(response -> {
+                    assertEquals(201, response.statusCode(), response.bodyAsString());
+                    return webClient.get(TEST_PORT, "localhost", "/api/v1/federated/metrics").timeout(4000).send();
+                })
+                .map(response -> {
+                    assertEquals(200, response.statusCode(), response.bodyAsString());
+                    assertTrue(received.get());
+                    var instances = response.bodyAsJsonObject().getJsonObject("metrics").getJsonArray("instances");
+                    var result = instances.stream().map(JsonObject.class::cast)
+                            .filter(item -> id.equals(item.getString("instanceId"))).findFirst().orElseThrow();
+                    assertTrue(result.getBoolean("error", false), result.encode());
+                    assertTrue(result.getString("message").contains("400"), result.encode());
+                    return response;
+                })
+                .transform(TestCleanup.cleanup(() -> webClient.delete(TEST_PORT, "localhost",
+                        "/api/v1/instances/" + id + "/deregister").send().map(response -> {
+                    assertEquals(200, response.statusCode());
+                    return null;
+                })))
+                .transform(TestCleanup.cleanup(upstream::close))
+                .onComplete(testContext.succeeding(v -> testContext.completeNow()));
+    }
+
     @Test
     void testFederatedOverview(Vertx vertx, VertxTestContext testContext) {
         webClient.get(TEST_PORT, "localhost", "/api/v1/federated/overview")

@@ -59,7 +59,7 @@ public class TopicConfigService {
         logger.info("Creating topic configuration for '{}' with semantics: {}", 
                    config.getTopic(), config.getSemantics());
         
-        return connectionManager.withConnection(serviceId, connection -> {
+        return connectionManager.withTransaction(serviceId, connection -> {
             String sql = """
                 INSERT INTO outbox_topics (
                     topic, semantics, message_retention_hours,
@@ -112,7 +112,7 @@ public class TopicConfigService {
         
         logger.info("Updating topic configuration for '{}'", config.getTopic());
         
-        return connectionManager.withConnection(serviceId, connection -> {
+        return connectionManager.withTransaction(serviceId, connection -> {
             String sql = """
                 UPDATE outbox_topics SET
                     semantics = $1,
@@ -220,7 +220,7 @@ public class TopicConfigService {
         
         logger.info("Deleting topic configuration for '{}'", topic);
         
-        return connectionManager.withConnection(serviceId, connection -> {
+        return connectionManager.withTransaction(serviceId, connection -> {
             String sql = "DELETE FROM outbox_topics WHERE topic = $1";
             
             return connection.preparedQuery(sql)

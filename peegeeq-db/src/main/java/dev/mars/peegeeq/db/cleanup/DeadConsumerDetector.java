@@ -153,7 +153,7 @@ public class DeadConsumerDetector {
         
         logger.debug("Detecting dead subscriptions for topic='{}'", topic);
         
-        return connectionManager.withConnection(serviceId, connection -> {
+        return connectionManager.withTransaction(serviceId, connection -> {
             // Two-phase flapping protection using row-local state persisted in the database.
             // Miss history survives restarts; write volume is dominated by heartbeat cadence,
             // not these integer columns. No shared hotspot contention is per subscription row.
@@ -225,7 +225,7 @@ public class DeadConsumerDetector {
     public Future<DetectionResult> detectAllDeadSubscriptionsWithDetails() {
         logger.debug("Detecting dead subscriptions for all topics");
         
-        return connectionManager.withConnection(serviceId, connection -> {
+        return connectionManager.withTransaction(serviceId, connection -> {
             long startTime = System.currentTimeMillis();
 
             // First count how many active/paused subscriptions exist (the population we're checking)

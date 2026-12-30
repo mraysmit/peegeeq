@@ -45,14 +45,14 @@ public class WebSocketHandler {
      * WebSocket URL: /ws/queues/{setupId}/{queueName}
      */
     public void handleQueueStream(ServerWebSocket webSocket) {
-        String setupId = webSocket.path().split("/")[3]; // /ws/queues/{setupId}/{queueName}
-        String queueName = webSocket.path().split("/")[4];
-
-        if (!TopicNameValidator.isValid(queueName)) {
-            webSocket.close((short) 4000, "Invalid queue name");
+        String[] parts = webSocket.path().split("/", -1);
+        if (parts.length != 5 || parts[3].isBlank() || !TopicNameValidator.isValid(parts[4])) {
+            webSocket.close((short) 4000, "Invalid queue path")
+                    .onFailure(error -> logger.warn("Failed to close invalid queue socket", error));
             return;
         }
-
+        String setupId = parts[3];
+        String queueName = parts[4];
         String connectionId = "ws-" + connectionIdCounter.incrementAndGet();
 
         logger.info("WebSocket connection established: {} for queue {} in setup {}",
@@ -62,23 +62,23 @@ public class WebSocketHandler {
         WebSocketConnection connection = new WebSocketConnection(connectionId, webSocket, setupId, queueName);
         activeConnections.put(connectionId, connection);
 
-        // Send welcome message
-        sendWelcomeMessage(webSocket, connectionId, setupId, queueName);
-
-        // Set up message handlers
+        // Install disconnect handlers before the first write.
         webSocket.textMessageHandler(message -> handleTextMessage(connection, message));
         webSocket.binaryMessageHandler(buffer -> handleBinaryMessage(connection, buffer));
         webSocket.exceptionHandler(throwable -> handleWebSocketError(connection, throwable));
         webSocket.closeHandler(v -> handleWebSocketClose(connection));
 
-        // Start streaming messages
-        startMessageStreaming(connection);
+        sendWelcomeMessage(webSocket, connectionId, setupId, queueName)
+                .onSuccess(v -> {
+                    if (connection.needsObservation()) startMessageStreaming(connection);
+                })
+                .onFailure(error -> handleWebSocketError(connection, error));
     }
 
     /**
      * Sends a welcome message to the newly connected WebSocket client.
      */
-    private void sendWelcomeMessage(ServerWebSocket webSocket, String connectionId, String setupId, String queueName) {
+    private Future<Void> sendWelcomeMessage(ServerWebSocket webSocket, String connectionId, String setupId, String queueName) {
         JsonObject welcome = new JsonObject()
                 .put("type", "welcome")
                 .put("connectionId", connectionId)
@@ -87,7 +87,7 @@ public class WebSocketHandler {
                 .put("timestamp", System.currentTimeMillis())
                 .put("message", "Connected to PeeGeeQ WebSocket stream");
 
-        webSocket.writeTextMessage(welcome.encode());
+        return webSocket.writeTextMessage(welcome.encode());
     }
 
     /**
@@ -146,7 +146,7 @@ public class WebSocketHandler {
             pong.put("id", message.getValue("id"));
         }
 
-        connection.getWebSocket().writeTextMessage(pong.encode());
+        connection.sendMessage(pong);
     }
 
     /**
@@ -170,7 +170,8 @@ public class WebSocketHandler {
                 .put("filters", filters)
                 .put("timestamp", System.currentTimeMillis());
 
-        connection.getWebSocket().writeTextMessage(confirmation.encode());
+        connection.sendMessage(confirmation);
+        if (connection.needsObservation()) startMessageStreaming(connection);
     }
 
     /**
@@ -179,14 +180,14 @@ public class WebSocketHandler {
     private void handleUnsubscribeMessage(WebSocketConnection connection, JsonObject message) {
         logger.info("WebSocket {} unsubscribing", connection.getConnectionId());
 
-        connection.setActive(false);
+        connection.stopObserving();
 
         JsonObject confirmation = new JsonObject()
                 .put("type", "unsubscribed")
                 .put("connectionId", connection.getConnectionId())
                 .put("timestamp", System.currentTimeMillis());
 
-        connection.getWebSocket().writeTextMessage(confirmation.encode());
+        connection.sendMessage(confirmation);
     }
 
     /**
@@ -211,7 +212,7 @@ public class WebSocketHandler {
                 .put("maxWaitTime", connection.getMaxWaitTime())
                 .put("timestamp", System.currentTimeMillis());
 
-        connection.getWebSocket().writeTextMessage(confirmation.encode());
+        connection.sendMessage(confirmation);
     }
 
     /**
@@ -224,7 +225,7 @@ public class WebSocketHandler {
                 .put("error", errorMessage)
                 .put("timestamp", System.currentTimeMillis());
 
-        connection.getWebSocket().writeTextMessage(error.encode());
+        connection.sendMessage(error);
     }
 
     /**
@@ -234,7 +235,7 @@ public class WebSocketHandler {
         logger.error("WebSocket error for connection {}: {}", connection.getConnectionId(), throwable.getMessage(),
                 throwable);
 
-        sendErrorMessage(connection, "WebSocket error: " + throwable.getMessage());
+        handleWebSocketClose(connection);
     }
 
     /**
@@ -244,8 +245,8 @@ public class WebSocketHandler {
         logger.info("WebSocket connection closed: {}", connection.getConnectionId());
 
         // Clean up resources
+        activeConnections.remove(connection.getConnectionId(), connection);
         connection.cleanup();
-        activeConnections.remove(connection.getConnectionId());
 
         logger.debug("WebSocket connection {} cleaned up. Active connections: {}",
                 connection.getConnectionId(), activeConnections.size());
@@ -263,7 +264,8 @@ public class WebSocketHandler {
         // real consumers. This mirrors the SSE stream (ServerSentEventsHandler.handleQueueMessageStream):
         // it opens a QueueBrowser.tail() (LISTEN/NOTIFY + browse → plain SELECT) and pushes each newly
         // observed message. It NEVER calls createConsumer/subscribe.
-        setupService.getSetupResult(connection.getSetupId())
+        long observation = connection.beginObservation();
+        Future.succeededFuture().compose(v -> setupService.getSetupResult(connection.getSetupId()))
                 .compose(setupResult -> {
                     if (setupResult.getStatus() != DatabaseSetupStatus.ACTIVE) {
                         return Future.<QueueBrowser<Object>>failedFuture(
@@ -278,7 +280,7 @@ public class WebSocketHandler {
                 })
                 .compose(browser -> {
                     // If the client already disconnected, release the browser and stop.
-                    if (!connection.isActive() || connection.getWebSocket().isClosed()) {
+                    if (!connection.isObserving(observation)) {
                         try { browser.close(); }
                         catch (Exception e) {
                             logger.warn("Error closing tail browser for {}: {}",
@@ -289,14 +291,14 @@ public class WebSocketHandler {
                     connection.setBrowser(browser);  // closed by WebSocketConnection.cleanup() on disconnect
                     // Live observe: tail pushes each new message; it never consumes/acks.
                     return browser.tail(message -> {
+                        if (!connection.isObserving(observation)) return Future.succeededFuture();
                         connection.sendDataMessage(
                                 message.getPayload(), String.valueOf(message.getId()), null, null);
                         return Future.succeededFuture();
                     });
                 })
                 .onSuccess(v -> {
-                    if (!connection.isActive() || connection.getWebSocket().isClosed()) {
-                        connection.cleanup();
+                    if (!connection.isObserving(observation)) {
                         return;
                     }
                     connection.setSubscribed(true);
@@ -307,14 +309,15 @@ public class WebSocketHandler {
                             .put("connectionId", connection.getConnectionId())
                             .put("queueName", connection.getQueueName())
                             .put("timestamp", System.currentTimeMillis());
-                    connection.getWebSocket().writeTextMessage(subscribed.encode());
+                    connection.sendMessage(subscribed);
                 })
                 .onFailure(throwable -> {
-                    if (!connection.isActive()) {
+                    if (!connection.isObserving(observation)) {
                         logger.debug("Message streaming setup stopped after WebSocket {} disconnected: {}",
                                 connection.getConnectionId(), throwable.getMessage());
                         return;
                     }
+                    connection.stopObserving();
                     logger.error("Error setting up non-destructive message streaming for connection {}: {}",
                             connection.getConnectionId(), throwable.getMessage(), throwable);
                     sendErrorMessage(connection, "Failed to setup message streaming: " + throwable.getMessage());
@@ -349,13 +352,6 @@ public class WebSocketHandler {
         activeConnections.values().forEach(connection -> {
             try {
                 connection.cleanup();
-                // A close frame is best effort: the HTTP server close that follows closes the
-                // socket in any case, so a failed frame leaks nothing.
-                if (!connection.getWebSocket().isClosed()) {
-                    connection.getWebSocket().close((short) 1001, "Server shutting down")
-                            .onFailure(error -> logger.warn("Failed to send the close frame to WebSocket {}: {}",
-                                    connection.getConnectionId(), error.getMessage()));
-                }
             } catch (Exception e) {
                 logger.warn("Error closing WebSocket connection {}: {}", connection.getConnectionId(), e.getMessage());
             }

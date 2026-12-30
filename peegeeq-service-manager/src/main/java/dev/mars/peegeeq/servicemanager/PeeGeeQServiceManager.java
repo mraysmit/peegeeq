@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import dev.mars.peegeeq.api.tracing.TraceContextUtil;
 import dev.mars.peegeeq.api.tracing.TraceCtx;
+import dev.mars.peegeeq.servicemanager.config.ServiceManagerConfig;
 import dev.mars.peegeeq.servicemanager.discovery.ConsulServiceDiscovery;
 import dev.mars.peegeeq.servicemanager.federation.FederatedManagementHandler;
 import dev.mars.peegeeq.servicemanager.registration.InstanceRegistrationHandler;
@@ -41,9 +42,8 @@ public class PeeGeeQServiceManager extends AbstractVerticle {
     
     private static final Logger logger = LoggerFactory.getLogger(PeeGeeQServiceManager.class);
     
-    private final int port;
-    private final String consulHost;
-    private final int consulPort;
+    private final JsonObject overrides = new JsonObject();
+    private ServiceManagerConfig settings;
     private HttpServer server;
     private ConsulClient consulClient;
     private ConsulServiceDiscovery serviceDiscovery;
@@ -51,27 +51,22 @@ public class PeeGeeQServiceManager extends AbstractVerticle {
     // True only after Consul accepted this service manager's registration.
     private volatile boolean consulRegistered;
 
-    // Defaults. Configuration is passed to the constructor, never read from system properties.
-    private static final String DEFAULT_CONSUL_HOST = "localhost";
-    private static final int DEFAULT_CONSUL_PORT = 8500;
-    private static final String SERVICE_NAME = "peegeeq-service-manager";
-
     public PeeGeeQServiceManager() {
-        this(9090);
     }
 
     public PeeGeeQServiceManager(int port) {
-        this(port, DEFAULT_CONSUL_HOST, DEFAULT_CONSUL_PORT);
+        overrides.put("service.port", port);
     }
 
     public PeeGeeQServiceManager(int port, String consulHost, int consulPort) {
-        this.port = port;
-        this.consulHost = consulHost;
-        this.consulPort = consulPort;
+        this(port);
+        overrides.put("consul.host", consulHost).put("consul.port", consulPort);
     }
-    
+
     @Override
     public void start(Promise<Void> startPromise) {
+        settings = new ServiceManagerConfig(config().copy().mergeIn(overrides));
+        int port = settings.getServicePort();
         // Initialize Tracing for start-up
         Context ctx = vertx.getOrCreateContext();
         if (ctx.get(TraceContextUtil.CONTEXT_TRACE_KEY) == null) {
@@ -103,11 +98,11 @@ public class PeeGeeQServiceManager extends AbstractVerticle {
                     return registerSelfWithConsul()
                         .onSuccess(v -> {
                             consulRegistered = true;
-                            logger.info("Service Manager registered with Consul at {}:{}", consulHost, consulPort);
+                            logger.info("Service Manager registered with Consul at {}:{}", settings.getConsulHost(), settings.getConsulPort());
                         })
                         .onFailure(throwable ->
                             logger.warn("Failed to register with Consul at {}:{} (continuing without Consul): {}",
-                                    consulHost, consulPort, throwable.getMessage()))
+                                    settings.getConsulHost(), settings.getConsulPort(), throwable.getMessage()))
                         .transform(ar -> Future.<Void>succeededFuture());
                 })
                 .onSuccess(v -> startPromise.complete())
@@ -143,15 +138,15 @@ public class PeeGeeQServiceManager extends AbstractVerticle {
         
         // Initialize Consul client
         ConsulClientOptions consulOptions = new ConsulClientOptions()
-                .setHost(consulHost)
-                .setPort(consulPort);
+                .setHost(settings.getConsulHost())
+                .setPort(settings.getConsulPort());
         
         consulClient = ConsulClient.create(vertx, consulOptions);
         
         // Initialize service discovery
-        serviceDiscovery = new ConsulServiceDiscovery(vertx, consulClient, objectMapper);
+        serviceDiscovery = new ConsulServiceDiscovery(vertx, consulClient, objectMapper, settings);
         
-        logger.info("Initialized components - Consul: {}:{}", consulHost, consulPort);
+        logger.info("Initialized components - Consul: {}:{}", settings.getConsulHost(), settings.getConsulPort());
     }
     
     private Router createRouter() {
@@ -191,20 +186,20 @@ public class PeeGeeQServiceManager extends AbstractVerticle {
         
         // Create handlers
         InstanceRegistrationHandler registrationHandler = new InstanceRegistrationHandler(serviceDiscovery, objectMapper);
-        FederatedManagementHandler federatedHandler = new FederatedManagementHandler(serviceDiscovery, objectMapper);
+        FederatedManagementHandler federatedHandler = new FederatedManagementHandler(serviceDiscovery, objectMapper, settings);
         
         // Health check endpoint
         router.get("/health").handler(ctx -> {
             JsonObject health = new JsonObject()
                     .put("status", "UP")
-                    .put("service", SERVICE_NAME)
+                    .put("service", settings.getServiceName())
                     .put("timestamp", System.currentTimeMillis())
                     .put("consul", consulRegistered ? "registered" : "not-registered");
             
             ctx.response()
                     .setStatusCode(200)
                     .putHeader("content-type", "application/json")
-                    .end(health.encode());
+                    .end(health.encode()).onFailure(error -> logger.warn("Failed to send health response", error));
         });
         
         // Instance registration endpoints
@@ -229,7 +224,7 @@ public class PeeGeeQServiceManager extends AbstractVerticle {
         
         // Static file serving for management UI (if needed)
         router.route("/ui/*").handler(StaticHandler.create("webroot").setIndexPage("index.html"));
-        router.route("/").handler(ctx -> ctx.response().putHeader("location", "/ui/").setStatusCode(302).end());
+        router.route("/").handler(ctx -> ctx.response().putHeader("location", "/ui/").setStatusCode(302).end().onFailure(error -> logger.warn("Failed to redirect", error)));
         
         logger.info("Router configured with registration and federation endpoints");
         return router;
@@ -240,14 +235,14 @@ public class PeeGeeQServiceManager extends AbstractVerticle {
 
         // Register this service manager instance with Consul
         io.vertx.ext.consul.ServiceOptions serviceOptions = new io.vertx.ext.consul.ServiceOptions()
-                .setId(SERVICE_NAME + "-" + System.currentTimeMillis())
-                .setName(SERVICE_NAME)
+                .setId(settings.getServiceName() + "-" + System.currentTimeMillis())
+                .setName(settings.getServiceName())
                 .setAddress("localhost")
-                .setPort(port);
+                .setPort(server.actualPort());
 
         // Add health check (use interval for HTTP checks, not TTL)
         io.vertx.ext.consul.CheckOptions healthCheck = new io.vertx.ext.consul.CheckOptions()
-                .setHttp("http://localhost:" + port + "/health")
+                .setHttp("http://localhost:" + server.actualPort() + "/health")
                 .setInterval("10s");
 
         serviceOptions.setCheckOptions(healthCheck);
@@ -260,9 +255,10 @@ public class PeeGeeQServiceManager extends AbstractVerticle {
     }
     
     public static void main(String[] args) {
-        int port = args.length > 0 ? Integer.parseInt(args[0]) : 9090;
-        String consulHost = args.length > 1 ? args[1] : DEFAULT_CONSUL_HOST;
-        int consulPort = args.length > 2 ? Integer.parseInt(args[2]) : DEFAULT_CONSUL_PORT;
+        var defaults = new ServiceManagerConfig();
+        int port = args.length > 0 ? Integer.parseInt(args[0]) : defaults.getServicePort();
+        String consulHost = args.length > 1 ? args[1] : defaults.getConsulHost();
+        int consulPort = args.length > 2 ? Integer.parseInt(args[2]) : defaults.getConsulPort();
 
         // Display PeeGeeQ logo
         System.out.println();

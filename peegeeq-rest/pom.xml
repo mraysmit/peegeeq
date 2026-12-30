@@ -89,6 +89,11 @@
 
         <!-- Testing -->
         <dependency>
+            <groupId>com.fasterxml.jackson.dataformat</groupId>
+            <artifactId>jackson-dataformat-yaml</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
             <groupId>dev.mars</groupId>
             <artifactId>peegeeq-test-support</artifactId>
             <scope>test</scope>

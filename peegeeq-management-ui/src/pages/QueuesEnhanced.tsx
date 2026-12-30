@@ -37,7 +37,7 @@ import {
     ClearOutlined,
     ReloadOutlined,
 } from '@ant-design/icons';
-import { useGetQueuesQuery, usePerformQueueOperationMutation } from '../store/api/queuesApi';
+import { DEFAULT_VISIBILITY_SECONDS, useGetQueuesQuery, usePerformQueueOperationMutation } from '../store/api/queuesApi';
 import type { Queue, QueueType, QueueStatus, QueueFilters } from '../types/queue';
 import StatCard from '../components/common/StatCard';
 import FilterBar from '../components/common/FilterBar';
@@ -48,10 +48,6 @@ import { createQueueUpdatesSSE } from '../services/websocketService';
 
 interface DatabaseSetup {
     setupId: string
-    host: string
-    port: number
-    database: string
-    schema: string
 }
 
 const QueuesPage: React.FC = () => {
@@ -94,17 +90,13 @@ const QueuesPage: React.FC = () => {
             const response = await axios.get(getVersionedApiUrl('setups'));
             if (response.data && Array.isArray(response.data.setupIds)) {
                 setSetups(response.data.setupIds.map((setupId: string) => ({
-                    setupId,
-                    host: 'localhost',
-                    port: 5432,
-                    database: 'postgres',
-                    schema: setupId
+                    setupId
                 })));
             } else {
                 setSetups([]);
             }
         } catch (error) {
-            console.error('Failed to fetch database setups:', error);
+            message.error(`Failed to load setups. ${error instanceof Error ? error.message : 'Unknown error'}`);
             setSetups([]);
         } finally {
             setSetupsLoading(false);
@@ -584,7 +576,7 @@ const QueuesPage: React.FC = () => {
                                     >
                                         {setups.map(setup => (
                                             <Select.Option key={setup.setupId} value={setup.setupId}>
-                                                {setup.setupId} ({setup.schema})
+                                                {setup.setupId}
                                             </Select.Option>
                                         ))}
                                     </Select>
@@ -616,7 +608,7 @@ const QueuesPage: React.FC = () => {
                                 </Form.Item>
                             </Col>
                             <Col span={8}>
-                                <Form.Item name="visibilityTimeoutSeconds" label="Visibility Timeout (s)" initialValue={300}>
+                                <Form.Item name="visibilityTimeoutSeconds" label="Visibility Timeout (s)" initialValue={DEFAULT_VISIBILITY_SECONDS}>
                                     <InputNumber min={1} max={86400} style={{ width: '100%' }} />
                                 </Form.Item>
                             </Col>

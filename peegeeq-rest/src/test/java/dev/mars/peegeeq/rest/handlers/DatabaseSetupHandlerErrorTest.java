@@ -8,6 +8,10 @@ import dev.mars.peegeeq.test.PostgreSQLTestConstants;
 import dev.mars.peegeeq.test.categories.TestCategories;
 import dev.mars.peegeeq.test.logging.ExpectedErrorLog;
 import io.vertx.core.Future;
+import io.vertx.core.json.JsonObject;
+import dev.mars.peegeeq.api.setup.DatabaseSetupResult;
+import dev.mars.peegeeq.api.setup.DatabaseSetupStatus;
+import java.util.Map;
 import io.vertx.core.Vertx;
 import io.vertx.ext.web.client.WebClient;
 import io.vertx.junit5.VertxExtension;
@@ -362,6 +366,47 @@ class DatabaseSetupHandlerErrorTest {
                 .onComplete(testContext.succeeding(response -> testContext.verify(() -> {
                     assertEquals(400, response.statusCode());
                     assertNotNull(response.bodyAsJsonObject().getString("error"));
+                    testContext.completeNow();
+                })));
+    }
+
+    private JsonObject setupBody() {
+        return JsonObject.of("setupId", "secure", "databaseConfig", JsonObject.of(
+                "databaseName", "orders", "schema", "orders", "username", "user", "password", "value",
+                "sslEnabled", true, "poolConfig", JsonObject.of("maxSize", 4, "connectionTimeout", "PT2S")));
+    }
+
+    @Test
+    void setupForwardsSslAndPool(Vertx vertx, VertxTestContext testContext) {
+        var service = ControllableSetupService.defaults().withCreateCompleteSetup(request -> {
+            var db = request.getDatabaseConfig();
+            assertTrue(db.isSslEnabled());
+            assertEquals(4, db.getPoolConfig().getMaxSize());
+            assertEquals(java.time.Duration.ofSeconds(2), db.getPoolConfig().getConnectionTimeout());
+            return Future.succeededFuture(new DatabaseSetupResult(request.getSetupId(),
+                    Map.of(), Map.of(), DatabaseSetupStatus.ACTIVE));
+        });
+        var config = new RestServerConfig(AUX_PORT, RestServerConfig.MonitoringConfig.defaults(), List.of("*"));
+        vertx.deployVerticle(new PeeGeeQRestServer(config, service))
+                .compose(id -> webClient.post(AUX_PORT, "localhost", "/api/v1/setups")
+                        .sendJsonObject(setupBody()).transform(TestCleanup.cleanup(() -> vertx.undeploy(id))))
+                .onComplete(testContext.succeeding(response -> testContext.verify(() -> {
+                    assertEquals(201, response.statusCode(), response.bodyAsString());
+                    testContext.completeNow();
+                })));
+    }
+
+    @Test
+    void rejectsMissingCredentialsAndUnsupportedOverrides(VertxTestContext testContext) {
+        var missing = setupBody();
+        missing.getJsonObject("databaseConfig").remove("password");
+        webClient.post(TEST_PORT, "localhost", "/api/v1/setups").sendJsonObject(missing)
+                .compose(response -> {
+                    assertEquals(400, response.statusCode());
+                    return webClient.post(TEST_PORT, "localhost", "/api/v1/database-setup/connect")
+                            .sendJsonObject(setupBody().put("additionalProperties", JsonObject.of("unknown", true)));
+                }).onComplete(testContext.succeeding(response -> testContext.verify(() -> {
+                    assertEquals(400, response.statusCode());
                     testContext.completeNow();
                 })));
     }

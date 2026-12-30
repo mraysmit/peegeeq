@@ -48,7 +48,7 @@ export default function ConnectSetupPage() {
           ...DEFAULT_DATABASE_CONFIG,
           host: values.host ?? DEFAULT_DATABASE_CONFIG.host,
           port: values.port ?? DEFAULT_DATABASE_CONFIG.port,
-          username: values.username ?? DEFAULT_DATABASE_CONFIG.username,
+          username: values.username,
           schema: values.schema ?? DEFAULT_DATABASE_CONFIG.schema,
           sslEnabled: values.sslEnabled ?? false,
           databaseName: values.databaseName,
@@ -85,19 +85,9 @@ export default function ConnectSetupPage() {
               <InputNumber min={1} max={65535} style={{ width: '100%' }} />
             </Form.Item>
           </Space.Compact>
-          <Space.Compact style={{ width: '100%' }}>
-            <Form.Item
-              name="username"
-              label="Username"
-              rules={[{ required: true, message: 'Please enter a username' }]}
-              style={{ flex: 1, marginBottom: 0 }}
-            >
-              <Input />
-            </Form.Item>
-            <Form.Item name="schema" label="Schema" style={{ flex: 1, marginBottom: 0 }}>
-              <Input />
-            </Form.Item>
-          </Space.Compact>
+          <Form.Item name="schema" label="Schema" style={{ marginBottom: 0 }}>
+            <Input />
+          </Form.Item>
           <Form.Item name="sslEnabled" valuePropName="checked" style={{ marginBottom: 0 }}>
             <Checkbox>Enable SSL</Checkbox>
           </Form.Item>
@@ -148,7 +138,6 @@ export default function ConnectSetupPage() {
           initialValues={{
             host: DEFAULT_DATABASE_CONFIG.host,
             port: DEFAULT_DATABASE_CONFIG.port,
-            username: DEFAULT_DATABASE_CONFIG.username,
             schema: DEFAULT_DATABASE_CONFIG.schema,
             sslEnabled: false,
           }}
@@ -169,6 +158,14 @@ export default function ConnectSetupPage() {
             extra="The existing PostgreSQL database this setup lives in"
           >
             <Input placeholder="peegeeq_dev" />
+          </Form.Item>
+
+          <Form.Item
+            name="username"
+            label="Username"
+            rules={[{ required: true, message: 'Please enter a username' }]}
+          >
+            <Input />
           </Form.Item>
 
           <Form.Item

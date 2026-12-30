@@ -3,8 +3,7 @@
  * Matches the routes defined in peegeeq-rest/PeeGeeQRestServer.java
  */
 
-// Get API base URL from environment or default to localhost
-export const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:8080';
+export { API_BASE_URL } from '../services/configService';
 export const API_V1_PREFIX = '/api/v1';
 
 // ============================================================================
@@ -38,7 +37,7 @@ export const SETUP_ENDPOINTS = {
 
 export const DATABASE_SETUP_ENDPOINTS = {
     /** POST - Create database setup */
-    CREATE: `${API_V1_PREFIX}/database-setup`,
+    CREATE: `${API_V1_PREFIX}/database-setup/create`,
     /** GET - Get database setup status */
     STATUS: (setupId: string) => `${API_V1_PREFIX}/database-setup/${setupId}/status`,
 } as const;
@@ -64,12 +63,6 @@ export const QUEUE_ENDPOINTS = {
     PUBLISH: (setupId: string, queueName: string) => `${API_V1_PREFIX}/queues/${setupId}/${queueName}/publish`,
     /** GET - Get messages from queue */
     MESSAGES: (setupId: string, queueName: string) => `${API_V1_PREFIX}/queues/${setupId}/${queueName}/messages`,
-    /** POST - Acknowledge message */
-    ACK: (setupId: string, queueName: string, messageId: string) =>
-        `${API_V1_PREFIX}/queues/${setupId}/${queueName}/messages/${messageId}/ack`,
-    /** POST - Negative acknowledge message */
-    NACK: (setupId: string, queueName: string, messageId: string) =>
-        `${API_V1_PREFIX}/queues/${setupId}/${queueName}/messages/${messageId}/nack`,
 } as const;
 
 // ============================================================================
@@ -97,6 +90,8 @@ export const DEAD_LETTER_ENDPOINTS = {
 // ============================================================================
 
 export const SUBSCRIPTION_ENDPOINTS = {
+    OPTIONS: (setupId: string, topic: string, groupName: string) =>
+        `${API_V1_PREFIX}/consumer-groups/${setupId}/${topic}/${groupName}/subscription`,
     /** GET - List subscriptions for a topic */
     LIST: (setupId: string, topic: string) => `${API_V1_PREFIX}/setups/${setupId}/subscriptions/${topic}`,
     /** GET - Get subscription by topic and group */
@@ -136,9 +131,9 @@ export const HEALTH_ENDPOINTS = {
 
 export const EVENT_STORE_ENDPOINTS = {
     /** GET - List event stores for a setup */
-    LIST: (setupId: string) => `${API_V1_PREFIX}/eventstores/${setupId}`,
-    /** GET - Get event store details */
-    GET: (setupId: string, storeName: string) => `${API_V1_PREFIX}/eventstores/${setupId}/${storeName}`,
+    LIST: SETUP_ENDPOINTS.LIST_EVENT_STORES,
+    /** GET - Get event store statistics */
+    STATS: (setupId: string, storeName: string) => `${API_V1_PREFIX}/eventstores/${setupId}/${storeName}/stats`,
     /** POST - Append event to store */
     APPEND: (setupId: string, storeName: string) => `${API_V1_PREFIX}/eventstores/${setupId}/${storeName}/events`,
     /** GET - Query events */
@@ -153,7 +148,7 @@ export const EVENT_STORE_ENDPOINTS = {
     CORRECT: (setupId: string, storeName: string, eventId: string) =>
         `${API_V1_PREFIX}/eventstores/${setupId}/${storeName}/events/${eventId}/corrections`,
     /** GET - Stream events via SSE */
-    STREAM: (setupId: string, storeName: string) => `${API_V1_PREFIX}/eventstores/${setupId}/${storeName}/stream`,
+    STREAM: (setupId: string, storeName: string) => `${API_V1_PREFIX}/eventstores/${setupId}/${storeName}/events/stream`,
     /** GET - Get unique aggregates */
     AGGREGATES: (setupId: string, storeName: string) => `${API_V1_PREFIX}/eventstores/${setupId}/${storeName}/aggregates`,
 } as const;
@@ -169,12 +164,6 @@ export const CONSUMER_GROUP_ENDPOINTS = {
     /** GET - Get consumer group details */
     GET: (setupId: string, queueName: string, groupName: string) =>
         `${API_V1_PREFIX}/queues/${setupId}/${queueName}/consumer-groups/${groupName}`,
-    /** GET - Get consumer group members */
-    MEMBERS: (setupId: string, queueName: string, groupName: string) =>
-        `${API_V1_PREFIX}/queues/${setupId}/${queueName}/consumer-groups/${groupName}/members`,
-    /** GET - Get consumer group statistics */
-    STATS: (setupId: string, queueName: string, groupName: string) =>
-        `${API_V1_PREFIX}/queues/${setupId}/${queueName}/consumer-groups/${groupName}/stats`,
 } as const;
 
 // ============================================================================
@@ -186,7 +175,7 @@ export const MANAGEMENT_ENDPOINTS = {
     QUEUES: `${API_V1_PREFIX}/management/queues`,
     /** GET - Get queue details */
     QUEUE_DETAILS: (setupId: string, queueName: string) =>
-        `${API_V1_PREFIX}/management/queues/${setupId}/${queueName}`,
+        `${API_V1_PREFIX}/queues/${setupId}/${queueName}`,
     /** GET - List all event stores across all setups */
     EVENT_STORES: `${API_V1_PREFIX}/management/event-stores`,
     /** POST - Create a new event store */
@@ -196,7 +185,7 @@ export const MANAGEMENT_ENDPOINTS = {
     /** GET - Get system metrics */
     METRICS: `${API_V1_PREFIX}/management/metrics`,
     /** GET - Get system info */
-    INFO: `${API_V1_PREFIX}/management/info`,
+    INFO: `${API_V1_PREFIX}/management/overview`,
 } as const;
 
 // ============================================================================
@@ -207,14 +196,8 @@ export const WEBHOOK_ENDPOINTS = {
     /** POST - Create webhook subscription */
     CREATE: (setupId: string, queueName: string) =>
         `${API_V1_PREFIX}/setups/${setupId}/queues/${queueName}/webhook-subscriptions`,
-    /** GET - List webhook subscriptions */
-    LIST: (setupId: string, queueName: string) =>
-        `${API_V1_PREFIX}/setups/${setupId}/queues/${queueName}/webhook-subscriptions`,
     /** GET - Get webhook subscription by ID */
     GET: (subscriptionId: string) =>
-        `${API_V1_PREFIX}/webhook-subscriptions/${subscriptionId}`,
-    /** PUT - Update webhook subscription */
-    UPDATE: (subscriptionId: string) =>
         `${API_V1_PREFIX}/webhook-subscriptions/${subscriptionId}`,
     /** DELETE - Delete webhook subscription */
     DELETE: (subscriptionId: string) =>
@@ -228,10 +211,10 @@ export const WEBHOOK_ENDPOINTS = {
 export const SSE_ENDPOINTS = {
     /** GET - Stream queue updates */
     QUEUE_UPDATES: (setupId: string, queueName: string) =>
-        `${API_V1_PREFIX}/sse/queues/${setupId}/${queueName}`,
+        `${API_V1_PREFIX}/queues/${setupId}/${queueName}/messages/stream`,
     /** GET - Stream system metrics */
     SYSTEM_METRICS: `${API_V1_PREFIX}/sse/metrics`,
     /** GET - Stream all queue updates */
-    ALL_QUEUES: `${API_V1_PREFIX}/sse/queues`,
+    ALL_QUEUES: (setupId: string) => `${API_V1_PREFIX}/sse/queues/${setupId}`,
 } as const;
 

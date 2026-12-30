@@ -19,6 +19,7 @@ package dev.mars.peegeeq.rest.handlers;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.mars.peegeeq.api.setup.*;
 import dev.mars.peegeeq.api.database.DatabaseConfig;
+import dev.mars.peegeeq.api.database.ConnectionPoolConfig;
 import dev.mars.peegeeq.api.database.QueueConfig;
 import dev.mars.peegeeq.api.database.EventStoreConfig;
 import dev.mars.peegeeq.api.tracing.TraceCtx;
@@ -50,11 +51,13 @@ public class DatabaseSetupHandler {
     private static final Logger logger = LoggerFactory.getLogger(DatabaseSetupHandler.class);
 
     private final DatabaseSetupService setupService;
+    private final ObjectMapper poolMapper;
 
     public DatabaseSetupHandler(DatabaseSetupService setupService, ObjectMapper objectMapper) {
         this.setupService = setupService;
-        // objectMapper kept as parameter for potential future use and backward
-        // compatibility
+        this.poolMapper = objectMapper.copy().registerModule(new com.fasterxml.jackson.datatype.jsr310.JavaTimeModule())
+                .enable(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+                .disable(com.fasterxml.jackson.databind.DeserializationFeature.ACCEPT_FLOAT_AS_INT);
     }
 
     /**
@@ -100,7 +103,7 @@ public class DatabaseSetupHandler {
                             ctx.response()
                                     .setStatusCode(201)
                                     .putHeader("Content-Type", "application/json")
-                                    .end(response.encode());
+                                    .end(response.encode()).onFailure(DatabaseSetupHandler::reportWriteFailure);
                             logger.info("Database setup created successfully: {}", request.getSetupId());
                         })
                         .onFailure(throwable -> {
@@ -125,7 +128,8 @@ public class DatabaseSetupHandler {
                                     errorMessage = "Setup already exists: " + request.getSetupId()
                                             + ". Use POST /api/v1/database-setup/connect to attach, or drop the "
                                             + "database first (a separate, guarded operation) to recreate.";
-                                } else if (cause.getMessage() != null && cause.getMessage().contains("invalid")) {
+                                } else if (throwable instanceof IllegalArgumentException || cause instanceof IllegalArgumentException
+                                        || (cause.getMessage() != null && cause.getMessage().contains("invalid"))) {
                                     statusCode = 400;
                                 }
 
@@ -188,7 +192,7 @@ public class DatabaseSetupHandler {
                             ctx.response()
                                     .setStatusCode(200)
                                     .putHeader("Content-Type", "application/json")
-                                    .end(response.encode());
+                                    .end(response.encode()).onFailure(DatabaseSetupHandler::reportWriteFailure);
                             logger.info("Connected to existing database setup: {}", request.getSetupId());
                         })
                         .onFailure(throwable -> {
@@ -231,7 +235,7 @@ public class DatabaseSetupHandler {
                 .onSuccess(v -> {
                     ctx.response()
                             .setStatusCode(204) // No Content
-                            .end();
+                            .end().onFailure(DatabaseSetupHandler::reportWriteFailure);
 
                     logger.info("Database setup deleted successfully: {}", setupId);
                 })
@@ -263,7 +267,7 @@ public class DatabaseSetupHandler {
                 .onSuccess(v -> {
                     ctx.response()
                             .setStatusCode(204) // No Content
-                            .end();
+                            .end().onFailure(DatabaseSetupHandler::reportWriteFailure);
 
                     logger.info("Database setup detached successfully (data preserved): {}", setupId);
                 })
@@ -300,7 +304,7 @@ public class DatabaseSetupHandler {
                             .end(new JsonObject()
                                     .put("setupId", setupId)
                                     .put("message", "Database dropped successfully")
-                                    .encode());
+                                    .encode()).onFailure(DatabaseSetupHandler::reportWriteFailure);
                     logger.warn("DESTRUCTIVE: database dropped for setup '{}'", setupId);
                 })
                 .onFailure(err -> {
@@ -333,7 +337,7 @@ public class DatabaseSetupHandler {
                 .onSuccess(response -> ctx.response()
                         .setStatusCode(200)
                         .putHeader("Content-Type", "application/json")
-                        .end(response.encode()))
+                        .end(response.encode()).onFailure(DatabaseSetupHandler::reportWriteFailure))
                 .onFailure(err -> {
                     Throwable cause = err.getCause() != null ? err.getCause() : err;
                     if (isSetupNotFoundError(cause)) {
@@ -377,7 +381,7 @@ public class DatabaseSetupHandler {
                 .onSuccess(response -> ctx.response()
                         .setStatusCode(200)
                         .putHeader("Content-Type", "application/json")
-                        .end(response.encode()))
+                        .end(response.encode()).onFailure(DatabaseSetupHandler::reportWriteFailure))
                 .onFailure(err -> {
                     Throwable cause = err.getCause() != null ? err.getCause() : err;
                     if (isSetupNotFoundError(cause)) {
@@ -433,7 +437,7 @@ public class DatabaseSetupHandler {
                     ctx.response()
                             .setStatusCode(201)
                             .putHeader("Content-Type", "application/json")
-                            .end(response.encode());
+                            .end(response.encode()).onFailure(DatabaseSetupHandler::reportWriteFailure);
                     logger.info("Queue added successfully: {} to setup {}", queueConfig.getQueueName(), setupId);
                 })
                 .onFailure(err -> {
@@ -490,7 +494,7 @@ public class DatabaseSetupHandler {
                     ctx.response()
                             .setStatusCode(201)
                             .putHeader("Content-Type", "application/json")
-                            .end(response.encode());
+                            .end(response.encode()).onFailure(DatabaseSetupHandler::reportWriteFailure);
                     logger.info("Event store added successfully: {} to setup {}",
                             eventStoreConfig.getEventStoreName(), setupId);
                 })
@@ -520,7 +524,7 @@ public class DatabaseSetupHandler {
                 .onSuccess(response -> ctx.response()
                         .setStatusCode(200)
                         .putHeader("Content-Type", "application/json")
-                        .end(response.encode()))
+                        .end(response.encode()).onFailure(DatabaseSetupHandler::reportWriteFailure))
                 .onFailure(err -> {
                     logger.error("Failed to list setups", err);
                     sendError(ctx, 503, "Failed to list setups: " + err.getMessage());
@@ -555,7 +559,7 @@ public class DatabaseSetupHandler {
                 .onSuccess(response -> ctx.response()
                         .setStatusCode(200)
                         .putHeader("Content-Type", "application/json")
-                        .end(response.encode()))
+                        .end(response.encode()).onFailure(DatabaseSetupHandler::reportWriteFailure))
                 .onFailure(err -> {
                     Throwable cause = err.getCause() != null ? err.getCause() : err;
                     if (isSetupNotFoundError(cause)) {
@@ -587,7 +591,7 @@ public class DatabaseSetupHandler {
                 .onSuccess(response -> ctx.response()
                         .setStatusCode(200)
                         .putHeader("Content-Type", "application/json")
-                        .end(response.encode()))
+                        .end(response.encode()).onFailure(DatabaseSetupHandler::reportWriteFailure))
                 .onFailure(err -> {
                     Throwable cause = err.getCause() != null ? err.getCause() : err;
                     if (isSetupNotFoundError(cause)) {
@@ -634,7 +638,12 @@ public class DatabaseSetupHandler {
             }
         }
 
-        return new DatabaseSetupRequest(setupId, dbConfig, queues, eventStores, null);
+        JsonObject additional = json.getJsonObject("additionalProperties");
+        if ((additional != null && !additional.isEmpty()) || json.containsKey("poolSize")) {
+            throw new IllegalArgumentException("Unsupported setup overrides. Use databaseConfig.poolConfig.");
+        }
+        return new DatabaseSetupRequest(setupId, dbConfig, queues, eventStores, null,
+                json.getBoolean("persistBinding", false), json.getString("credentialRef"));
     }
 
     /**
@@ -646,16 +655,41 @@ public class DatabaseSetupHandler {
             throw new IllegalArgumentException("schema is required");
         }
 
-        return new DatabaseConfig.Builder()
-                .host(json.getString("host", "localhost"))
-                .port(json.getInteger("port", 5432))
+        if (json.containsKey("poolSize") || json.containsKey("additionalProperties")) {
+            throw new IllegalArgumentException("Use databaseConfig.poolConfig for pool overrides");
+        }
+        String username = json.getString("username");
+        String password = json.getString("password");
+        if (username == null || username.isBlank() || password == null) {
+            throw new IllegalArgumentException("Database username and password are required");
+        }
+        if (json.getString("databaseName") == null || json.getString("databaseName").isBlank()) {
+            throw new IllegalArgumentException("databaseName is required");
+        }
+        var builder = new DatabaseConfig.Builder()
                 .databaseName(json.getString("databaseName"))
-                .username(json.getString("username", "postgres"))
-                .password(json.getString("password", "postgres"))
-                .schema(schema)
-                .templateDatabase(json.getString("templateDatabase", "template0"))
-                .encoding(json.getString("encoding", "UTF8"))
-                .build();
+                .username(username).password(password).schema(schema)
+                .sslEnabled(json.getBoolean("sslEnabled", false))
+                .templateDatabase(json.getString("templateDatabase"))
+                .encoding(json.getString("encoding"));
+        if (json.containsKey("host")) builder.host(json.getString("host"));
+        if (json.containsKey("port")) builder.port(json.getInteger("port"));
+        JsonObject pool = json.getJsonObject("poolConfig");
+        if (pool != null) {
+            try {
+                var limits = poolMapper.convertValue(pool.getMap(), ConnectionPoolConfig.class);
+                limits.validateForSetup();
+                builder.poolConfig(limits);
+            } catch (IllegalArgumentException invalid) {
+                logger.warn("Rejected invalid database pool configuration");
+                throw new IllegalArgumentException("Invalid databaseConfig.poolConfig", invalid);
+            }
+        }
+        return builder.build();
+    }
+
+    private static void reportWriteFailure(Throwable failure) {
+        logger.warn("Failed to send setup response", failure);
     }
 
     private void sendError(RoutingContext ctx, int statusCode, String message) {
@@ -667,7 +701,7 @@ public class DatabaseSetupHandler {
         ctx.response()
                 .setStatusCode(statusCode)
                 .putHeader("Content-Type", "application/json")
-                .end(error.encode());
+                .end(error.encode()).onFailure(DatabaseSetupHandler::reportWriteFailure);
     }
 
     /**

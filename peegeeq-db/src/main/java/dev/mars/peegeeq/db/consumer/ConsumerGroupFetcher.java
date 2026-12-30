@@ -26,7 +26,7 @@ import java.util.List;
  * 
  * <p><strong>Key Behaviors:</strong></p>
  * <ul>
- *   <li>Fetches only messages where this group is not PROCESSING/COMPLETED</li>
+ *   <li>Fetches only messages where this group can still claim delivery</li>
  *   <li>Uses FOR UPDATE SKIP LOCKED for concurrent consumer safety</li>
  *   <li>Returns messages in created_at ASC order (FIFO)</li>
  *   <li>Supports configurable batch size</li>
@@ -116,7 +116,8 @@ public class ConsumerGroupFetcher {
                           FROM outbox_consumer_groups cg
                           WHERE cg.message_id = o.id
                             AND cg.group_name = $2
-                            AND cg.status IN ('PROCESSING', 'COMPLETED')
+                            AND (cg.status IN ('PROCESSING', 'COMPLETED', 'DEAD_LETTER')
+                                 OR (cg.status = 'FAILED' AND cg.retry_count >= o.max_retries))
                       )
                     ORDER BY o.created_at ASC
                     LIMIT $3
@@ -131,7 +132,10 @@ public class ConsumerGroupFetcher {
                         status = 'PROCESSING',
                         processed_at = $4,
                         error_message = NULL
-                    WHERE outbox_consumer_groups.status IN ('PENDING', 'FAILED')
+                    WHERE outbox_consumer_groups.status = 'PENDING'
+                       OR (outbox_consumer_groups.status = 'FAILED'
+                           AND outbox_consumer_groups.retry_count < (SELECT max_retries FROM outbox
+                               WHERE id = EXCLUDED.message_id))
                     RETURNING message_id
                 )
                 SELECT c.id, c.topic, c.payload, c.headers, c.correlation_id, c.message_group,

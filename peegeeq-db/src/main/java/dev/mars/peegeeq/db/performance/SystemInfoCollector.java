@@ -233,19 +233,16 @@ public class SystemInfoCollector {
             }
 
             // Pool configuration
-            String poolSize = String.valueOf(config.getInt("peegeeq.database.pool.max-size", 100));
-            String waitQueue = String.valueOf(
-                config.getInt("peegeeq.database.pool.wait-queue-multiplier", 10));
-            String pipelining = String.valueOf(
-                config.getInt("peegeeq.database.pipelining.limit", 1024));
-
+            var pool = config.getPoolConfig();
             info.put("Pool Configuration", String.format("Optimized (%s connections, %s wait queue)",
-                poolSize, Integer.parseInt(poolSize) * Integer.parseInt(waitQueue)));
-            info.put("Pipelining", String.format("Enabled (%s limit)", pipelining));
+                pool.getMaxSize(), pool.getMaxWaitQueueSize()));
+            info.put("Pipelining", config.getBoolean("peegeeq.database.pipelining.enabled")
+                ? String.format("Enabled (%s limit)", config.getInt("peegeeq.database.pipelining.limit"))
+                : "Disabled");
 
         } catch (Exception e) {
-            logger.warn("Error collecting database configuration: {}", e.getMessage());
-            info.put("Error", "Failed to collect database information: " + e.getMessage());
+            logger.warn("Error collecting database configuration", e);
+            throw e;
         }
 
         return info;

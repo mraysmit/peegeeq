@@ -1,7 +1,7 @@
 package dev.mars.peegeeq.db.consumer;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import dev.mars.peegeeq.test.PostgreSQLTestConstants;
+import dev.mars.peegeeq.db.setup.SqlTemplateProcessor;
 import dev.mars.peegeeq.api.messaging.SubscriptionOptions;
 import dev.mars.peegeeq.api.subscription.SubscriptionStore;
 import dev.mars.peegeeq.db.BaseIntegrationTest;
@@ -15,6 +15,7 @@ import dev.mars.peegeeq.db.subscription.TopicConfigService;
 import dev.mars.peegeeq.db.subscription.TopicSemantics;
 import dev.mars.peegeeq.test.categories.TestCategories;
 import io.vertx.core.Future;
+import io.vertx.pgclient.PgException;
 import io.vertx.core.json.JsonObject;
 import io.vertx.junit5.VertxTestContext;
 import io.vertx.sqlclient.Pool;
@@ -35,6 +36,7 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
 import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.Map;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -68,26 +70,26 @@ public class ConsumerGroupRetryServiceIntegrationTest extends BaseIntegrationTes
     private TopicConfigService topicConfigService;
     private SubscriptionManager subscriptionManager;
     private ConsumerGroupRetryService retryService;
-    private DeadLetterQueueManager deadLetterQueueManager;
+    private PgConnectionConfig connectionConfig;
 
     @BeforeEach
     public void setUp(VertxTestContext testContext) {
-        // super.setUpBaseIntegration(); // Removed: JUnit 5 automatically executes @BeforeEach from superclasses
 
         connectionManager = new PgConnectionManager(manager.getVertx(), null);
 
         PostgreSQLContainer postgres = getPostgres();
-        PgConnectionConfig connectionConfig = new PgConnectionConfig.Builder()
+        String schema = "retry_" + UUID.randomUUID().toString().replace("-", "");
+        connectionConfig = new PgConnectionConfig.Builder()
                 .host(postgres.getHost())
                 .port(postgres.getFirstMappedPort())
                 .database(postgres.getDatabaseName())
                 .username(postgres.getUsername())
                 .password(postgres.getPassword())
-                .schema(PostgreSQLTestConstants.TEST_SCHEMA)
+                .schema(schema)
                 .build();
 
         PgPoolConfig poolConfig = new PgPoolConfig.Builder()
-                .maxSize(3)
+                .maxSize(1)
                 .shared(false)
                 .idleTimeout(Duration.ofSeconds(2))
                 .connectionTimeout(Duration.ofSeconds(5))
@@ -100,23 +102,19 @@ public class ConsumerGroupRetryServiceIntegrationTest extends BaseIntegrationTes
         subscriptionManager = new SubscriptionManager(connectionManager, "peegeeq-main");
 
         ObjectMapper objectMapper = new ObjectMapper();
-        deadLetterQueueManager = new DeadLetterQueueManager(reactivePool, objectMapper);
+        DeadLetterQueueManager deadLetterQueueManager = new DeadLetterQueueManager(reactivePool, objectMapper);
         retryService = new ConsumerGroupRetryService(connectionManager, deadLetterQueueManager, "peegeeq-main");
 
-        // Clean up stale data from other test runs to ensure isolation.
-        // This test class operates on global scans, so it needs a clean slate.
-        cleanupTestData()
-                .onSuccess(v -> {
-                    logger.info("ConsumerGroupRetryService test setup complete");
-                    testContext.completeNow();
-                })
-                .onFailure(t -> {
-                    // This class operates on global scans and needs a clean slate. A skipped
-                    // cleanup means the tests run against another class's leftovers, which
-                    // surfaces later as a failure attributed to the wrong test.
-                    logger.error("Setup failed: could not clean stale test data", t);
-                    testContext.failNow(t);
-                });
+        SqlTemplateProcessor templates = new SqlTemplateProcessor();
+        Map<String, String> parameters = Map.of("schema", schema);
+        connectionManager.withTransaction("peegeeq-main", conn ->
+                templates.applyTemplate(conn, "base/03-schemas.sql", parameters)
+                        .compose(v -> templates.applyTemplate(conn, "base/04a-core-table-outbox.sql", parameters))
+                        .compose(v -> templates.applyTemplate(conn, "base/04c-core-table-dead-letter.sql", parameters))
+                        .compose(v -> templates.applyTemplate(conn, "base/08a-consumer-table-topics.sql", parameters))
+                        .compose(v -> templates.applyTemplate(conn, "base/08b-consumer-table-subscriptions.sql", parameters))
+                        .compose(v -> templates.applyTemplate(conn, "base/08c-consumer-table-groups.sql", parameters)))
+                .onComplete(testContext.succeedingThenComplete());
     }
 
     @AfterEach
@@ -134,7 +132,6 @@ public class ConsumerGroupRetryServiceIntegrationTest extends BaseIntegrationTes
 
     @Test
     public void testRetryResetsFailedToPending(VertxTestContext testContext) {
-        logger.info("=== TEST: testRetryResetsFailedToPending STARTED ===");
 
         String topic = "test-retry-reset-" + UUID.randomUUID().toString().substring(0, 8);
         String groupName = "group1";
@@ -146,7 +143,7 @@ public class ConsumerGroupRetryServiceIntegrationTest extends BaseIntegrationTes
                     tracker.markFailed(messageId, groupName, topic, "transient error")
                         .compose(v -> retryService.retryFailedMessages())
                         .compose(retriedCount -> {
-                            assertTrue(retriedCount >= 1, "Should have retried at least 1 message");
+                            assertEquals(1, retriedCount, "Should have retried at least 1 message");
                             return getTrackingRowStatus(messageId, groupName);
                         }))
                 .onComplete(testContext.succeeding(status -> testContext.verify(() -> {
@@ -157,12 +154,10 @@ public class ConsumerGroupRetryServiceIntegrationTest extends BaseIntegrationTes
                     testContext.completeNow();
                 })));
 
-        logger.info("=== TEST: testRetryResetsFailedToPending COMPLETED ===");
     }
 
     @Test
     public void testRetryDoesNotResetWhenRetryCountExhausted(VertxTestContext testContext) {
-        logger.info("=== TEST: testRetryDoesNotResetWhenRetryCountExhausted STARTED ===");
 
         String topic = "test-retry-exhausted-" + UUID.randomUUID().toString().substring(0, 8);
         String groupName = "group1";
@@ -195,12 +190,10 @@ public class ConsumerGroupRetryServiceIntegrationTest extends BaseIntegrationTes
                     testContext.completeNow();
                 })));
 
-        logger.info("=== TEST: testRetryDoesNotResetWhenRetryCountExhausted COMPLETED ===");
     }
 
     @Test
     public void testRetryReturnsZeroWhenNoFailures(VertxTestContext testContext) {
-        logger.info("=== TEST: testRetryReturnsZeroWhenNoFailures STARTED ===");
 
         String topic = "test-retry-nofail-" + UUID.randomUUID().toString().substring(0, 8);
         String groupName = "group1";
@@ -212,18 +205,14 @@ public class ConsumerGroupRetryServiceIntegrationTest extends BaseIntegrationTes
                     tracker.markCompleted(messageId, groupName, topic)
                         .compose(v -> retryService.retryFailedMessages()))
                 .onComplete(testContext.succeeding(retriedCount -> testContext.verify(() -> {
-                    // No FAILED rows from this test; count may include stale data
-                    // The key assertion is that we get here without error
-                    logger.info("Retry returned count: {}", retriedCount);
+                    assertEquals(0, retriedCount);
                     testContext.completeNow();
                 })));
 
-        logger.info("=== TEST: testRetryReturnsZeroWhenNoFailures COMPLETED ===");
     }
 
     @Test
     public void testRetryDoesNotTouchCompletedMessages(VertxTestContext testContext) {
-        logger.info("=== TEST: testRetryDoesNotTouchCompletedMessages STARTED ===");
 
         String topic = "test-retry-completed-" + UUID.randomUUID().toString().substring(0, 8);
         String group1 = "group1";
@@ -245,7 +234,7 @@ public class ConsumerGroupRetryServiceIntegrationTest extends BaseIntegrationTes
                         .compose(v -> tracker.markFailed(messageId, group2, topic, "transient error"))
                         .compose(v -> retryService.retryFailedMessages())
                         .compose(retriedCount -> {
-                            assertTrue(retriedCount >= 1, "Should retry at least group2");
+                            assertEquals(1, retriedCount, "Should retry at least group2");
                             return getTrackingRowStatus(messageId, group1)
                                     .compose(g1Status -> getTrackingRowStatus(messageId, group2)
                                             .map(g2Status -> new JsonObject()
@@ -262,12 +251,10 @@ public class ConsumerGroupRetryServiceIntegrationTest extends BaseIntegrationTes
                     testContext.completeNow();
                 })));
 
-        logger.info("=== TEST: testRetryDoesNotTouchCompletedMessages COMPLETED ===");
     }
 
     @Test
     public void testRetryPreservesRetryCount(VertxTestContext testContext) {
-        logger.info("=== TEST: testRetryPreservesRetryCount STARTED ===");
 
         String topic = "test-retry-count-preserved-" + UUID.randomUUID().toString().substring(0, 8);
         String groupName = "group1";
@@ -280,7 +267,7 @@ public class ConsumerGroupRetryServiceIntegrationTest extends BaseIntegrationTes
                         .compose(v -> tracker.markFailed(messageId, groupName, topic, "error 2"))
                         .compose(v -> retryService.retryFailedMessages())
                         .compose(retriedCount -> {
-                            assertTrue(retriedCount >= 1, "Should have retried");
+                            assertEquals(1, retriedCount, "Should have retried");
                             return getTrackingRowStatus(messageId, groupName);
                         }))
                 .onComplete(testContext.succeeding(status -> testContext.verify(() -> {
@@ -291,7 +278,6 @@ public class ConsumerGroupRetryServiceIntegrationTest extends BaseIntegrationTes
                     testContext.completeNow();
                 })));
 
-        logger.info("=== TEST: testRetryPreservesRetryCount COMPLETED ===");
     }
 
     // ========================================================================
@@ -300,7 +286,6 @@ public class ConsumerGroupRetryServiceIntegrationTest extends BaseIntegrationTes
 
     @Test
     public void testMoveExhaustedToDlq(VertxTestContext testContext) {
-        logger.info("=== TEST: testMoveExhaustedToDlq STARTED ===");
 
         String topic = "test-dlq-move-" + UUID.randomUUID().toString().substring(0, 8);
         String groupName = "group1";
@@ -314,7 +299,7 @@ public class ConsumerGroupRetryServiceIntegrationTest extends BaseIntegrationTes
                         .compose(v -> tracker.markFailed(messageId, groupName, topic, "final error"))
                         .compose(v -> retryService.moveExhaustedToDlq())
                         .compose(dlqCount -> {
-                            assertTrue(dlqCount >= 1, "Should move at least 1 message to DLQ");
+                            assertEquals(1, dlqCount, "Should move at least 1 message to DLQ");
                             return getTrackingRowStatus(messageId, groupName)
                                     .compose(trackingStatus -> getDlqEntryForTopic(topic)
                                             .map(dlqEntry -> new JsonObject()
@@ -337,12 +322,10 @@ public class ConsumerGroupRetryServiceIntegrationTest extends BaseIntegrationTes
                     testContext.completeNow();
                 })));
 
-        logger.info("=== TEST: testMoveExhaustedToDlq COMPLETED ===");
     }
 
     @Test
     public void testDlqDoesNotMoveRetryEligible(VertxTestContext testContext) {
-        logger.info("=== TEST: testDlqDoesNotMoveRetryEligible STARTED ===");
 
         String topic = "test-dlq-noeligible-" + UUID.randomUUID().toString().substring(0, 8);
         String groupName = "group1";
@@ -358,12 +341,10 @@ public class ConsumerGroupRetryServiceIntegrationTest extends BaseIntegrationTes
                     testContext.completeNow();
                 })));
 
-        logger.info("=== TEST: testDlqDoesNotMoveRetryEligible COMPLETED ===");
     }
 
     @Test
     public void testDlqDoesNotMoveCompletedMessages(VertxTestContext testContext) {
-        logger.info("=== TEST: testDlqDoesNotMoveCompletedMessages STARTED ===");
 
         String topic = "test-dlq-completed-" + UUID.randomUUID().toString().substring(0, 8);
         String groupName = "group1";
@@ -378,12 +359,87 @@ public class ConsumerGroupRetryServiceIntegrationTest extends BaseIntegrationTes
                     testContext.completeNow();
                 })));
 
-        logger.info("=== TEST: testDlqDoesNotMoveCompletedMessages COMPLETED ===");
+    }
+
+    @Test
+    void exhaustedGroupCannotBlockOrClaimTheNextDelivery(VertxTestContext testContext) {
+        String topic = "retry-head-" + UUID.randomUUID();
+        String group = "group1";
+        ConsumerGroupFetcher fetcher = new ConsumerGroupFetcher(connectionManager, "peegeeq-main");
+        createTopicAndSubscribe(topic, group)
+                .compose(v -> insertMessageWithMaxRetries(topic, new JsonObject().put("n", 1), 1))
+                .compose(id -> tracker.markFailed(id, group, topic, "initial")
+                        .compose(v -> tracker.markFailed(id, group, topic, "final")))
+                .compose(v -> insertMessageWithMaxRetries(topic, new JsonObject().put("n", 2), 1))
+                .compose(next -> fetcher.fetchMessages(topic, group, 1).map(messages -> {
+                    assertEquals(1, messages.size());
+                    assertEquals(next, messages.get(0).getId());
+                    return next;
+                }))
+                .compose(next -> retryService.moveExhaustedToDlq())
+                .onComplete(testContext.succeeding(count -> testContext.verify(() -> {
+                    assertEquals(1, count);
+                    testContext.completeNow();
+                })));
+    }
+
+    @Test
+    void concurrentScansMoveAnExhaustedGroupExactlyOnce(VertxTestContext testContext) {
+        Pool secondPool = connectionManager.getOrCreateReactivePool("retry-peer", connectionConfig,
+                new PgPoolConfig.Builder().maxSize(1).shared(false).build());
+        var peer = new ConsumerGroupRetryService(connectionManager,
+                new DeadLetterQueueManager(secondPool, new ObjectMapper()), "retry-peer");
+        String topic = "retry-race-" + UUID.randomUUID();
+        String group = "group1";
+        createTopicAndSubscribe(topic, group)
+                .compose(v -> insertMessageWithMaxRetries(topic, new JsonObject().put("n", 1), 1))
+                .compose(id -> tracker.markFailed(id, group, topic, "initial")
+                        .compose(v -> tracker.markFailed(id, group, topic, "final"))
+                        .compose(v -> Future.join(retryService.moveExhaustedToDlq(), peer.moveExhaustedToDlq()))
+                        .compose(scans -> {
+                            assertEquals(1, scans.<Integer>resultAt(0) + scans.<Integer>resultAt(1));
+                            return getTrackingRowStatus(id, group);
+                        }))
+                .compose(status -> {
+                    assertEquals("DEAD_LETTER", status.getString("status"));
+                    return connectionManager.withConnection("peegeeq-main", conn ->
+                            conn.preparedQuery("SELECT COUNT(*) FROM dead_letter_queue WHERE topic = $1")
+                                    .execute(Tuple.of(topic)));
+                })
+                .onComplete(testContext.succeeding(rows -> testContext.verify(() -> {
+                    assertEquals(1L, rows.iterator().next().getLong(0));
+                    testContext.completeNow();
+                })));
+    }
+
+    @Test
+    void rejectedDeadLetterInsertPreservesTheFailedGroup(VertxTestContext testContext) {
+        String topic = "retry-rollback-" + UUID.randomUUID();
+        String group = "group1";
+        createTopicAndSubscribe(topic, group)
+                .compose(v -> insertMessageWithMaxRetries(topic, new JsonObject().put("n", 1), 1))
+                .compose(id -> tracker.markFailed(id, group, topic, "initial")
+                        .compose(v -> tracker.markFailed(id, group, topic, "final"))
+                        .compose(v -> connectionManager.withTransaction("peegeeq-main", conn ->
+                                conn.preparedQuery("UPDATE outbox SET created_at = NULL WHERE id = $1")
+                                        .execute(Tuple.of(id))))
+                        .compose(v -> retryService.moveExhaustedToDlq().transform(result -> {
+                            assertTrue(result.failed());
+                            assertEquals("23502", assertInstanceOf(PgException.class, result.cause()).getSqlState());
+                            return getTrackingRowStatus(id, group);
+                        })))
+                .compose(status -> {
+                    assertEquals("FAILED", status.getString("status"));
+                    return getDlqEntryForTopic(topic);
+                })
+                .onComplete(testContext.succeeding(entry -> testContext.verify(() -> {
+                    assertNull(entry);
+                    testContext.completeNow();
+                })));
     }
 
     @Test
     public void testDlqDoesNotMoveSameMessageTwice(VertxTestContext testContext) {
-        logger.info("=== TEST: testDlqDoesNotMoveSameMessageTwice STARTED ===");
 
         String topic = "test-dlq-idempotent-" + UUID.randomUUID().toString().substring(0, 8);
         String groupName = "group1";
@@ -398,7 +454,7 @@ public class ConsumerGroupRetryServiceIntegrationTest extends BaseIntegrationTes
                         // First DLQ pass
                         .compose(v -> retryService.moveExhaustedToDlq())
                         .compose(firstDlqCount -> {
-                            assertTrue(firstDlqCount >= 1, "First pass should move at least 1");
+                            assertEquals(1, firstDlqCount, "First pass should move at least 1");
                             // Second DLQ pass already DEAD_LETTER, should not be picked up
                             return retryService.moveExhaustedToDlq();
                         }))
@@ -408,7 +464,6 @@ public class ConsumerGroupRetryServiceIntegrationTest extends BaseIntegrationTes
                     testContext.completeNow();
                 })));
 
-        logger.info("=== TEST: testDlqDoesNotMoveSameMessageTwice COMPLETED ===");
     }
 
     // ========================================================================
@@ -417,7 +472,6 @@ public class ConsumerGroupRetryServiceIntegrationTest extends BaseIntegrationTes
 
     @Test
     public void testProcessFailedMessagesRetryAndDlqTogether(VertxTestContext testContext) {
-        logger.info("=== TEST: testProcessFailedMessagesRetryAndDlqTogether STARTED ===");
 
         String topic = "test-combined-" + UUID.randomUUID().toString().substring(0, 8);
         String retryGroup = "retry-group";
@@ -443,8 +497,8 @@ public class ConsumerGroupRetryServiceIntegrationTest extends BaseIntegrationTes
                         .compose(v -> tracker.markFailed(messageId, dlqGroup, topic, "fail 4"))
                         .compose(v -> retryService.processFailedMessages())
                         .compose(result -> {
-                            assertTrue(result.retriedCount() >= 1, "retryGroup should be retried");
-                            assertTrue(result.dlqCount() >= 1, "dlqGroup should go to DLQ");
+                            assertEquals(1, result.retriedCount(), "retryGroup should be retried");
+                            assertEquals(1, result.dlqCount(), "dlqGroup should go to DLQ");
                             return getTrackingRowStatus(messageId, retryGroup)
                                     .compose(retryStatus -> getTrackingRowStatus(messageId, dlqGroup)
                                             .map(dlqStatus -> new JsonObject()
@@ -459,22 +513,18 @@ public class ConsumerGroupRetryServiceIntegrationTest extends BaseIntegrationTes
                     testContext.completeNow();
                 })));
 
-        logger.info("=== TEST: testProcessFailedMessagesRetryAndDlqTogether COMPLETED ===");
     }
 
     @Test
     public void testProcessFailedMessagesWithNoFailures(VertxTestContext testContext) {
-        logger.info("=== TEST: testProcessFailedMessagesWithNoFailures STARTED ===");
 
         retryService.processFailedMessages()
                 .onComplete(testContext.succeeding(result -> testContext.verify(() -> {
-                    // Counts may include leftover data; verify no errors
-                    logger.info("processFailedMessages with clean DB: retried={}, dlq={}",
-                            result.retriedCount(), result.dlqCount());
+                    assertEquals(0, result.retriedCount());
+                    assertEquals(0, result.dlqCount());
                     testContext.completeNow();
                 })));
 
-        logger.info("=== TEST: testProcessFailedMessagesWithNoFailures COMPLETED ===");
     }
 
     // ========================================================================
@@ -483,7 +533,6 @@ public class ConsumerGroupRetryServiceIntegrationTest extends BaseIntegrationTes
 
     @Test
     public void testMaxRetriesOfOneGoesDirectlyToDlq(VertxTestContext testContext) {
-        logger.info("=== TEST: testMaxRetriesOfOneGoesDirectlyToDlq STARTED ===");
 
         String topic = "test-maxretries-one-" + UUID.randomUUID().toString().substring(0, 8);
         String groupName = "group1";
@@ -500,7 +549,7 @@ public class ConsumerGroupRetryServiceIntegrationTest extends BaseIntegrationTes
                             // retryGroup: retry_count=0 < max_retries=1: retriable... but wait
                             // Actually retry_count=1 = max_retries=1: exhausted!
                             // Both should go to DLQ
-                            assertTrue(result.dlqCount() >= 1,
+                            assertEquals(1, result.dlqCount(),
                                     "Should move to DLQ");
                             return getTrackingRowStatus(messageId, groupName);
                         }))
@@ -509,12 +558,10 @@ public class ConsumerGroupRetryServiceIntegrationTest extends BaseIntegrationTes
                     testContext.completeNow();
                 })));
 
-        logger.info("=== TEST: testMaxRetriesOfOneGoesDirectlyToDlq COMPLETED ===");
     }
 
     @Test
     public void testMultipleGroupsOnSameMessageMixedOutcomes(VertxTestContext testContext) {
-        logger.info("=== TEST: testMultipleGroupsOnSameMessageMixedOutcomes STARTED ===");
 
         String topic = "test-multi-group-mixed-" + UUID.randomUUID().toString().substring(0, 8);
         String completedGroup = "completed-group";
@@ -544,8 +591,8 @@ public class ConsumerGroupRetryServiceIntegrationTest extends BaseIntegrationTes
                         .compose(v -> tracker.markFailed(messageId, dlqGroup, topic, "dlq 4"))
                         .compose(v -> retryService.processFailedMessages())
                         .compose(result -> {
-                            assertTrue(result.retriedCount() >= 1, "retryGroup should be retried");
-                            assertTrue(result.dlqCount() >= 1, "dlqGroup should go to DLQ");
+                            assertEquals(1, result.retriedCount(), "retryGroup should be retried");
+                            assertEquals(1, result.dlqCount(), "dlqGroup should go to DLQ");
                             return getTrackingRowStatus(messageId, completedGroup)
                                     .compose(cs -> getTrackingRowStatus(messageId, retryGroup)
                                     .compose(rs -> getTrackingRowStatus(messageId, dlqGroup)
@@ -561,12 +608,10 @@ public class ConsumerGroupRetryServiceIntegrationTest extends BaseIntegrationTes
                     testContext.completeNow();
                 })));
 
-        logger.info("=== TEST: testMultipleGroupsOnSameMessageMixedOutcomes COMPLETED ===");
     }
 
     @Test
     public void testDlqEntryContainsOriginalMessageData(VertxTestContext testContext) {
-        logger.info("=== TEST: testDlqEntryContainsOriginalMessageData STARTED ===");
 
         String topic = "test-dlq-data-" + UUID.randomUUID().toString().substring(0, 8);
         String groupName = "group1";
@@ -591,12 +636,11 @@ public class ConsumerGroupRetryServiceIntegrationTest extends BaseIntegrationTes
                     assertEquals(correlationId, dlq.getString("correlation_id"));
                     assertEquals(messageGroup, dlq.getString("message_group"));
                     assertTrue(dlq.getString("failure_reason").contains("final error"));
-                    assertTrue(dlq.getInteger("retry_count") >= 2,
+                    assertEquals(2, dlq.getInteger("retry_count"),
                             "DLQ retry_count should reflect exhausted retries");
                     testContext.completeNow();
                 })));
 
-        logger.info("=== TEST: testDlqEntryContainsOriginalMessageData COMPLETED ===");
     }
 
     // ========================================================================
@@ -615,7 +659,7 @@ public class ConsumerGroupRetryServiceIntegrationTest extends BaseIntegrationTes
     }
 
     private Future<Long> insertMessageWithMaxRetries(String topic, JsonObject payload, int maxRetries) {
-        return connectionManager.withConnection("peegeeq-main", connection -> {
+        return connectionManager.withTransaction("peegeeq-main", connection -> {
             String sql = """
                 INSERT INTO outbox (topic, payload, created_at, status, max_retries)
                 VALUES ($1, $2::jsonb, $3, 'PENDING', $4)
@@ -629,7 +673,7 @@ public class ConsumerGroupRetryServiceIntegrationTest extends BaseIntegrationTes
 
     private Future<Long> insertMessageWithDetails(String topic, JsonObject payload, int maxRetries,
                                                    String correlationId, String messageGroup) {
-        return connectionManager.withConnection("peegeeq-main", connection -> {
+        return connectionManager.withTransaction("peegeeq-main", connection -> {
             String sql = """
                 INSERT INTO outbox (topic, payload, created_at, status, max_retries, correlation_id, message_group)
                 VALUES ($1, $2::jsonb, $3, 'PENDING', $4, $5, $6)
@@ -686,13 +730,5 @@ public class ConsumerGroupRetryServiceIntegrationTest extends BaseIntegrationTes
                                 .put("message_group", row.getString("message_group"));
                     });
         });
-    }
-
-    private Future<Void> cleanupTestData() {
-        return reactivePool.<Void>withConnection(connection ->
-            connection.preparedQuery("DELETE FROM outbox_consumer_groups").execute()
-                .compose(v -> connection.preparedQuery("DELETE FROM dead_letter_queue").execute())
-                .mapEmpty()
-        );
     }
 }

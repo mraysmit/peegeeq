@@ -138,21 +138,7 @@ public class PgConnectionProvider implements dev.mars.peegeeq.api.database.Conne
             return Future.succeededFuture(false);
         }
 
-        // Use reactive connection to test health
-        return getConnection(clientId)
-            .compose(connection -> {
-                // Simple health check query
-                return connection.query("SELECT 1").execute()
-                    .map(rowSet -> true)
-                    .eventually(connection::close); // Always close the connection
-            })
-            .transform(ar -> {
-                if (ar.failed()) {
-                    logger.warn("Health check failed for client: {}: {}", clientId, ar.cause().getMessage());
-                    return Future.succeededFuture(false);
-                }
-                return Future.succeededFuture(ar.result());
-            });
+        return connectionManager.checkHealth(clientId);
     }
 
 

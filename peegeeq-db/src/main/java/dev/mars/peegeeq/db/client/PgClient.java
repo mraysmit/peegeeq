@@ -17,6 +17,10 @@ package dev.mars.peegeeq.db.client;
  */
 
 
+import dev.mars.peegeeq.api.lifecycle.CloseSteps;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import java.util.Objects;
 import dev.mars.peegeeq.db.connection.PgConnectionManager;
 import io.vertx.core.Future;
 import io.vertx.sqlclient.Pool;
@@ -34,6 +38,7 @@ import io.vertx.sqlclient.SqlConnection;
  * @version 1.0
  */
 public class PgClient implements AutoCloseable {
+    private static final Logger logger = LoggerFactory.getLogger(PgClient.class);
     private final String clientId;
     private final PgConnectionManager connectionManager;
     
@@ -89,11 +94,7 @@ public class PgClient implements AutoCloseable {
      * @return A Future that completes when the operation is done
      */
     public Future<Void> withReactiveConnection(ReactiveConnectionConsumer connectionConsumer) {
-        return getReactiveConnection()
-            .compose(connection -> {
-                return connectionConsumer.accept(connection)
-                    .eventually(connection::close);
-            });
+        return withReactiveConnectionResult(connectionConsumer::accept);
     }
 
     /**
@@ -104,11 +105,13 @@ public class PgClient implements AutoCloseable {
      * @return A Future that completes with the result of the function
      */
     public <T> Future<T> withReactiveConnectionResult(ReactiveConnectionFunction<T> connectionFunction) {
-        return getReactiveConnection()
-            .compose(connection -> {
-                return connectionFunction.apply(connection)
-                    .eventually(connection::close);
-            });
+        return getReactiveConnection().compose(connection -> {
+            Future<T> work = Future.succeededFuture().compose(ignored ->
+                    Objects.requireNonNull(connectionFunction.apply(connection), "Callback returned no Future"));
+            return CloseSteps.after(work, logger)
+                    .then("release borrowed connection", connection::close)
+                    .result().compose(ignored -> work);
+        });
     }
 
     @Override

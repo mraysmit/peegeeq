@@ -27,7 +27,7 @@ class ConnectionPoolConfigTest {
     void testDefaultConstructor() {
         ConnectionPoolConfig config = new ConnectionPoolConfig();
         
-        assertEquals(2, config.getMinSize());
+        assertEquals(0, config.getMinSize());
         assertEquals(10, config.getMaxSize());
         assertEquals(Duration.ofMinutes(30), config.getMaxLifetime());
         assertEquals(Duration.ofSeconds(30), config.getConnectionTimeout());

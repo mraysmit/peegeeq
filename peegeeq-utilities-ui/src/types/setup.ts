@@ -35,10 +35,9 @@ export interface SetupSummary {
   status: string
 }
 
-export const DEFAULT_DATABASE_CONFIG: Omit<DatabaseConfig, 'databaseName' | 'password'> = {
+export const DEFAULT_DATABASE_CONFIG: Omit<DatabaseConfig, 'databaseName' | 'username' | 'password'> = {
   host: 'localhost',
   port: 5432,
-  username: 'peegeeq',
   schema: 'public',
   sslEnabled: false,
   templateDatabase: 'template0',

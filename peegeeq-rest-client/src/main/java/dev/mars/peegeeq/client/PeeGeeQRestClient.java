@@ -1289,11 +1289,16 @@ public class PeeGeeQRestClient implements PeeGeeQClient {
     }
 
     private Future<HttpResponse<Buffer>> executeRequest(HttpMethod method, String path, Object body) {
+        // A lost response leaves the commit outcome unknown. No write endpoint guarantees replay safety.
+        if (method != HttpMethod.GET) {
+            return executeRequestOnce(method, path, body);
+        }
         return executeWithRetry(() -> executeRequestOnce(method, path, body), 0);
     }
 
     private Future<HttpResponse<Buffer>> executeRequestOnce(HttpMethod method, String path, Object body) {
         HttpRequest<Buffer> request = webClient.request(method, path)
+            .followRedirects(method == HttpMethod.GET)
             .timeout(config.getTimeout().toMillis())
             .putHeader("Content-Type", "application/json")
             .putHeader("Accept", "application/json");
@@ -1375,7 +1380,8 @@ public class PeeGeeQRestClient implements PeeGeeQClient {
             JsonObject errorJson = response.bodyAsJsonObject();
             errorMessage = errorJson.getString("message", errorJson.getString("error", "Unknown error"));
             errorCode = errorJson.getString("error");
-        } catch (Exception ignored) {
+        } catch (Exception malformed) {
+            logger.debug("Non-JSON error response for {}", path, malformed);
             if (response.bodyAsString() != null) {
                 errorMessage = response.bodyAsString();
             }

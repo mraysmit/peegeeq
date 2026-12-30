@@ -5,17 +5,9 @@ import dev.mars.peegeeq.api.tracing.TraceContextUtil;
 import dev.mars.peegeeq.db.connection.PgConnectionManager;
 import dev.mars.peegeeq.db.deadletter.DeadLetterQueueManager;
 import io.vertx.core.Future;
-import io.vertx.core.json.JsonObject;
-import io.vertx.sqlclient.Row;
-import io.vertx.sqlclient.RowSet;
-import io.vertx.sqlclient.Tuple;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.time.Instant;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -86,7 +78,7 @@ public class ConsumerGroupRetryService {
               AND ocg.retry_count < o.max_retries
             """;
 
-        return connectionManager.withConnection(serviceId, connection ->
+        return connectionManager.withTransaction(serviceId, connection ->
             connection.preparedQuery(sql).execute()
                 .map(rows -> {
                     int count = rows.rowCount();
@@ -106,12 +98,7 @@ public class ConsumerGroupRetryService {
      * Scans for FAILED consumer group tracking rows that have exhausted their
      * retry budget and moves them to the dead letter queue.
      *
-     * <p>For each exhausted row:</p>
-     * <ol>
-     *   <li>Reads the original message data from the outbox table</li>
-     *   <li>Inserts a record into the dead_letter_queue table</li>
-     *   <li>Updates the tracking row status to DEAD_LETTER</li>
-     * </ol>
+     * The tracking update and dead-letter insert commit together on one connection.
      *
      * @return Future containing the number of rows moved to DLQ
      */
@@ -121,42 +108,12 @@ public class ConsumerGroupRetryService {
             logger.debug("Starting DLQ scan for exhausted consumer group messages");
         }
 
-        String selectSql = """
-            SELECT ocg.message_id, ocg.group_name, ocg.retry_count, ocg.error_message,
-                   o.topic, o.payload, o.created_at, o.headers, o.correlation_id, o.message_group
-            FROM outbox_consumer_groups ocg
-            JOIN outbox o ON o.id = ocg.message_id
-            WHERE ocg.status = 'FAILED'
-              AND ocg.retry_count >= o.max_retries
-            """;
-
-        return connectionManager.withConnection(serviceId, connection ->
-            connection.preparedQuery(selectSql).execute()
-                .compose(rows -> {
-                    List<Row> exhaustedRows = new ArrayList<>();
-                    rows.forEach(exhaustedRows::add);
-
-                    if (exhaustedRows.isEmpty()) {
-                        try (var innerScope = TraceContextUtil.mdcScope(trace)) {
-                            logger.debug("No exhausted consumer group messages to move to DLQ");
-                        }
-                        return Future.succeededFuture(0);
+        return connectionManager.withTransaction(serviceId, deadLetterQueueManager::moveExhaustedConsumerGroups)
+                .onSuccess(count -> {
+                    try (var scope = TraceContextUtil.mdcScope(trace)) {
+                        logger.debug("Moved {} exhausted consumer groups to the dead letter queue", count);
                     }
-
-                    try (var innerScope = TraceContextUtil.mdcScope(trace)) {
-                        logger.info("Found {} exhausted consumer group messages to move to DLQ",
-                                exhaustedRows.size());
-                    }
-
-                    // Process each exhausted row sequentially
-                    Future<Void> chain = Future.succeededFuture();
-                    for (Row row : exhaustedRows) {
-                        chain = chain.compose(v -> moveSingleToDlq(row, trace));
-                    }
-
-                    return chain.map(exhaustedRows.size());
-                })
-        );
+                });
     }
 
     /**
@@ -179,60 +136,5 @@ public class ConsumerGroupRetryService {
                             }
                             return new RetryResult(retriedCount, dlqCount);
                         }));
-    }
-
-    private Future<Void> moveSingleToDlq(Row row, TraceCtx trace) {
-        long messageId = row.getLong("message_id");
-        String groupName = row.getString("group_name");
-        int retryCount = row.getInteger("retry_count");
-        String errorMessage = row.getString("error_message");
-        String topic = row.getString("topic");
-        Object payload = row.getJson("payload");
-        Instant createdAt = row.getOffsetDateTime("created_at").toInstant();
-        String correlationId = row.getString("correlation_id");
-        String messageGroup = row.getString("message_group");
-
-        // Extract headers from JSONB
-        Map<String, String> headers = null;
-        JsonObject headersJson = row.getJsonObject("headers");
-        if (headersJson != null && !headersJson.isEmpty()) {
-            headers = headersJson.getMap().entrySet().stream()
-                    .collect(java.util.stream.Collectors.toMap(
-                            Map.Entry::getKey,
-                            e -> String.valueOf(e.getValue())));
-        }
-
-        String failureReason = String.format(
-                "Consumer group '%s' exhausted %d retries for message %d: %s",
-                groupName, retryCount, messageId,
-                errorMessage != null ? errorMessage : "unknown error");
-
-        try (var scope = TraceContextUtil.mdcScope(trace)) {
-            logger.info("Moving message {} for group '{}' to DLQ after {} retries: {}",
-                    messageId, groupName, retryCount, failureReason);
-        }
-
-        return deadLetterQueueManager.moveToDeadLetterQueue(
-                "outbox_consumer_groups", messageId, topic, payload, createdAt,
-                failureReason, retryCount, headers, correlationId, messageGroup)
-            .compose(v -> {
-                // Mark the tracking row as DEAD_LETTER
-                String updateSql = """
-                    UPDATE outbox_consumer_groups
-                    SET status = 'DEAD_LETTER'
-                    WHERE message_id = $1 AND group_name = $2
-                    """;
-
-                return connectionManager.withConnection(serviceId, connection ->
-                    connection.preparedQuery(updateSql)
-                        .execute(Tuple.of(messageId, groupName))
-                        .map(result -> {
-                            try (var scope = TraceContextUtil.mdcScope(trace)) {
-                                logger.debug("Marked message {} group '{}' as DEAD_LETTER", messageId, groupName);
-                            }
-                            return (Void) null;
-                        })
-                );
-            });
     }
 }

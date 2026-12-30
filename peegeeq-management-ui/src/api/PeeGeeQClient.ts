@@ -4,7 +4,6 @@
  */
 
 import {
-    API_BASE_URL,
     SETUP_ENDPOINTS,
     DEAD_LETTER_ENDPOINTS,
     SUBSCRIPTION_ENDPOINTS,
@@ -19,6 +18,8 @@ import { getVersionedApiUrl } from '../services/configService';
 import type {
     DatabaseSetupRequest,
     DatabaseSetupResult,
+    SetupDetails,
+    SetupListResponse,
     DeadLetterMessageInfo,
     DeadLetterStatsInfo,
     DeadLetterListResponse,
@@ -67,7 +68,7 @@ export interface PeeGeeQClientConfig {
 }
 
 const DEFAULT_CONFIG: Required<PeeGeeQClientConfig> = {
-    baseUrl: API_BASE_URL,
+    baseUrl: '',
     timeout: 30000,
     retryAttempts: 3,
     retryDelayMs: 1000,
@@ -122,7 +123,7 @@ export class PeeGeeQClient {
         body?: unknown,
         queryParams?: Record<string, string | number | boolean | undefined>
     ): Promise<T> {
-        const urlString = getVersionedApiUrl(path);
+        const urlString = getVersionedApiUrl(path, this.config.baseUrl);
         const url = new URL(urlString);
 
         if (queryParams) {
@@ -137,14 +138,16 @@ export class PeeGeeQClient {
         const timeoutId = setTimeout(() => controller.abort(), this.config.timeout);
 
         try {
-            const response = await this.executeWithRetry(async () => {
+            const send = () => {
                 return fetch(url.toString(), {
                     method,
+                    redirect: method === 'GET' ? 'follow' : 'manual',
                     headers: this.config.headers,
                     body: body ? JSON.stringify(body) : undefined,
                     signal: controller.signal,
                 });
-            });
+            };
+            const response = method === 'GET' ? await this.executeWithRetry(send) : await send();
 
             clearTimeout(timeoutId);
 
@@ -187,7 +190,7 @@ export class PeeGeeQClient {
                     return response;
                 }
                 // Retry on server errors (5xx)
-                if (response.status >= 500) {
+                if (response.status >= 500 && attempt + 1 < this.config.retryAttempts) {
                     lastError = new Error(`Server error: ${response.status}`);
                     await this.delay(this.config.retryDelayMs * Math.pow(2, attempt));
                     continue;
@@ -216,12 +219,12 @@ export class PeeGeeQClient {
         return this.request<DatabaseSetupResult>('POST', SETUP_ENDPOINTS.CREATE, request);
     }
 
-    async listSetups(): Promise<DatabaseSetupResult[]> {
-        return this.request<DatabaseSetupResult[]>('GET', SETUP_ENDPOINTS.LIST);
+    async listSetups(): Promise<SetupListResponse> {
+        return this.request<SetupListResponse>('GET', SETUP_ENDPOINTS.LIST);
     }
 
-    async getSetup(setupId: string): Promise<DatabaseSetupResult> {
-        return this.request<DatabaseSetupResult>('GET', SETUP_ENDPOINTS.GET(setupId));
+    async getSetup(setupId: string): Promise<SetupDetails> {
+        return this.request<SetupDetails>('GET', SETUP_ENDPOINTS.GET(setupId));
     }
 
     async deleteSetup(setupId: string): Promise<void> {
@@ -256,7 +259,11 @@ export class PeeGeeQClient {
         setupId: string,
         options?: { page?: number; pageSize?: number; topic?: string }
     ): Promise<DeadLetterListResponse> {
-        return this.request<DeadLetterListResponse>('GET', DEAD_LETTER_ENDPOINTS.LIST(setupId), undefined, options);
+        return this.request<DeadLetterListResponse>('GET', DEAD_LETTER_ENDPOINTS.LIST(setupId), undefined, {
+            limit: options?.pageSize,
+            offset: options?.page === undefined ? undefined : (options.page - 1) * (options.pageSize ?? 50),
+            topic: options?.topic,
+        });
     }
 
     async getDeadLetter(setupId: string, messageId: number): Promise<DeadLetterMessageInfo> {
@@ -271,12 +278,12 @@ export class PeeGeeQClient {
         return this.request<void>('DELETE', DEAD_LETTER_ENDPOINTS.DELETE(setupId, messageId));
     }
 
-    async cleanupDeadLetters(setupId: string, olderThanDays?: number): Promise<{ deletedCount: number }> {
-        return this.request<{ deletedCount: number }>(
+    async cleanupDeadLetters(setupId: string, olderThanDays?: number): Promise<{ success: boolean; messagesDeleted: number; retentionDays: number }> {
+        return this.request<{ success: boolean; messagesDeleted: number; retentionDays: number }>(
             'POST',
             DEAD_LETTER_ENDPOINTS.CLEANUP(setupId),
             undefined,
-            olderThanDays ? { olderThanDays } : undefined
+            { retentionDays: olderThanDays }
         );
     }
 
@@ -296,12 +303,12 @@ export class PeeGeeQClient {
         return this.request<SubscriptionInfo>('GET', SUBSCRIPTION_ENDPOINTS.GET(setupId, topic, groupName));
     }
 
-    async pauseSubscription(setupId: string, topic: string, groupName: string): Promise<SubscriptionInfo> {
-        return this.request<SubscriptionInfo>('POST', SUBSCRIPTION_ENDPOINTS.PAUSE(setupId, topic, groupName));
+    async pauseSubscription(setupId: string, topic: string, groupName: string): Promise<{ success: boolean; topic: string; groupName: string; action: string }> {
+        return this.request<{ success: boolean; topic: string; groupName: string; action: string }>('POST', SUBSCRIPTION_ENDPOINTS.PAUSE(setupId, topic, groupName));
     }
 
-    async resumeSubscription(setupId: string, topic: string, groupName: string): Promise<SubscriptionInfo> {
-        return this.request<SubscriptionInfo>('POST', SUBSCRIPTION_ENDPOINTS.RESUME(setupId, topic, groupName));
+    async resumeSubscription(setupId: string, topic: string, groupName: string): Promise<{ success: boolean; topic: string; groupName: string; action: string }> {
+        return this.request<{ success: boolean; topic: string; groupName: string; action: string }>('POST', SUBSCRIPTION_ENDPOINTS.RESUME(setupId, topic, groupName));
     }
 
     async sendHeartbeat(setupId: string, topic: string, groupName: string): Promise<void> {
@@ -320,8 +327,8 @@ export class PeeGeeQClient {
         return this.request<OverallHealthInfo>('GET', HEALTH_ENDPOINTS.OVERALL(setupId));
     }
 
-    async getComponentsHealth(setupId: string): Promise<Record<string, HealthStatusInfo>> {
-        return this.request<Record<string, HealthStatusInfo>>('GET', HEALTH_ENDPOINTS.COMPONENTS(setupId));
+    async getComponentsHealth(setupId: string): Promise<HealthStatusInfo[]> {
+        return this.request<HealthStatusInfo[]>('GET', HEALTH_ENDPOINTS.COMPONENTS(setupId));
     }
 
     async getComponentHealth(setupId: string, componentName: string): Promise<HealthStatusInfo> {
@@ -333,11 +340,14 @@ export class PeeGeeQClient {
     // --------------------------------------------------------------------------
 
     async listEventStores(setupId: string): Promise<string[]> {
-        return this.request<string[]>('GET', EVENT_STORE_ENDPOINTS.LIST(setupId));
+        return (await this.listSetupEventStores(setupId)).eventStores;
     }
 
     async getEventStore(setupId: string, storeName: string): Promise<{ name: string; eventCount: number }> {
-        return this.request<{ name: string; eventCount: number }>('GET', EVENT_STORE_ENDPOINTS.GET(setupId, storeName));
+        const result = await this.request<{ stats: { totalEvents: number } }>(
+            'GET', EVENT_STORE_ENDPOINTS.STATS(setupId, storeName)
+        );
+        return { name: storeName, eventCount: result.stats.totalEvents };
     }
 
     async appendEvent<T>(
@@ -382,7 +392,10 @@ export class PeeGeeQClient {
     }
 
     async getEventVersions<T>(setupId: string, storeName: string, eventId: string): Promise<BiTemporalEvent<T>[]> {
-        return this.request<BiTemporalEvent<T>[]>('GET', EVENT_STORE_ENDPOINTS.VERSIONS(setupId, storeName, eventId));
+        const result = await this.request<{ versions: BiTemporalEvent<T>[] }>(
+            'GET', EVENT_STORE_ENDPOINTS.VERSIONS(setupId, storeName, eventId)
+        );
+        return result.versions;
     }
 
     async correctEvent<T>(
@@ -420,11 +433,14 @@ export class PeeGeeQClient {
     // --------------------------------------------------------------------------
 
     async listConsumerGroups(setupId: string, queueName: string): Promise<ConsumerGroupInfo[]> {
-        return this.request<ConsumerGroupInfo[]>('GET', CONSUMER_GROUP_ENDPOINTS.LIST(setupId, queueName));
+        const result = await this.request<{ groups: ConsumerGroupInfo[] }>(
+            'GET', CONSUMER_GROUP_ENDPOINTS.LIST(setupId, queueName)
+        );
+        return result.groups;
     }
 
-    async getConsumerGroup(setupId: string, queueName: string, groupName: string): Promise<ConsumerGroupInfo> {
-        return this.request<ConsumerGroupInfo>('GET', CONSUMER_GROUP_ENDPOINTS.GET(setupId, queueName, groupName));
+    async getConsumerGroup(setupId: string, queueName: string, groupName: string): Promise<ConsumerGroupInfo & { members: ConsumerGroupMemberInfo[] }> {
+        return this.request<ConsumerGroupInfo & { members: ConsumerGroupMemberInfo[] }>('GET', CONSUMER_GROUP_ENDPOINTS.GET(setupId, queueName, groupName));
     }
 
     async getConsumerGroupMembers(
@@ -432,14 +448,11 @@ export class PeeGeeQClient {
         queueName: string,
         groupName: string
     ): Promise<ConsumerGroupMemberInfo[]> {
-        return this.request<ConsumerGroupMemberInfo[]>(
-            'GET',
-            CONSUMER_GROUP_ENDPOINTS.MEMBERS(setupId, queueName, groupName)
-        );
+        return (await this.getConsumerGroup(setupId, queueName, groupName)).members;
     }
 
-    async getConsumerGroupStats(setupId: string, queueName: string, groupName: string): Promise<ConsumerGroupStats> {
-        return this.request<ConsumerGroupStats>('GET', CONSUMER_GROUP_ENDPOINTS.STATS(setupId, queueName, groupName));
+    async getConsumerGroupStats(setupId: string, queueName: string, groupName: string): Promise<ConsumerGroupStats | undefined> {
+        return (await this.getConsumerGroup(setupId, queueName, groupName)).stats;
     }
 
     // --------------------------------------------------------------------------
@@ -457,17 +470,12 @@ export class PeeGeeQClient {
     async getMessages<T>(
         setupId: string,
         queueName: string,
-        options?: { count?: number }
+        options?: { count?: number; offset?: number }
     ): Promise<QueueMessage<T>[]> {
-        return this.request<QueueMessage<T>[]>('GET', QUEUE_ENDPOINTS.MESSAGES(setupId, queueName), undefined, options);
-    }
-
-    async acknowledgeMessage(setupId: string, queueName: string, messageId: string): Promise<void> {
-        return this.request<void>('POST', QUEUE_ENDPOINTS.ACK(setupId, queueName, messageId));
-    }
-
-    async negativeAcknowledgeMessage(setupId: string, queueName: string, messageId: string): Promise<void> {
-        return this.request<void>('POST', QUEUE_ENDPOINTS.NACK(setupId, queueName, messageId));
+        const result = await this.request<{ messages: QueueMessage<T>[] }>(
+            'GET', QUEUE_ENDPOINTS.MESSAGES(setupId, queueName), undefined, options
+        );
+        return result.messages;
     }
 
     // --------------------------------------------------------------------------
@@ -506,19 +514,8 @@ export class PeeGeeQClient {
         return this.request<WebhookSubscriptionInfo>('POST', WEBHOOK_ENDPOINTS.CREATE(setupId, queueName), request);
     }
 
-    async listWebhookSubscriptions(setupId: string, queueName: string): Promise<WebhookSubscriptionInfo[]> {
-        return this.request<WebhookSubscriptionInfo[]>('GET', WEBHOOK_ENDPOINTS.LIST(setupId, queueName));
-    }
-
     async getWebhookSubscription(subscriptionId: string): Promise<WebhookSubscriptionInfo> {
         return this.request<WebhookSubscriptionInfo>('GET', WEBHOOK_ENDPOINTS.GET(subscriptionId));
-    }
-
-    async updateWebhookSubscription(
-        subscriptionId: string,
-        request: Partial<WebhookSubscriptionRequest>
-    ): Promise<WebhookSubscriptionInfo> {
-        return this.request<WebhookSubscriptionInfo>('PUT', WEBHOOK_ENDPOINTS.UPDATE(subscriptionId), request);
     }
 
     async deleteWebhookSubscription(subscriptionId: string): Promise<void> {
@@ -536,7 +533,7 @@ export class PeeGeeQClient {
     ): Promise<SubscriptionOptionsInfo> {
         return this.request<SubscriptionOptionsInfo>(
             'GET',
-            `${SUBSCRIPTION_ENDPOINTS.GET(setupId, topic, groupName)}/options`
+            SUBSCRIPTION_ENDPOINTS.OPTIONS(setupId, topic, groupName)
         );
     }
 
@@ -547,8 +544,8 @@ export class PeeGeeQClient {
         options: SubscriptionOptionsRequest
     ): Promise<SubscriptionOptionsInfo> {
         return this.request<SubscriptionOptionsInfo>(
-            'PUT',
-            `${SUBSCRIPTION_ENDPOINTS.GET(setupId, topic, groupName)}/options`,
+            'POST',
+            SUBSCRIPTION_ENDPOINTS.OPTIONS(setupId, topic, groupName),
             options
         );
     }
@@ -563,7 +560,7 @@ export class PeeGeeQClient {
         onEvent: (event: BiTemporalEvent<T>) => void,
         onError?: (error: Error) => void
     ): () => void {
-        const url = `${this.config.baseUrl}${EVENT_STORE_ENDPOINTS.STREAM(setupId, storeName)}`;
+        const url = getVersionedApiUrl(EVENT_STORE_ENDPOINTS.STREAM(setupId, storeName), this.config.baseUrl);
         const eventSource = new EventSource(url);
 
         eventSource.onmessage = (event) => {
@@ -571,7 +568,8 @@ export class PeeGeeQClient {
                 const data = JSON.parse(event.data) as BiTemporalEvent<T>;
                 onEvent(data);
             } catch (error) {
-                onError?.(error instanceof Error ? error : new Error(String(error)));
+                if (!onError) throw error;
+                onError(error instanceof Error ? error : new Error(String(error)));
             }
         };
 

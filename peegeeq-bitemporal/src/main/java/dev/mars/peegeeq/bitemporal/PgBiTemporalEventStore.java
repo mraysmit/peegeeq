@@ -44,7 +44,8 @@ import io.vertx.core.json.JsonObject;
 import io.vertx.pgclient.PgBuilder;
 import io.vertx.pgclient.PgConnectOptions;
 
-import io.vertx.sqlclient.Pool;
+import io.vertx.sqlclient.SqlConnection;
+import java.util.function.Function;
 import io.vertx.sqlclient.PoolOptions;
 import io.vertx.sqlclient.Row;
 import io.vertx.sqlclient.RowSet;
@@ -109,7 +110,7 @@ public class PgBiTemporalEventStore<T> implements EventStore<T> {
     private final boolean aggregateSummaryEnabled;
 
     // Pure Vert.x reactive infrastructure with caching
-    private volatile Pool reactivePool;
+
     private volatile SqlClient pipelinedClient; // Pipelined client for batched query dispatch
     private final ReactiveNotificationHandler<T> reactiveNotificationHandler;
 
@@ -186,7 +187,7 @@ public class PgBiTemporalEventStore<T> implements EventStore<T> {
         this.performanceMonitor = new SimplePerformanceMonitor();
 
         // Initialize pure Vert.x reactive infrastructure - pool will be created lazily
-        this.reactivePool = null; // Will be created on first use
+
         logger.debug("About to create ReactiveNotificationHandler");
 
         try {
@@ -390,10 +391,8 @@ public class PgBiTemporalEventStore<T> implements EventStore<T> {
                 RETURNING event_id, transaction_time
                 """.formatted(quotedTableName);
 
-        Pool pool = getOrCreateReactivePool();
-
-        // Execute on Vert.x context for consistency with other operations
-        return executeOnVertxContext(this.vertx, () -> pool.preparedQuery(sql).executeBatch(batchParams)
+        return executeOnVertxContext(this.vertx, () -> write(connection ->
+                connection.preparedQuery(sql).executeBatch(batchParams)
                 .map(rowSet -> {
                     List<BiTemporalEvent<T>> results = new ArrayList<>();
 
@@ -433,7 +432,7 @@ public class PgBiTemporalEventStore<T> implements EventStore<T> {
 
                     logger.debug("BITEMPORAL-BATCH: Successfully appended {} events in batch", results.size());
                     return results;
-                }));
+                })));
     }
 
     /**
@@ -475,7 +474,7 @@ public class PgBiTemporalEventStore<T> implements EventStore<T> {
 
     /**
      * Internal implementation for transactional append.
-     * This method starts its own transaction via Pool.withTransaction() it does
+     * This method starts its own transaction via the connection manager it does
      * not participate in any externally-started transaction. For genuine
      * transaction participation, callers must use
      * {@link #appendInTransaction(String, Object, Instant, io.vertx.sqlclient.SqlConnection)}.
@@ -520,7 +519,7 @@ public class PgBiTemporalEventStore<T> implements EventStore<T> {
 
             // Check if Event Bus distribution is enabled
             boolean useEventBusDistribution = peeGeeQManager.getConfiguration()
-                    .getBoolean("peegeeq.database.use.event.bus.distribution", false);
+                    .getBoolean("peegeeq.database.use.event.bus.distribution");
 
             if (useEventBusDistribution) {
                 // Use Event Bus to distribute database operations across multiple event loops
@@ -529,13 +528,8 @@ public class PgBiTemporalEventStore<T> implements EventStore<T> {
                         transactionTime);
             }
 
-            // Use cached reactive infrastructure
-            Pool pool = getOrCreateReactivePool();
-
-            // Own-transaction: starts a fresh transaction on the internal pool.
-            // This does NOT participate in any externally-started transaction.
             Future<BiTemporalEvent<T>> transactionFuture = executeOnVertxContext(this.vertx,
-                    () -> pool.withTransaction(client -> {
+                    () -> write(client -> {
                         String sql = """
                                 INSERT INTO %s
                                 (event_id, event_type, valid_time, transaction_time, payload, headers,
@@ -599,7 +593,7 @@ public class PgBiTemporalEventStore<T> implements EventStore<T> {
 
     /**
      * Pure Vert.x 5.x implementation of correction append using
-     * Pool.withTransaction().
+     * the connection manager.
      *
      * <p><b>Chain model:</b> Resolves the family root from any event ID in the lineage,
      * acquires an advisory lock on the root, finds the latest version, and inserts the
@@ -628,9 +622,7 @@ public class PgBiTemporalEventStore<T> implements EventStore<T> {
             // Application-assigned transaction time the DB stores this value as-is.
             OffsetDateTime transactionTime = OffsetDateTime.now();
 
-            // Use Pool.withTransaction for proper transaction management - following
-            // peegeeq-outbox patterns
-            return getOrCreateReactivePool().withTransaction(sqlConnection -> {
+            return write(sqlConnection -> {
                 // Step 1: Resolve the family root by walking ancestors from the supplied event ID.
                 // This also validates that originalEventId exists if the CTE returns no rows,
                 // the event doesn't exist.
@@ -1362,10 +1354,9 @@ public class PgBiTemporalEventStore<T> implements EventStore<T> {
     }
 
     /**
-     * VERIFY: diff the live aggregation against the summary rows. Both reads execute in one
-     * REPEATABLE READ transaction — the trigger commits atomically with its event insert, so a
-     * snapshot is internally consistent; separate READ COMMITTED reads would report false drift
-     * under concurrent writes.
+     * The full join compares both sides in one PostgreSQL statement snapshot.
+     * Event rows and trigger updates become visible together. The connection manager
+     * has already queried the transaction, so its isolation cannot be changed here.
      */
     private Future<EventStore.AggregateSummaryReconcileResult> verifyAggregateSummary() {
         String diffSql = """
@@ -1388,9 +1379,8 @@ public class PgBiTemporalEventStore<T> implements EventStore<T> {
                 FROM diff GROUP BY status
                 """.formatted(liveAggregatePairsSql(), quotedSummaryTableName());
 
-        return getOrCreateReactivePool().withTransaction(conn ->
-                conn.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").execute()
-                        .compose(v -> conn.query(diffSql).execute())
+        return write(conn ->
+                conn.query(diffSql).execute()
                         .map(rows -> {
                             long ok = 0, missing = 0, stale = 0, orphaned = 0;
                             List<String> samples = new ArrayList<>();
@@ -1444,7 +1434,7 @@ public class PgBiTemporalEventStore<T> implements EventStore<T> {
                 )
                 """.formatted(summary, quotedTableName);
 
-        return getOrCreateReactivePool().withTransaction(conn ->
+        return write(conn ->
                 conn.query("LOCK TABLE " + summary + " IN EXCLUSIVE MODE").execute()
                         .compose(v -> conn.query(upsertSql).execute())
                         .compose(upserted -> conn.query(deleteOrphansSql).execute()
@@ -1687,10 +1677,7 @@ public class PgBiTemporalEventStore<T> implements EventStore<T> {
         eventBusInstanceRegistry.computeIfPresent(eventBusInstanceKey,
             (key, existing) -> existing == this ? null : existing);
 
-        // Close resources in order: notification handler, reactive pool, pipelined client. Every
-        // step runs; a failure is logged at ERROR and the first one fails the returned Future
-        // (finding 6). Before, the pool and client steps used eventually(), which discards their
-        // failure, so a pool that failed to close was reported as a successful close.
+        // The manager owns write connections. Close only the store's own resources.
         dev.mars.peegeeq.api.lifecycle.CloseSteps steps =
                 dev.mars.peegeeq.api.lifecycle.CloseSteps.after(Future.succeededFuture(), logger);
 
@@ -1698,12 +1685,6 @@ public class PgBiTemporalEventStore<T> implements EventStore<T> {
             steps.then("reactive notification handler", reactiveNotificationHandler::stop);
         }
 
-        if (reactivePool != null) {
-            Pool poolRef = reactivePool;
-            reactivePool = null;
-            steps.then("reactive pool", () -> poolRef.close()
-                    .onSuccess(x -> logger.debug("Closed reactive pool")));
-        }
 
         if (pipelinedClient != null) {
             SqlClient clientRef = pipelinedClient;
@@ -1910,146 +1891,38 @@ public class PgBiTemporalEventStore<T> implements EventStore<T> {
         }
     }
 
-    /**
-     * Gets or creates a reactive pool for bi-temporal event store operations.
-     * This method provides thread-safe lazy initialization following peegeeq-outbox
-     * patterns.
-     *
-     * @return Vert.x Pool for reactive database operations
-     */
-    private Pool getOrCreateReactivePool() {
-        if (reactivePool != null) {
-            return reactivePool;
-        }
-
-        synchronized (this) {
-            if (reactivePool != null) {
-                return reactivePool;
-            }
-
-            try {
-                // Get connection configuration from PeeGeeQManager following peegeeq-outbox
-                // patterns
-                PgConnectOptions connectOptions = createConnectOptionsFromPeeGeeQManager();
-
-                // Enable command pipelining (default limit: 1024)
-                int pipeliningLimit = peeGeeQManager.getConfiguration()
-                        .getInt("peegeeq.database.pipelining.limit", 1024);
-                connectOptions.setPipeliningLimit(pipeliningLimit);
-
-                logger.info("Configured PostgreSQL pipelining limit: {}", pipeliningLimit);
-
-                // Configure pool options
-                PoolOptions poolOptions = new PoolOptions();
-
-                // Pool size from configuration (see getConfiguredPoolSize)
-                int maxPoolSize = getConfiguredPoolSize();
-                poolOptions.setMaxSize(maxPoolSize);
-
-                // : Use unique pool name per event store to avoid cross-database
-                // connection issues
-                // When multiple setups with different databases exist, shared pools with the
-                // same name
-                // would return the wrong connection (connected to a different database).
-                // Include table name in pool name to ensure each event store gets its own pool.
-                poolOptions.setShared(false); // Disable sharing to ensure correct database connection
-                poolOptions.setName("peegeeq-bitemporal-pool-" + tableName.replace(".", "-")); // Unique pool name for
-                                                                                               // monitoring
-
-                // : Set wait queue size to 10x pool size to handle high-concurrency
-                // scenarios
-                // Wait queue sized as a multiple of pool size
-                int waitQueueMultiplier = peeGeeQManager.getConfiguration()
-                        .getInt("peegeeq.database.pool.wait-queue-multiplier", 10);
-                poolOptions.setMaxWaitQueueSize(maxPoolSize * waitQueueMultiplier);
-
-                // Connection timeout and idle timeout for reliability
-                poolOptions.setConnectionTimeout(30000); // 30 seconds
-                poolOptions.setIdleTimeout(600000); // 10 minutes
-
-                // Optional event loop size override (0 = Vert.x default: 2 * CPU cores)
-                int eventLoopSize = peeGeeQManager.getConfiguration()
-                        .getInt("peegeeq.database.event.loop.size", 0);
-                if (eventLoopSize > 0) {
-                    poolOptions.setEventLoopSize(eventLoopSize);
-                    logger.info("Configured event loop size: {}", eventLoopSize);
-                }
-
-                // Create the Pool for transaction operations (not pipelined)
-                reactivePool = PgBuilder.pool()
-                        .with(poolOptions)
-                        .connectingTo(connectOptions)
-                        .using(this.vertx)
-                        .build();
-
-                // Create pooled SqlClient with pipelining enabled.
-                // Pool.query() does not pipeline; SqlClient built via PgBuilder.client() does.
-                pipelinedClient = PgBuilder.client()
-                        .with(poolOptions)
-                        .connectingTo(connectOptions)
-                        .using(this.vertx)
-                        .build();
-
-                logger.info(
-                        "Created Vert.x infrastructure: pool(size={}, shared={}, waitQueue={}, eventLoops={}), pipelinedClient(limit={})",
-                        maxPoolSize, poolOptions.isShared(), poolOptions.getMaxWaitQueueSize(),
-                        eventLoopSize > 0 ? eventLoopSize : "default", pipeliningLimit);
-
-                // Start performance monitoring with periodic logging
-                performanceMonitor.startPeriodicLogging(this.vertx, 10000); // Log every 10 seconds
-
-                return reactivePool;
-
-            } catch (Exception e) {
-                logger.error("Failed to create reactive pool: {}", e.getMessage(), e);
-                throw new RuntimeException("Failed to create reactive pool for bi-temporal event store", e);
-            }
-        }
+    private <R> Future<R> write(Function<SqlConnection, Future<R>> operation) {
+        return peeGeeQManager.getClientFactory().getConnectionManager().withTransaction(clientId, operation);
     }
 
-    /**
-     * Returns the pipelined client if available, otherwise falls back to the pool.
-     *
-     * @return SqlClient for read operations
-     */
-    private SqlClient getOptimalReadClient() {
-        // Ensure pool is initialized first
-        getOrCreateReactivePool();
-
-        // Prefer pipelined client when available
-        if (pipelinedClient != null) {
-            return pipelinedClient;
+    private synchronized SqlClient getOptimalReadClient() {
+        if (closed.get()) throw new IllegalStateException("Event store is closed");
+        if (pipelinedClient == null) {
+            var options = createConnectOptionsFromPeeGeeQManager();
+            options.setPipeliningLimit(peeGeeQManager.getConfiguration().getPipeliningLimit());
+            var readOptions = readPoolOptions();
+            pipelinedClient = PgBuilder.client()
+                    .with(readOptions)
+                    .with(new io.vertx.core.net.NetClientOptions().setConnectTimeout(readOptions.getConnectionTimeout()))
+                    .connectingTo(options)
+                    .using(this.vertx)
+                    .build();
+            performanceMonitor.startPeriodicLogging(this.vertx, 10000);
         }
-
-        // Fallback to pool for compatibility
-        return reactivePool;
+        return pipelinedClient;
     }
 
-    /**
-     * Gets the configured pool size from PeeGeeQManager configuration.
-     * Falls back to a reasonable default if not configured.
-     *
-     * @return The maximum pool size to use
-     */
-    private int getConfiguredPoolSize() {
-        try {
-            if (peeGeeQManager != null && peeGeeQManager.getConfiguration() != null) {
-                var poolConfig = peeGeeQManager.getConfiguration().getPoolConfig();
-                if (poolConfig != null) {
-                    int configuredSize = poolConfig.getMaxSize();
-                    logger.debug("Using configured pool size: {}", configuredSize);
-                    return configuredSize;
-                }
-            }
-        } catch (Exception e) {
-            logger.debug("Could not get pool size from configuration, using default: {}", e.getMessage());
-        }
-
-        // Default based on PostgreSQL best practices: connections  (2  CPU cores) + disk spindles.
-        // For most deployments 20 is a safe default; override via PeeGeeQManager config.
-        int defaultSize = 20;
-        logger.info("Using default pool size: {} (override via PeeGeeQManager configuration)", defaultSize);
-        return defaultSize;
+    PoolOptions readPoolOptions() {
+        var clients = peeGeeQManager.getClientFactory();
+        var pool = Objects.requireNonNull(clients.getPoolConfig(clientId), "Missing event store pool configuration");
+        // Shared pools are keyed by name on a Vert.x instance. Separate managers, clients and protocols.
+        String name = "peegeeq-bitemporal-" + clients.getConnectionManager().getInstanceId()
+                + "-" + (clientId == null || clientId.isBlank() ? dev.mars.peegeeq.db.PeeGeeQDefaults.DEFAULT_POOL_ID : clientId)
+                + "-read";
+        var options = pool.toPoolOptions(name);
+        int loops = peeGeeQManager.getConfiguration().getInt("peegeeq.database.event.loop.size");
+        if (loops > 0) options.setEventLoopSize(loops);
+        return options;
     }
 
     /**
@@ -2293,8 +2166,8 @@ public class PgBiTemporalEventStore<T> implements EventStore<T> {
             JsonObject headers = operation.getJsonObject("headers");
 
             // Resolve the pool first fail fast for unknown pools before parsing fields
-            Pool pool = resolvePoolForEventBusOperation(instanceKey, clientKey);
-            if (pool == null) {
+            var store = resolveStoreForEventBusOperation(instanceKey, clientKey);
+            if (store == null) {
                 return Future.failedFuture("Database pool not initialized for instance key: " + instanceKey
                         + " (client key fallback: " + clientKey + ")");
             }
@@ -2306,7 +2179,7 @@ public class PgBiTemporalEventStore<T> implements EventStore<T> {
             // confirming the DB accepted it (and catching any trigger modifications).
             OffsetDateTime transactionTime = OffsetDateTime.parse(transactionTimeStr);
 
-            // Use pool.withTransaction() to match the direct path's ACID semantics
+            // Use the managed transaction to match the direct path's ACID semantics
             String sql = """
                     INSERT INTO %s
                     (event_id, event_type, valid_time, transaction_time, payload, headers,
@@ -2319,7 +2192,7 @@ public class PgBiTemporalEventStore<T> implements EventStore<T> {
                     eventId, eventType, validTime, transactionTime,
                     payload, headers, 1L, correlationId, causationId, aggregateId, false, transactionTime);
 
-            return pool.withTransaction(client -> client.preparedQuery(sql).execute(params)
+            return store.write(client -> client.preparedQuery(sql).execute(params)
                     .map(rows -> {
                         Row row = rows.iterator().next();
                         return new JsonObject()
@@ -2375,13 +2248,13 @@ public class PgBiTemporalEventStore<T> implements EventStore<T> {
         return normalized;
     }
 
-    private static Pool resolvePoolForEventBusOperation(String instanceKey, String clientKey) {
+    private static PgBiTemporalEventStore<?> resolveStoreForEventBusOperation(String instanceKey, String clientKey) {
         if (instanceKey != null && !instanceKey.trim().isEmpty()) {
             PgBiTemporalEventStore<?> instance = eventBusInstanceRegistry.get(instanceKey);
             if (instance == null) {
                 return null;
             }
-            return instance.getOrCreateReactivePool();
+            return instance;
         }
 
         // Legacy fallback path: resolve by client key if no instance key was provided.
@@ -2399,7 +2272,7 @@ public class PgBiTemporalEventStore<T> implements EventStore<T> {
             }
         }
 
-        return matched != null ? matched.getOrCreateReactivePool() : null;
+        return matched;
     }
 
     private void validateAppendParameters(String eventType, T payload, Instant validTime,
@@ -2470,25 +2343,14 @@ public class PgBiTemporalEventStore<T> implements EventStore<T> {
      * IMPORTANT: This method should only be called during testing when you need to
      * force recreation of connection pools with updated configuration.
      */
-    public Future<Void> clearInstancePools() {
-        Future<Void> chain = Future.succeededFuture();
-        synchronized (this) {
-            if (reactivePool != null) {
-                Pool poolRef = reactivePool;
-                reactivePool = null;
-                chain = chain.compose(v -> poolRef.close()
-                        .onSuccess(x -> logger.debug("Cleared reactive pool"))
-                        .onFailure(e -> logger.warn("Error clearing reactive pool: {}", e.getMessage(), e)));
-            }
-            if (pipelinedClient != null) {
-                SqlClient clientRef = pipelinedClient;
-                pipelinedClient = null;
-                chain = chain.eventually(() -> clientRef.close()
-                        .onSuccess(x -> logger.debug("Cleared pipelined client"))
-                        .onFailure(e -> logger.warn("Error clearing pipelined client: {}", e.getMessage(), e)));
-            }
+    public synchronized Future<Void> clearInstancePools() {
+        var steps = dev.mars.peegeeq.api.lifecycle.CloseSteps.after(Future.succeededFuture(), logger);
+        if (pipelinedClient != null) {
+            SqlClient client = pipelinedClient;
+            pipelinedClient = null;
+            steps.then("pipelined client", client::close);
         }
-        return chain;
+        return steps.result();
     }
 
     /**

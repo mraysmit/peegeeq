@@ -15,6 +15,8 @@ import io.vertx.junit5.VertxExtension;
 import io.vertx.junit5.VertxTestContext;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -601,6 +603,33 @@ class ManagementApiHandlerErrorTest {
                 })));
     }
 
+    private enum CloseFailure { THROWS, REJECTS, MISSING }
+
+    @ParameterizedTest
+    @EnumSource(CloseFailure.class)
+    @ExpectedErrorLog(logger = MANAGEMENT_LOGGER, message = "Error deleting queue 'test-q' from setup 'test-setup'",
+            messageMatch = ExpectedErrorLog.MessageMatch.PREFIX,
+            throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS, throwableType = RuntimeException.class)
+    @ExpectedErrorLog(logger = "io.vertx.ext.web.handler.LoggerHandler", message = "127.0.0.1 - - [",
+            messageMatch = ExpectedErrorLog.MessageMatch.PREFIX, throwable = ExpectedErrorLog.ThrowablePolicy.NONE)
+    void deleteQueueByName_closeFails_keepsQueue(CloseFailure failure, Vertx vertx, VertxTestContext testContext) {
+        var factories = new java.util.HashMap<String, dev.mars.peegeeq.api.messaging.QueueFactory>();
+        factories.put("test-q", new TestQueueFactory(() -> switch (failure) {
+            case THROWS -> throw new IllegalStateException("close threw");
+            case REJECTS -> Future.failedFuture(new IllegalStateException("close failed"));
+            case MISSING -> null;
+        }));
+        var active = new DatabaseSetupResult("test-setup", factories, Map.of(), DatabaseSetupStatus.ACTIVE);
+        var svc = ControllableSetupService.defaults().withGetSetupResult(id -> Future.succeededFuture(active));
+        withAuxServer(vertx, svc, () -> webClient.delete(AUX_PORT, "localhost",
+                "/api/v1/queues/test-setup/test-q").send())
+                .onComplete(testContext.succeeding(response -> testContext.verify(() -> {
+                    assertEquals(503, response.statusCode(), response.bodyAsString());
+                    assertTrue(factories.containsKey("test-q"));
+                    testContext.completeNow();
+                })));
+    }
+
     private void expectStatus(Vertx vertx, ControllableSetupService svc, String path, int status,
                               VertxTestContext testContext) {
         withAuxServer(vertx, svc, () -> webClient.get(AUX_PORT, "localhost", path).send())
@@ -621,10 +650,24 @@ class ManagementApiHandlerErrorTest {
 
     /** A queue implementation whose close returns the given result. It creates nothing. */
     private static final class TestQueueFactory implements dev.mars.peegeeq.api.messaging.QueueFactory {
-        private final Future<Void> closeResult;
+        private final java.util.function.Supplier<Future<Void>> closeResult;
 
         private TestQueueFactory(Future<Void> closeResult) {
+            this(() -> closeResult);
+        }
+
+        private TestQueueFactory(java.util.function.Supplier<Future<Void>> closeResult) {
             this.closeResult = closeResult;
+        }
+
+        @Override
+        public Future<Long> countMessages(String topic) {
+            return Future.succeededFuture(0L);
+        }
+
+        @Override
+        public Future<Integer> purgeMessages(String topic) {
+            return Future.succeededFuture(0);
         }
 
         @Override
@@ -660,7 +703,7 @@ class ManagementApiHandlerErrorTest {
 
         @Override
         public Future<Void> close() {
-            return closeResult;
+            return closeResult.get();
         }
     }
 }

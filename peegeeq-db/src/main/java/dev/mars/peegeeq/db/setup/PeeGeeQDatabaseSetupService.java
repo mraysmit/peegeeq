@@ -22,10 +22,6 @@ import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.WorkerExecutor;
-import io.vertx.pgclient.PgBuilder;
-import io.vertx.pgclient.PgConnectOptions;
-import io.vertx.sqlclient.Pool;
-import io.vertx.sqlclient.PoolOptions;
 import io.vertx.sqlclient.Row;
 import io.vertx.sqlclient.RowSet;
 import io.vertx.sqlclient.SqlConnection;
@@ -40,10 +36,12 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -61,6 +59,8 @@ public class PeeGeeQDatabaseSetupService implements DatabaseSetupService {
     // Factory registrations to apply during setup
     private final List<Consumer<QueueFactoryRegistrar>> factoryRegistrations = new ArrayList<>();
 
+    private record QueueKey(String setupId, String queueName) {}
+    private final Set<QueueKey> changingQueues = ConcurrentHashMap.newKeySet();
     private final Map<String, DatabaseSetupResult> activeSetups = new ConcurrentHashMap<>();
     private final Map<String, DatabaseConfig> setupDatabaseConfigs = new ConcurrentHashMap<>();
     private final Map<String, PeeGeeQManager> activeManagers = new ConcurrentHashMap<>();
@@ -78,6 +78,7 @@ public class PeeGeeQDatabaseSetupService implements DatabaseSetupService {
     private final Future<Void> closeFuture;
 
     private final DatabaseTemplateManager templateManager;
+    private final PgAdminPool admin;
     private final SqlTemplateProcessor templateProcessor = new SqlTemplateProcessor();
 
     // Durable binding registry (Phase R) — null when no registry database is configured, in which
@@ -139,6 +140,13 @@ public class PeeGeeQDatabaseSetupService implements DatabaseSetupService {
     public PeeGeeQDatabaseSetupService(Function<PeeGeeQManager, EventStoreFactory> eventStoreFactoryProvider,
                                        DatabaseConfig registryDatabase,
                                        CredentialProvider credentialProvider) {
+        this(eventStoreFactoryProvider, registryDatabase, credentialProvider, PeeGeeQConfiguration.defaults());
+    }
+
+    public PeeGeeQDatabaseSetupService(Function<PeeGeeQManager, EventStoreFactory> eventStoreFactoryProvider,
+                                       DatabaseConfig registryDatabase, CredentialProvider credentialProvider,
+                                       PeeGeeQConfiguration adminConfiguration) {
+        java.util.Objects.requireNonNull(adminConfiguration, "adminConfiguration");
         this.eventStoreFactoryProvider = Optional.ofNullable(eventStoreFactoryProvider);
         // Capture the construction context, not the setup worker that may later call close().
         // For an owned Vert.x the service is constructed off-context, so this is deliberately
@@ -152,9 +160,10 @@ public class PeeGeeQDatabaseSetupService implements DatabaseSetupService {
         this.ownsVertx = (ctx == null);
         this.vertx = (ctx != null) ? ctx.owner() : Vertx.vertx();
         this.setupWorkerExecutor = this.vertx.createSharedWorkerExecutor("peegeeq-setup-worker", 20);
-        this.templateManager = new DatabaseTemplateManager(vertx);
+        this.admin = new PgAdminPool(vertx, adminConfiguration);
+        this.templateManager = new DatabaseTemplateManager(vertx, admin);
         this.bindingRegistry = (registryDatabase != null)
-                ? new SetupBindingRegistry(this.vertx, registryDatabase) : null;
+                ? new SetupBindingRegistry(admin, registryDatabase) : null;
         this.credentialProvider = (credentialProvider != null)
                 ? credentialProvider : new SuppliedCredentialProvider();
 
@@ -209,6 +218,15 @@ public class PeeGeeQDatabaseSetupService implements DatabaseSetupService {
             return Future.failedFuture(e);
         }
 
+        final PeeGeeQConfiguration config;
+        try {
+            config = createConfiguration(request, request.getSetupId());
+            request.getQueues().forEach(config::forQueue);
+        } catch (RuntimeException failure) {
+            logger.warn("Invalid setup configuration for {}", request.getSetupId(), failure);
+            return Future.failedFuture(new IllegalArgumentException("Invalid setup configuration", failure));
+        }
+
         // Offload the entire setup sequence involving blocking DB creation to a worker thread
         // using our tracing wrapper to ensure context propagation
         // 1. Create database from template reactively
@@ -228,7 +246,6 @@ public class PeeGeeQDatabaseSetupService implements DatabaseSetupService {
                 })
                 .compose(req -> {
                     // 3. Create PeeGeeQ configuration and manager (use setupId as profile)
-                    PeeGeeQConfiguration config = createConfiguration(req.getDatabaseConfig(), req.getSetupId());
                     // A PeeGeeQ setup is an independent instance — its own database, schema, manager and
                     // LISTEN/NOTIFY connections — so it owns its OWN Vert.x. That per-setup Vert.x IS the
                     // isolation boundary, by design; do NOT share one Vert.x across setups. Thread/resource
@@ -243,7 +260,6 @@ public class PeeGeeQDatabaseSetupService implements DatabaseSetupService {
                     // docs-design/tasks/SCHEMA-PROCESSING-GAPS-CRITICAL-17-Jun-2026.md (Phase F1). The fresh
                     // SimpleMeterRegistry mirrors the prior config-only constructor.
                     PeeGeeQManager manager = new PeeGeeQManager(config, new SimpleMeterRegistry());
-                    // Start reactively - DO NOT block with .get()
                     return manager.start().map(v -> {
                         // Store manager for later steps
                         activeManagers.put(req.getSetupId(), manager);
@@ -352,6 +368,12 @@ public class PeeGeeQDatabaseSetupService implements DatabaseSetupService {
             return Future.failedFuture(e);
         }
 
+        try {
+            validateOptions(request);
+        } catch (IllegalArgumentException failure) {
+            logger.warn("Invalid connect options for {}", request.getSetupId(), failure);
+            return Future.failedFuture(failure);
+        }
         final DatabaseConfig dbConfig = request.getDatabaseConfig();
         logger.info("CONNECT: attaching to existing setup (expected id '{}') in schema '{}' of database '{}'",
                 request.getSetupId(), schema, dbConfig.getDatabaseName());
@@ -376,7 +398,7 @@ public class PeeGeeQDatabaseSetupService implements DatabaseSetupService {
                         return Future.<Object[]>failedFuture(new IllegalStateException(
                                 "Setup '" + contents.setupId + "' is already active; refusing duplicate connect"));
                     }
-                    PeeGeeQConfiguration config = createConfiguration(dbConfig, contents.setupId);
+                    PeeGeeQConfiguration config = createConfiguration(request, contents.setupId);
                     PeeGeeQManager manager = new PeeGeeQManager(config, new SimpleMeterRegistry());
                     return manager.start().map(v -> {
                         activeManagers.put(contents.setupId, manager);
@@ -460,19 +482,7 @@ public class PeeGeeQDatabaseSetupService implements DatabaseSetupService {
      */
     private Future<ReconstitutedContents> reconstituteFromRegistry(DatabaseConfig dbConfig, String expectedSetupId) {
         String schema = dbConfig.getSchema();
-        PgConnectOptions connectOptions = new PgConnectOptions()
-                .setHost(dbConfig.getHost())
-                .setPort(dbConfig.getPort())
-                .setDatabase(dbConfig.getDatabaseName())
-                .setUser(dbConfig.getUsername())
-                .setPassword(dbConfig.getPassword());
-        Pool pool = PgBuilder.pool()
-                .with(new PoolOptions().setMaxSize(1))
-                .connectingTo(connectOptions)
-                .using(vertx)
-                .build();
-
-        return pool.withConnection(conn ->
+        return admin.withConnection(dbConfig, conn ->
                 conn.preparedQuery("SELECT setup_id FROM " + schema + ".peegeeq_setup_metadata LIMIT 1").execute()
                         .compose(metaRows -> {
                             var it = metaRows.iterator();
@@ -492,7 +502,7 @@ public class PeeGeeQDatabaseSetupService implements DatabaseSetupService {
                                             + schema + ".peegeeq_object_registry ORDER BY object_name").execute()
                                     .compose(objRows -> buildReconstitutedContents(recoveredSetupId, objRows));
                         })
-        ).eventually(() -> pool.close());
+        );
     }
 
     /**
@@ -565,7 +575,7 @@ public class PeeGeeQDatabaseSetupService implements DatabaseSetupService {
                 dbConfig.getDatabaseName(),
                 dbConfig.getTemplateDatabase() != null ? dbConfig.getTemplateDatabase() : "template0",
                 dbConfig.getEncoding(),
-                Map.of());
+                Map.of(), dbConfig.isSslEnabled());
     }
 
     /**
@@ -576,26 +586,12 @@ public class PeeGeeQDatabaseSetupService implements DatabaseSetupService {
      */
     private Future<DatabaseSetupRequest> applySchemaTemplates(DatabaseSetupRequest request) {
 
-        // Create a temporary reactive pool for schema template application
-        PgConnectOptions connectOptions = new PgConnectOptions()
-                .setHost(request.getDatabaseConfig().getHost())
-                .setPort(request.getDatabaseConfig().getPort())
-                .setDatabase(request.getDatabaseConfig().getDatabaseName())
-                .setUser(request.getDatabaseConfig().getUsername())
-                .setPassword(request.getDatabaseConfig().getPassword());
-
-        Pool tempPool = PgBuilder.pool()
-                .with(new PoolOptions().setMaxSize(1))
-                .connectingTo(connectOptions)
-                .using(vertx)
-                .build();
-
         // withTransaction so the whole schema provisioning — base DDL, per-queue/event-store tables, the
         // self-identifying metadata row, and the event-store registry rows — commits or rolls back as one.
         // A create that fails mid-apply then leaves no partial schema/registry for a later connect to treat
         // as truth. All templates are plain DDL / DO blocks (no CONCURRENTLY, CREATE DATABASE, or explicit
         // BEGIN/COMMIT), so they are safe to run inside a single explicit transaction.
-        return tempPool.withTransaction(connection -> {
+        return admin.withTransaction(request.getDatabaseConfig(), connection -> {
             // Apply base template; on permission errors, fall back to minimal core schema
             // (no extensions)
             // NOTE: PostgreSQL will emit NOTICE messages for "DROP TABLE IF NOT EXISTS"
@@ -733,7 +729,6 @@ public class PeeGeeQDatabaseSetupService implements DatabaseSetupService {
         })
                 .onSuccess(v -> logger.debug("applySchemaTemplates completed"))
                 .onFailure(err -> logger.error("applySchemaTemplates failed", err))
-                .eventually(() -> tempPool.close())
                 .map(v -> request);
     }
 
@@ -828,22 +823,9 @@ public class PeeGeeQDatabaseSetupService implements DatabaseSetupService {
             return Future.succeededFuture();
         }
 
-        PgConnectOptions connectOptions = new PgConnectOptions()
-                .setHost(dbConfig.getHost())
-                .setPort(dbConfig.getPort())
-                .setDatabase(dbConfig.getDatabaseName())
-                .setUser(dbConfig.getUsername())
-                .setPassword(dbConfig.getPassword());
-
-        Pool tempPool = PgBuilder.pool()
-                .with(new PoolOptions().setMaxSize(1))
-                .connectingTo(connectOptions)
-                .using(vertx)
-                .build();
-
         // withTransaction so all N per-queue registry rows commit together — a mid-chain failure must not
         // leave a partially-written registry (the object registry is the source of truth for reconnection).
-        return tempPool.withTransaction(connection -> {
+        return admin.withTransaction(dbConfig, connection -> {
             Future<Void> chain = Future.succeededFuture();
             for (Map.Entry<String, String> entry : resolvedKinds.entrySet()) {
                 String queueName = entry.getKey();
@@ -855,8 +837,7 @@ public class PeeGeeQDatabaseSetupService implements DatabaseSetupService {
             return chain;
         })
                 .onFailure(err -> logger.error("Failed to persist queue registry rows for schema '{}': {}",
-                        dbConfig.getSchema(), err.getMessage(), err))
-                .eventually(() -> tempPool.close());
+                        dbConfig.getSchema(), err.getMessage(), err));
     }
 
     private Future<Void> verifyTemplatesExist(SqlConnection connection, String schema) {
@@ -1054,6 +1035,7 @@ public class PeeGeeQDatabaseSetupService implements DatabaseSetupService {
                             .password(password)
                             .schema(binding.schemaName())
                             .sslEnabled(binding.sslEnabled())
+                            .poolConfig(binding.poolConfig())
                             .build();
                     DatabaseSetupRequest request = new DatabaseSetupRequest(
                             binding.setupId(), config, List.of(), List.of(), Map.of());
@@ -1092,7 +1074,7 @@ public class PeeGeeQDatabaseSetupService implements DatabaseSetupService {
         DatabaseConfig db = request.getDatabaseConfig();
         SetupBinding binding = new SetupBinding(setupId, db.getHost(), db.getPort(),
                 db.getDatabaseName(), db.getSchema(), db.getUsername(), db.isSslEnabled(),
-                request.getCredentialRef());
+                request.getCredentialRef(), db.getPoolConfig());
         return registryReady().compose(v -> bindingRegistry.saveBinding(binding));
     }
 
@@ -1135,7 +1117,7 @@ public class PeeGeeQDatabaseSetupService implements DatabaseSetupService {
         // — chaining on it would dispatch the continuation to the closed per-setup Vert.x and drop it.
         return templateManager.dropDatabaseFromAdmin(
                         dbConfig.getHost(), dbConfig.getPort(), dbConfig.getUsername(), dbConfig.getPassword(),
-                        actualDbName)
+                        actualDbName, dbConfig.isSslEnabled())
                 .onSuccess(v -> {
                     logger.warn("DESTRUCTIVE: database '{}' for setup '{}' dropped.", actualDbName, setupId);
                     detachSetup(setupId).onFailure(err -> logger.warn(
@@ -1167,6 +1149,13 @@ public class PeeGeeQDatabaseSetupService implements DatabaseSetupService {
     }
 
     @Override
+    public <T> Future<T> withAdminConnection(String setupId,
+            BiFunction<DatabaseConfig, SqlConnection, Future<T>> work) {
+        return getDatabaseConfig(setupId).compose(db ->
+                admin.withConnection(db, connection -> work.apply(db, connection)));
+    }
+
+    @Override
     public Future<DatabaseConfig> getDatabaseConfig(String setupId) {
         DatabaseConfig config = setupDatabaseConfigs.get(setupId);
         if (config == null) {
@@ -1178,6 +1167,66 @@ public class PeeGeeQDatabaseSetupService implements DatabaseSetupService {
 
     @Override
     public Future<Void> addQueue(String setupId, QueueConfig queueConfig) {
+        return changeQueue(setupId, queueConfig.getQueueName(), () -> registerQueue(setupId, queueConfig));
+    }
+
+    private Future<Void> changeQueue(String setupId, String name, Supplier<Future<Void>> change) {
+        var key = new QueueKey(setupId, name);
+        if (!changingQueues.add(key)) {
+            return Future.failedFuture(new IllegalStateException("Queue change already in progress: " + name));
+        }
+        return Future.succeededFuture().compose(v -> change.get()).andThen(done -> changingQueues.remove(key));
+    }
+
+    @Override
+    public Future<Void> removeQueue(String setupId, String queueName) {
+        return changeQueue(setupId, queueName, () -> unregisterQueue(setupId, queueName));
+    }
+
+    private Future<Void> unregisterQueue(String setupId, String name) {
+        var setup = activeSetups.get(setupId);
+        var db = setupDatabaseConfigs.get(setupId);
+        var manager = activeManagers.get(setupId);
+        if (setup == null || db == null || manager == null || setup.getStatus() != DatabaseSetupStatus.ACTIVE) {
+            return Future.failedFuture(new SetupNotFoundException("Setup not found: " + setupId));
+        }
+        var factory = setup.getQueueFactories().get(name);
+        var config = setup.getQueueConfig(name);
+        if (factory == null || config == null) {
+            return Future.failedFuture(new java.util.NoSuchElementException("Queue not found: " + name));
+        }
+        // Roll back the registration change on a failed close. Never delete message rows.
+        var closing = new AtomicBoolean();
+        String sql = "DELETE FROM " + db.getSchema()
+                + ".peegeeq_object_registry WHERE object_name = $1 AND kind <> 'bitemporal'";
+        return admin.withTransaction(db, conn -> conn.preparedQuery(sql).execute(Tuple.of(name))
+                .compose(rows -> {
+                    if (rows.rowCount() != 1) {
+                        return Future.failedFuture(new IllegalStateException("Queue registration missing: " + name));
+                    }
+                    closing.set(true);
+                    return closeCapturingThrow(factory::close);
+                })).transform(outcome -> {
+            if (outcome.succeeded()) {
+                setup.getQueueFactories().remove(name, factory);
+                setup.getQueueConfigs().remove(name, config);
+                return Future.succeededFuture();
+            }
+            // Native factories cache their close result. Retrying requires a fresh factory.
+            if (closing.get() && activeSetups.get(setupId) == setup) {
+                try {
+                    var replacement = createQueueFactories(manager, List.of(config)).get(name);
+                    setup.getQueueFactories().put(name, java.util.Objects.requireNonNull(replacement));
+                } catch (RuntimeException restoreFailure) {
+                    logger.error("Cannot restore queue {} after failed unregister", name, restoreFailure);
+                    outcome.cause().addSuppressed(restoreFailure);
+                }
+            }
+            return Future.failedFuture(outcome.cause());
+        });
+    }
+
+    private Future<Void> registerQueue(String setupId, QueueConfig queueConfig) {
         // Validate queue name using PostgreSqlIdentifierValidator
         String queueName = queueConfig.getQueueName();
         try {
@@ -1205,20 +1254,7 @@ public class PeeGeeQDatabaseSetupService implements DatabaseSetupService {
                 : manager.getQueueFactoryProvider().getBestAvailableType();
 
         // Create queue table using reactive SQL template with stored database config
-        PgConnectOptions connectOptions = new PgConnectOptions()
-                .setHost(dbConfig.getHost())
-                .setPort(dbConfig.getPort())
-                .setDatabase(dbConfig.getDatabaseName())
-                .setUser(dbConfig.getUsername())
-                .setPassword(dbConfig.getPassword());
-
-        Pool tempPool = PgBuilder.pool()
-                .with(new PoolOptions().setMaxSize(1))
-                .connectingTo(connectOptions)
-                .using(vertx)
-                .build();
-
-        return tempPool.withConnection(connection -> {
+        return admin.withTransaction(dbConfig, connection -> {
             Map<String, String> params = Map.of(
                     "queueName", queueConfig.getQueueName(),
                     "schema", dbConfig.getSchema());
@@ -1226,7 +1262,6 @@ public class PeeGeeQDatabaseSetupService implements DatabaseSetupService {
             return refuseImplementationChangeWithSubscriptions(connection, dbConfig.getSchema(), queueName, newKind)
                     .compose(v -> templateProcessor.applyTemplate(connection, "queue", params));
         })
-                .eventually(() -> tempPool.close())
                 .compose(result -> {
                     // After the table is created, create the QueueFactory (resolves the native/outbox kind).
                     logger.info("Creating queue factory for queue: {} in setup: {}",
@@ -1341,20 +1376,7 @@ public class PeeGeeQDatabaseSetupService implements DatabaseSetupService {
 
         // Create event store table using reactive SQL template with stored database
         // config
-        PgConnectOptions connectOptions = new PgConnectOptions()
-                .setHost(dbConfig.getHost())
-                .setPort(dbConfig.getPort())
-                .setDatabase(dbConfig.getDatabaseName())
-                .setUser(dbConfig.getUsername())
-                .setPassword(dbConfig.getPassword());
-
-        Pool tempPool = PgBuilder.pool()
-                .with(new PoolOptions().setMaxSize(1))
-                .connectingTo(connectOptions)
-                .using(vertx)
-                .build();
-
-        return tempPool.withTransaction(connection -> {
+        return admin.withTransaction(dbConfig, connection -> {
             Map<String, String> params = Map.of(
                     "tableName", eventStoreConfig.getTableName(),
                     "schema", dbConfig.getSchema(),
@@ -1368,7 +1390,7 @@ public class PeeGeeQDatabaseSetupService implements DatabaseSetupService {
                     .compose(v -> insertObjectRegistry(connection, dbConfig.getSchema(),
                             eventStoreConfig.getTableName(), "bitemporal", eventStoreConfig));
         })
-                .eventually(() -> tempPool.close())
+
                 .<Void>map(result -> {
                     // After table is created, create and register the EventStore
                     logger.info("Creating event store for: {} in setup: {}",
@@ -1440,21 +1462,8 @@ public class PeeGeeQDatabaseSetupService implements DatabaseSetupService {
         logger.info("Removing event store '{}' (table: {}.{}) from setup '{}'",
                 storeName, schema, tableName, setupId);
 
-        PgConnectOptions connectOptions = new PgConnectOptions()
-                .setHost(dbConfig.getHost())
-                .setPort(dbConfig.getPort())
-                .setDatabase(dbConfig.getDatabaseName())
-                .setUser(dbConfig.getUsername())
-                .setPassword(dbConfig.getPassword());
-
-        Pool tempPool = PgBuilder.pool()
-                .with(new PoolOptions().setMaxSize(1))
-                .connectingTo(connectOptions)
-                .using(vertx)
-                .build();
-
         return store.close()
-                .compose(v -> tempPool.withTransaction(conn ->
+                .compose(v -> admin.withTransaction(dbConfig, conn ->
                         conn.query("DROP TABLE IF EXISTS " + dev.mars.peegeeq.db.util.PostgreSqlIdentifierValidator
                                         .qualify(schema, tableName + "_aggregate_summary") + " CASCADE").execute()
                                 .compose(r -> conn.query("DROP TABLE IF EXISTS " + dev.mars.peegeeq.db.util.PostgreSqlIdentifierValidator
@@ -1463,7 +1472,6 @@ public class PeeGeeQDatabaseSetupService implements DatabaseSetupService {
                                 // transaction, so the drop and the de-registration commit or roll back together.
                                 .compose(r -> deleteObjectRegistry(conn, schema, tableName))
                 ))
-                .eventually(() -> tempPool.close())
                 .map(v -> {
                     setup.getEventStores().remove(storeName);
                     Map<String, EventStoreConfig> cfgMap = eventStoreConfigs.get(setupId);
@@ -1475,28 +1483,40 @@ public class PeeGeeQDatabaseSetupService implements DatabaseSetupService {
                         storeName, setupId, e.getMessage(), e));
     }
 
-    private PeeGeeQConfiguration createConfiguration(DatabaseConfig dbConfig, String setupId) {
-        logger.info("Creating PeeGeeQConfiguration with setupId as profile: {}", setupId);
+    private static void validateOptions(DatabaseSetupRequest request) {
+        if (!request.getAdditionalProperties().isEmpty()) {
+            throw new IllegalArgumentException("Unsupported additionalProperties. Use databaseConfig.poolConfig.");
+        }
+        var db = request.getDatabaseConfig();
+        if (db.getUsername() == null || db.getUsername().isBlank() || db.getPassword() == null) {
+            throw new IllegalArgumentException("Database username and password are required");
+        }
+        if (db.getPoolConfig() != null) db.getPoolConfig().validateForSetup();
+    }
 
-        // CRITICAL: Use the programmatic constructor to avoid System.setProperty()
-        // pollution
-        // which causes concurrent setups to interfere with each other's database
-        // connections.
-        // The old approach using System.setProperty() created shared mutable global
-        // state that
-        // would cause test 4's manager to read test 5's database name when creating new
-        // connections.
-        PeeGeeQConfiguration config = new PeeGeeQConfiguration(
-                setupId, // Use setupId as profile
-                dbConfig.getHost(),
-                dbConfig.getPort(),
-                dbConfig.getDatabaseName(),
-                dbConfig.getUsername(),
-                dbConfig.getPassword(),
-                dbConfig.getSchema());
+    private static PeeGeeQConfiguration createConfiguration(DatabaseSetupRequest request, String setupId) {
+        validateOptions(request);
+        DatabaseConfig db = request.getDatabaseConfig();
+        Properties settings = new Properties();
+        settings.setProperty("peegeeq.database.host", db.getHost());
+        settings.setProperty("peegeeq.database.port", Integer.toString(db.getPort()));
+        settings.setProperty("peegeeq.database.name", db.getDatabaseName());
+        settings.setProperty("peegeeq.database.username", db.getUsername());
+        settings.setProperty("peegeeq.database.password", db.getPassword());
+        settings.setProperty("peegeeq.database.schema", db.getSchema());
+        settings.setProperty("peegeeq.database.ssl.enabled", Boolean.toString(db.isSslEnabled()));
+        var pool = db.getPoolConfig();
+        if (pool != null) {
+            settings.setProperty("peegeeq.database.pool.max-size", Integer.toString(pool.getMaxSize()));
+            setPoolDuration(settings, "connection-timeout-ms", pool.getConnectionTimeout());
+            setPoolDuration(settings, "idle-timeout-ms", pool.getIdleTimeout());
+            setPoolDuration(settings, "max-lifetime-ms", pool.getMaxLifetime());
+        }
+        return new PeeGeeQConfiguration(setupId, settings);
+    }
 
-        logger.info("Created PeeGeeQConfiguration - profile will be: {}", config.getProfile());
-        return config;
+    private static void setPoolDuration(Properties settings, String key, java.time.Duration duration) {
+        if (duration != null) settings.setProperty("peegeeq.database.pool." + key, Long.toString(duration.toMillis()));
     }
 
     private Map<String, QueueFactory> createQueueFactories(PeeGeeQManager manager, List<QueueConfig> queues) {
@@ -1537,10 +1557,6 @@ public class PeeGeeQDatabaseSetupService implements DatabaseSetupService {
             // skipped, preserving the original behaviour.
             var bestAvailableType = queueFactoryProvider.getBestAvailableType();
 
-            // Prepare configuration map with PeeGeeQConfiguration
-            Map<String, Object> factoryConfig = new HashMap<>();
-            factoryConfig.put("peeGeeQConfiguration", configuration);
-
             for (QueueConfig queueConfig : queues) {
                 String requestedType = queueConfig.getImplementationType();
 
@@ -1568,6 +1584,7 @@ public class PeeGeeQDatabaseSetupService implements DatabaseSetupService {
 
                 try {
                     // Create a queue factory for this queue using the resolved type WITH configuration
+                    Map<String, Object> factoryConfig = Map.of("peeGeeQConfiguration", configuration.forQueue(queueConfig));
                     QueueFactory factory = queueFactoryProvider.createFactory(implementationType, databaseService, factoryConfig);
                     if (factory == null) {
                         throw new IllegalStateException("Queue factory provider returned null for queue '"
@@ -1800,20 +1817,7 @@ public class PeeGeeQDatabaseSetupService implements DatabaseSetupService {
                     dbConfig.getDatabaseName(), dbConfig.getSchema());
         }
 
-        PgConnectOptions connectOptions = new PgConnectOptions()
-                .setHost(dbConfig.getHost())
-                .setPort(dbConfig.getPort())
-                .setDatabase(dbConfig.getDatabaseName())
-                .setUser(dbConfig.getUsername())
-                .setPassword(dbConfig.getPassword());
-
-        Pool validationPool = PgBuilder.pool()
-                .with(new PoolOptions().setMaxSize(1))
-                .connectingTo(connectOptions)
-                .using(vertx)
-                .build();
-
-        return validationPool.withConnection(conn -> {
+        return admin.withConnection(dbConfig, conn -> {
             // Ensure trace context is propagated to the validation connection block
             try (var scope = TraceContextUtil.mdcScope(traceCtx)) {
                 // Check what tables exist in the schema
@@ -1873,8 +1877,7 @@ public class PeeGeeQDatabaseSetupService implements DatabaseSetupService {
                             }
                         });
             }
-        })
-        .eventually(() -> validationPool.close());
+        });
     }
 
     @Override

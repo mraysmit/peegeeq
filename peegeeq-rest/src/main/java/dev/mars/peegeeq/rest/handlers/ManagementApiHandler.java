@@ -20,10 +20,6 @@ import io.vertx.core.Vertx;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import io.vertx.ext.web.RoutingContext;
-import io.vertx.pgclient.PgBuilder;
-import io.vertx.pgclient.PgConnectOptions;
-import io.vertx.sqlclient.Pool;
-import io.vertx.sqlclient.PoolOptions;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -83,7 +79,8 @@ public class ManagementApiHandler {
         ctx.response()
                 .setStatusCode(200)
                 .putHeader("content-type", "application/json")
-                .end(health.encode());
+                .end(health.encode())
+                .onFailure(ManagementApiHandler::reportWriteFailure);
     }
 
     /**
@@ -125,7 +122,8 @@ public class ManagementApiHandler {
                 .onSuccess(overview -> ctx.response()
                         .setStatusCode(200)
                         .putHeader("content-type", "application/json")
-                        .end(overview.encode()))
+                        .end(overview.encode())
+                        .onFailure(ManagementApiHandler::reportWriteFailure))
                 .onFailure(e -> {
                     logger.error("Error getting system overview: {}", e.getMessage(), e);
                     sendError(ctx, 503, "Failed to get system overview: " + e.getMessage());
@@ -249,26 +247,11 @@ public class ManagementApiHandler {
      * Counts active PostgreSQL connections for a single setup by querying pg_stat_activity.
      */
     private Future<Integer> getActiveConnectionsForSetup(String setupId) {
-        return setupService.getDatabaseConfig(setupId)
-                .compose(dbConfig -> {
-                    PgConnectOptions connectOptions = new PgConnectOptions()
-                            .setHost(dbConfig.getHost())
-                            .setPort(dbConfig.getPort())
-                            .setDatabase(dbConfig.getDatabaseName())
-                            .setUser(dbConfig.getUsername())
-                            .setPassword(dbConfig.getPassword());
-
-                    Pool tempPool = PgBuilder.pool()
-                            .with(new PoolOptions().setMaxSize(1))
-                            .connectingTo(connectOptions)
-                            .using(vertx)
-                            .build();
-
-                    return tempPool
+        return setupService.withAdminConnection(setupId, (dbConfig, connection) -> {
+                    return connection
                             .preparedQuery("SELECT count(*)::int FROM pg_stat_activity WHERE datname = current_database()")
                             .execute()
-                            .map(rows -> rows.iterator().next().getInteger(0))
-                            .eventually(() -> tempPool.close());
+                            .map(rows -> rows.iterator().next().getInteger(0));
                 })
                 .transform(absentIfSetupRemoved(0, setupId));
     }
@@ -429,7 +412,8 @@ public class ManagementApiHandler {
                 .onSuccess(response -> ctx.response()
                         .setStatusCode(200)
                         .putHeader("content-type", "application/json")
-                        .end(response.encode()))
+                        .end(response.encode())
+                        .onFailure(ManagementApiHandler::reportWriteFailure))
                 .onFailure(e -> {
                     logger.error("Error retrieving consumer groups", e);
                     sendError(ctx, 503, "Failed to retrieve consumer groups: " + e.getMessage());
@@ -452,7 +436,8 @@ public class ManagementApiHandler {
                 .onSuccess(response -> ctx.response()
                         .setStatusCode(200)
                         .putHeader("content-type", "application/json")
-                        .end(response.encode()))
+                        .end(response.encode())
+                        .onFailure(ManagementApiHandler::reportWriteFailure))
                 .onFailure(e -> {
                     logger.error("Error retrieving event stores", e);
                     sendError(ctx, 503, "Failed to retrieve event stores: " + e.getMessage());
@@ -493,7 +478,8 @@ public class ManagementApiHandler {
                 .onSuccess(response -> ctx.response()
                         .setStatusCode(200)
                         .putHeader("content-type", "application/json")
-                        .end(response.encode()))
+                        .end(response.encode())
+                        .onFailure(ManagementApiHandler::reportWriteFailure))
                 .onFailure(e -> {
                     logger.error("Error retrieving messages", e);
                     sendError(ctx, 503, "Failed to retrieve messages: " + e.getMessage());
@@ -512,7 +498,8 @@ public class ManagementApiHandler {
         ctx.response()
                 .setStatusCode(200)
                 .putHeader("content-type", "application/json")
-                .end(metrics.encode());
+                .end(metrics.encode())
+                .onFailure(ManagementApiHandler::reportWriteFailure);
     }
 
     /**
@@ -1045,7 +1032,8 @@ public class ManagementApiHandler {
                         ctx.response()
                             .setStatusCode(201)
                             .putHeader("content-type", "application/json")
-                            .end(response.encode());
+                            .end(response.encode())
+                            .onFailure(ManagementApiHandler::reportWriteFailure);
                     })
                     .onFailure(throwable -> {
                         Throwable cause = throwable.getCause() != null ? throwable.getCause() : throwable;
@@ -1137,47 +1125,22 @@ public class ManagementApiHandler {
 
             logger.info("Queue deletion requested for setup: {}, queue: {}", setupId, queueName);
 
-            // Verify the queue exists first
-            setupService.getSetupResult(setupId)
-                    .compose(setupResult -> {
-                        if (setupResult.getStatus() != DatabaseSetupStatus.ACTIVE) {
-                            return Future.failedFuture(new ResponseException(404, "Setup not found or not active: " + setupId));
-                        }
-                        QueueFactory queueFactory = setupResult.getQueueFactories().get(queueName);
-                        if (queueFactory == null) {
-                            return Future.failedFuture(new ResponseException(404, "Queue not found: " + queueName));
-                        }
-                        return Future.succeededFuture(new Object[] { setupResult, queueFactory });
-                    })
-                    .compose(arr -> {
-                        DatabaseSetupResult setupResult = (DatabaseSetupResult) arr[0];
-                        QueueFactory queueFactory = (QueueFactory) arr[1];
-                        Future<Void> close;
-                        try {
-                            close = queueFactory.close();
-                        } catch (Exception e) {
-                            close = Future.failedFuture(e);
-                        }
-                        // The delete reports the outcome of the close. A queue whose close failed
-                        // stays listed, so the operator sees it and can retry (finding 12).
-                        return close.map(closed -> {
-                            setupResult.getQueueFactories().remove(queueName);
-                            logger.info("Queue {} deleted successfully from setup {}", queueName, setupId);
-                            return new JsonObject()
-                                .put("message", "Queue '" + queueName + "' deleted successfully from setup '" + setupId + "'")
-                                .put("setupId", setupId)
-                                .put("queueName", queueName)
-                                .put("note", "Queue resources have been cleaned up")
-                                .put("timestamp", System.currentTimeMillis());
-                        });
-                    })
+            setupService.removeQueue(setupId, queueName)
+                    .map(v -> new JsonObject()
+                            .put("message", "Queue '" + queueName + "' deleted successfully from setup '" + setupId + "'")
+                            .put("setupId", setupId)
+                            .put("queueName", queueName)
+                            .put("deletedMessages", 0)
+                            .put("note", "Queue unregistered. Messages preserved.")
+                            .put("timestamp", System.currentTimeMillis()))
                     .onSuccess(response -> {
                         publishQueueChanged(setupId, queueName, "QUEUE_DELETED");
                         publishManagementEvent("queue", "deletion", "completed", queueName, setupId);
                         ctx.response()
                             .setStatusCode(200)
                             .putHeader("content-type", "application/json")
-                            .end(response.encode());
+                            .end(response.encode())
+                            .onFailure(ManagementApiHandler::reportWriteFailure);
                     })
                     .onFailure(throwable -> sendQueueOperationFailure(ctx, throwable, "deleting", queueName, setupId));
 
@@ -1248,7 +1211,8 @@ public class ManagementApiHandler {
                         ctx.response()
                             .setStatusCode(201)
                             .putHeader("content-type", "application/json")
-                            .end(response.encode());
+                            .end(response.encode())
+                            .onFailure(ManagementApiHandler::reportWriteFailure);
                     })
                     .onFailure(throwable -> {
                         if (throwable instanceof ResponseException re) {
@@ -1314,7 +1278,8 @@ public class ManagementApiHandler {
                         ctx.response()
                             .setStatusCode(200)
                             .putHeader("content-type", "application/json")
-                            .end(response.encode());
+                            .end(response.encode())
+                            .onFailure(ManagementApiHandler::reportWriteFailure);
                     })
                     .onFailure(throwable -> {
                         if (throwable instanceof ResponseException re) {
@@ -1376,7 +1341,8 @@ public class ManagementApiHandler {
                     .onSuccess(response -> ctx.response()
                             .setStatusCode(200)
                             .putHeader("content-type", "application/json")
-                            .end(response.encode()))
+                            .end(response.encode())
+                            .onFailure(ManagementApiHandler::reportWriteFailure))
                     .onFailure(throwable -> {
                         if (throwable instanceof ResponseException re) {
                             sendError(ctx, re.statusCode, re.getMessage());
@@ -1441,7 +1407,8 @@ public class ManagementApiHandler {
                     .onSuccess(response -> ctx.response()
                             .setStatusCode(200)
                             .putHeader("content-type", "application/json")
-                            .end(response.encode()))
+                            .end(response.encode())
+                            .onFailure(ManagementApiHandler::reportWriteFailure))
                     .onFailure(throwable -> {
                         if (throwable instanceof ResponseException re) {
                             sendError(ctx, re.statusCode, re.getMessage());
@@ -1498,7 +1465,8 @@ public class ManagementApiHandler {
                         ctx.response()
                                 .setStatusCode(200)
                                 .putHeader("content-type", "application/json")
-                                .end(result.encode());
+                                .end(result.encode())
+                                .onFailure(ManagementApiHandler::reportWriteFailure);
                     })
                     .onFailure(throwable -> {
                         if (throwable instanceof ResponseException re) {
@@ -1561,7 +1529,8 @@ public class ManagementApiHandler {
                         ctx.response()
                             .setStatusCode(201)
                             .putHeader("content-type", "application/json")
-                            .end(response.encode());
+                            .end(response.encode())
+                            .onFailure(ManagementApiHandler::reportWriteFailure);
                     })
                     .onFailure(throwable -> {
                         logger.error("Error creating event store '{}' in setup '{}': {}", eventStoreName, setupId,
@@ -1755,7 +1724,8 @@ public class ManagementApiHandler {
                     ctx.response()
                         .setStatusCode(200)
                         .putHeader("content-type", "application/json")
-                        .end(response.encode());
+                        .end(response.encode())
+                        .onFailure(ManagementApiHandler::reportWriteFailure);
                 })
                 .onFailure(throwable -> {
                     if (throwable instanceof ResponseException re) {
@@ -1862,15 +1832,17 @@ public class ManagementApiHandler {
 
                                         dev.mars.peegeeq.api.database.QueueConfig cfg =
                                                 setupResult.getQueueConfig(queueName);
+                                        if (cfg == null) cfg = new dev.mars.peegeeq.api.database.QueueConfig.Builder()
+                                                .queueName(queueName).build();
 
                                         JsonObject config = new JsonObject()
-                                                .put("visibilityTimeoutSeconds", cfg != null ? cfg.getVisibilityTimeout().getSeconds() : 300)
-                                                .put("maxRetries",               cfg != null ? cfg.getMaxRetries()          : 3)
-                                                .put("deadLetterEnabled",         cfg != null ? cfg.isDeadLetterEnabled()   : true)
-                                                .put("batchSize",                 cfg != null ? cfg.getBatchSize()          : 10)
-                                                .put("pollingIntervalSeconds",    cfg != null ? cfg.getPollingInterval().getSeconds() : 5)
-                                                .put("fifoEnabled",               cfg != null ? cfg.isFifoEnabled()         : false)
-                                                .put("deadLetterQueueName",       cfg != null ? cfg.getDeadLetterQueueName() : null);
+                                                .put("visibilityTimeoutSeconds", cfg.getVisibilityTimeout().getSeconds())
+                                                .put("maxRetries",               cfg.getMaxRetries())
+                                                .put("deadLetterEnabled",         cfg.isDeadLetterEnabled())
+                                                .put("batchSize",                 cfg.getBatchSize())
+                                                .put("pollingIntervalSeconds",    cfg.getPollingInterval().getSeconds())
+                                                .put("fifoEnabled",               cfg.isFifoEnabled())
+                                                .put("deadLetterQueueName",       cfg.getDeadLetterQueueName());
 
                                         return new JsonObject()
                                                 .put("name", queueName)
@@ -1897,7 +1869,8 @@ public class ManagementApiHandler {
                 .onSuccess(queueDetails -> ctx.response()
                         .setStatusCode(200)
                         .putHeader("content-type", "application/json")
-                        .end(queueDetails.encode()))
+                        .end(queueDetails.encode())
+                        .onFailure(ManagementApiHandler::reportWriteFailure))
                 .onFailure(throwable -> sendQueueOperationFailure(ctx, throwable, "reading", queueName, setupId));
     }
 
@@ -1958,7 +1931,8 @@ public class ManagementApiHandler {
                 .onSuccess(response -> ctx.response()
                         .setStatusCode(200)
                         .putHeader("content-type", "application/json")
-                        .end(response.encode()))
+                        .end(response.encode())
+                        .onFailure(ManagementApiHandler::reportWriteFailure))
                 .onFailure(throwable -> sendQueueOperationFailure(ctx, throwable, "reading consumers of", queueName, setupId));
     }
 
@@ -1992,7 +1966,8 @@ public class ManagementApiHandler {
                 .onSuccess(response -> ctx.response()
                         .setStatusCode(200)
                         .putHeader("content-type", "application/json")
-                        .end(response.encode()))
+                        .end(response.encode())
+                        .onFailure(ManagementApiHandler::reportWriteFailure))
                 .onFailure(throwable -> sendQueueOperationFailure(ctx, throwable, "reading bindings of", queueName, setupId));
     }
 
@@ -2063,7 +2038,8 @@ public class ManagementApiHandler {
                 .onSuccess(response -> ctx.response()
                         .setStatusCode(200)
                         .putHeader("content-type", "application/json")
-                        .end(response.encode()))
+                        .end(response.encode())
+                        .onFailure(ManagementApiHandler::reportWriteFailure))
                 .onFailure(throwable -> {
                     if (throwable instanceof ResponseException re) {
                         sendError(ctx, re.statusCode, re.getMessage());
@@ -2134,7 +2110,8 @@ public class ManagementApiHandler {
                     ctx.response()
                         .setStatusCode(200)
                         .putHeader("content-type", "application/json")
-                        .end(response.encode());
+                        .end(response.encode())
+                        .onFailure(ManagementApiHandler::reportWriteFailure);
                 })
                 .onFailure(throwable -> {
                     if (throwable instanceof ResponseException re) {
@@ -2198,7 +2175,8 @@ public class ManagementApiHandler {
                 .onSuccess(response -> ctx.response()
                         .setStatusCode(200)
                         .putHeader("content-type", "application/json")
-                        .end(response.encode()))
+                        .end(response.encode())
+                        .onFailure(ManagementApiHandler::reportWriteFailure))
                 .onFailure(error -> {
                     logger.error("\u274c Failed to pause queue: {}", queueName, error);
                     sendError(ctx, 503, "Failed to pause queue: " + error.getMessage());
@@ -2258,7 +2236,8 @@ public class ManagementApiHandler {
                 .onSuccess(response -> ctx.response()
                         .setStatusCode(200)
                         .putHeader("content-type", "application/json")
-                        .end(response.encode()))
+                        .end(response.encode())
+                        .onFailure(ManagementApiHandler::reportWriteFailure))
                 .onFailure(error -> {
                     logger.error("\u274c Failed to resume queue: {}", queueName, error);
                     sendError(ctx, 503, "Failed to resume queue: " + error.getMessage());
@@ -2270,62 +2249,7 @@ public class ManagementApiHandler {
      * DELETE /api/v1/queues/:setupId/:queueName
      */
     public void deleteQueueByName(RoutingContext ctx) {
-        String setupId = ctx.pathParam("setupId");
-        String queueName = ctx.pathParam("queueName");
-
-        logger.info("Delete queue requested for setup: {}, queue: {}", setupId, queueName);
-
-        setupService.getSetupResult(setupId)
-                .compose(setupResult -> {
-                    if (setupResult.getStatus() != DatabaseSetupStatus.ACTIVE) {
-                        return Future.failedFuture(new ResponseException(404, "Setup not found or not active: " + setupId));
-                    }
-                    QueueFactory queueFactory = setupResult.getQueueFactories().get(queueName);
-                    if (queueFactory == null) {
-                        return Future.failedFuture(new ResponseException(404, "Queue not found: " + queueName));
-                    }
-                    String implementationType = queueFactory.getImplementationType();
-                    logger.info("Deleting queue: {} (type: {}) in setup: {}", queueName, implementationType, setupId);
-                    return queueFactory.countMessages(queueName)
-                            .compose(messageCount -> {
-                                if (messageCount > 0) {
-                                    logger.warn("Queue {} has {} messages. Deleting anyway.", queueName, messageCount);
-                                }
-                                return queueFactory.purgeMessages(queueName);
-                            })
-                            .compose(deletedCount -> {
-                                logger.info("Deleted {} messages from queue: {}", deletedCount, queueName);
-                                try {
-                                    queueFactory.close();
-                                } catch (Exception e) {
-                                    return Future.failedFuture(new ResponseException(503,
-                                            "Failed to clean up queue resources: " + e.getMessage()));
-                                }
-                                setupResult.getQueueFactories().remove(queueName);
-                                logger.info("Queue {} deleted successfully from setup {}", queueName, setupId);
-                                return Future.succeededFuture(new JsonObject()
-                                        .put("message", "Queue '" + queueName + "' deleted successfully from setup '" + setupId + "' (" + deletedCount + " messages deleted)")
-                                        .put("queueName", queueName)
-                                        .put("setupId", setupId)
-                                        .put("deletedMessages", deletedCount)
-                                        .put("timestamp", System.currentTimeMillis()));
-                            });
-                })
-                .onSuccess(response -> {
-                    publishManagementEvent("queue", "deletion", "completed", queueName, setupId);
-                    ctx.response()
-                        .setStatusCode(200)
-                        .putHeader("content-type", "application/json")
-                        .end(response.encode());
-                })
-                .onFailure(throwable -> {
-                    if (throwable instanceof ResponseException re) {
-                        sendError(ctx, re.statusCode, re.getMessage());
-                    } else {
-                        logger.error("Error deleting queue for setup: {}, queue: {}", setupId, queueName, throwable);
-                        sendError(ctx, 503, "Failed to delete queue: " + throwable.getMessage());
-                    }
-                });
+        deleteQueue(ctx);
     }
 
     /**
@@ -2374,6 +2298,8 @@ public class ManagementApiHandler {
                                            String queueName, String setupId) {
         if (failure instanceof ResponseException re) {
             sendError(ctx, re.statusCode, re.getMessage());
+        } else if (failure instanceof java.util.NoSuchElementException && "deleting".equals(operation)) {
+            sendError(ctx, 404, "Queue not found: " + queueName);
         } else if (isSetupNotFoundError(failure)) {
             sendError(ctx, 404, "Setup not found: " + setupId);
         } else {
@@ -2445,6 +2371,10 @@ public class ManagementApiHandler {
                 .put("timestamp", System.currentTimeMillis()));
     }
 
+    private static void reportWriteFailure(Throwable failure) {
+        logger.warn("Failed to send HTTP response", failure);
+    }
+
     /**
      * Sends an error response.
      */
@@ -2456,6 +2386,7 @@ public class ManagementApiHandler {
         ctx.response()
                 .setStatusCode(statusCode)
                 .putHeader("content-type", "application/json")
-                .end(error.encode());
+                .end(error.encode())
+                .onFailure(ManagementApiHandler::reportWriteFailure);
     }
 }

@@ -1,11 +1,9 @@
 package dev.mars.peegeeq.db.setup;
 
+import dev.mars.peegeeq.db.config.PeeGeeQConfiguration;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
-import io.vertx.pgclient.PgBuilder;
 import io.vertx.pgclient.PgConnectOptions;
-import io.vertx.sqlclient.Pool;
-import io.vertx.sqlclient.PoolOptions;
 import io.vertx.sqlclient.SqlConnection;
 import io.vertx.sqlclient.Tuple;
 import org.slf4j.Logger;
@@ -34,8 +32,14 @@ public class DatabaseTemplateManager {
     );
 
     private final Vertx vertx;
+    private final PgAdminPool admin;
 
     public DatabaseTemplateManager(Vertx vertx) {
+        this(vertx, new PgAdminPool(vertx, PeeGeeQConfiguration.defaults()));
+    }
+
+    DatabaseTemplateManager(Vertx vertx, PgAdminPool admin) {
+        this.admin = admin;
         this.vertx = vertx;
     }
 
@@ -44,7 +48,13 @@ public class DatabaseTemplateManager {
                                                    String templateName,
                                                    String encoding,
                                                    Map<String, String> options) {
+        return createDatabaseFromTemplate(host, port, username, password, newDatabaseName, templateName,
+                encoding, options, false);
+    }
 
+    Future<Void> createDatabaseFromTemplate(String host, int port, String username, String password,
+                                             String newDatabaseName, String templateName, String encoding,
+                                             Map<String, String> options, boolean sslEnabled) {
         // Validate identifiers to prevent SQL injection (C1 remediation)
         validateDatabaseIdentifier(newDatabaseName, "database");
         if (templateName != null) {
@@ -62,15 +72,10 @@ public class DatabaseTemplateManager {
             .setPort(port)
             .setDatabase("postgres")  // System database
             .setUser(username)
-            .setPassword(password);
+            .setPassword(password)
+            .setSslMode(sslEnabled ? io.vertx.pgclient.SslMode.REQUIRE : io.vertx.pgclient.SslMode.DISABLE);
 
-        Pool adminPool = PgBuilder.pool()
-            .with(new PoolOptions().setMaxSize(1))
-            .connectingTo(adminOptions)
-            .using(vertx)
-            .build();
-
-        return adminPool.withConnection(connection -> {
+        return admin.maintenance(adminOptions, connection -> {
             return databaseExists(connection, newDatabaseName)
                 .compose(exists -> {
                     if (exists) {
@@ -107,8 +112,7 @@ public class DatabaseTemplateManager {
                             return Future.<Void>succeededFuture();
                         });
                 });
-        })
-                .eventually(adminPool::close);
+        });
     }
 
     /**
@@ -201,6 +205,11 @@ public class DatabaseTemplateManager {
     }
 
     public Future<Void> dropDatabaseFromAdmin(String host, int port, String username, String password, String databaseName) {
+        return dropDatabaseFromAdmin(host, port, username, password, databaseName, false);
+    }
+
+    Future<Void> dropDatabaseFromAdmin(String host, int port, String username, String password,
+                                       String databaseName, boolean sslEnabled) {
         logger.info("Dropping database: {}", databaseName);
 
         // Connect to postgres system database for admin operations
@@ -209,18 +218,12 @@ public class DatabaseTemplateManager {
             .setPort(port)
             .setDatabase("postgres")  // System database
             .setUser(username)
-            .setPassword(password);
+            .setPassword(password)
+            .setSslMode(sslEnabled ? io.vertx.pgclient.SslMode.REQUIRE : io.vertx.pgclient.SslMode.DISABLE);
 
-        Pool adminPool = PgBuilder.pool()
-            .with(new PoolOptions().setMaxSize(1))
-            .connectingTo(adminOptions)
-            .using(vertx)
-            .build();
-
-        return adminPool.withConnection(connection -> {
+        return admin.maintenance(adminOptions, connection -> {
             return dropDatabase(connection, databaseName);
-        })
-        .eventually(adminPool::close);
+        });
     }
 
     private String buildCreateDatabaseSql(String dbName, String template,

@@ -24,7 +24,6 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import io.vertx.core.Future;
 import io.vertx.core.json.JsonObject;
 import io.vertx.core.json.JsonArray;
-import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.Tuple;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -155,7 +154,6 @@ public class PgNativeQueueProducer<T> implements dev.mars.peegeeq.api.messaging.
             JsonObject headersJson = headersToJsonObject(headers);
             String finalCorrelationId = correlationId != null ? correlationId : messageId;
 
-            final Pool pool = poolAdapter.getPoolOrThrow();
 
             // Channel derived from the shared single source (63-byte-safe truncation);
             // the configuration is required at construction — no fallback
@@ -183,7 +181,7 @@ public class PgNativeQueueProducer<T> implements dev.mars.peegeeq.api.messaging.
                 // experiences — and recorded via the timed overload below.
                 long sendStartNanos = System.nanoTime();
                 // Use withTransaction for automatic commit/rollback and search_path support
-                return pool.<Void>withTransaction(conn ->
+                return poolAdapter.<Void>transaction(conn ->
                     conn.preparedQuery(sql)
                         .execute(params)
                         .compose(result -> {
@@ -236,7 +234,6 @@ public class PgNativeQueueProducer<T> implements dev.mars.peegeeq.api.messaging.
             JsonObject headersJson = headersToJsonObject(headers);
             String finalCorrelationId = correlationId != null ? correlationId : messageId;
 
-            final Pool pool = poolAdapter.getPoolOrThrow();
 
             // Channel derived from the shared single source (63-byte-safe truncation);
             // the configuration is required at construction — no fallback
@@ -289,6 +286,7 @@ public class PgNativeQueueProducer<T> implements dev.mars.peegeeq.api.messaging.
                     INSERT INTO queue_messages
                     (topic, payload, headers, correlation_id, message_group, status, created_at, visible_at, priority, idempotency_key)
                     VALUES ($1, $2::jsonb, $3::jsonb, $4, $5, 'AVAILABLE', $6, $7, $8, $9)
+                    ON CONFLICT (topic, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
                     RETURNING id
                     """;
 
@@ -308,10 +306,14 @@ public class PgNativeQueueProducer<T> implements dev.mars.peegeeq.api.messaging.
                 // experiences — and recorded via the timed overload below.
                 long sendStartNanos = System.nanoTime();
                 // Use withTransaction for automatic commit/rollback and search_path support
-                return pool.<Void>withTransaction(conn ->
+                return poolAdapter.<Void>transaction(conn ->
                     conn.preparedQuery(sql)
                         .execute(params)
                         .compose(result -> {
+                            if (result.rowCount() == 0 && idempotencyKey != null) {
+                                metrics.recordMessageDuplicate(topic);
+                                return Future.succeededFuture();
+                            }
                         // Get the auto-generated ID from the database
                         Long generatedId = result.iterator().next().getLong("id");
                         logger.debug("Message sent to topic {} with group {}: {} (DB ID: {})", topic, messageGroup,
@@ -330,24 +332,7 @@ public class PgNativeQueueProducer<T> implements dev.mars.peegeeq.api.messaging.
                                 "Failed to send notification for message {} (DB ID: {}): {}",
                                 messageId, generatedId, notifyError.getMessage()))
                             .mapEmpty();
-                        })
-                        .transform(ar -> {
-                                if (ar.failed()) {
-                                    Throwable error = ar.cause();
-                                    // Check if this is a duplicate idempotency key error (Phase 2: Message Deduplication)
-                                    // PostgreSQL error code 23505 = unique_violation
-                                    String errorMsg = error.getMessage();
-                                    if (errorMsg != null && errorMsg.contains("idx_queue_messages_idempotency_key")) {
-                                        logger.info("Duplicate idempotency key detected for topic {}: {} - message already exists",
-                                                topic, idempotencyKey);
-                                        // Return success - message already exists with this idempotency key
-                                        return Future.<Void>succeededFuture(null);
-                                    }
-                                    // Re-throw other errors
-                                    return Future.<Void>failedFuture(error);
-                                }
-                                return Future.<Void>succeededFuture(null);
-                            }))
+                        }))
                     .onFailure(error -> {
                         String errorMsg = error.getMessage();
                         if (closed && errorMsg != null && (errorMsg.contains("Pool closed") ||

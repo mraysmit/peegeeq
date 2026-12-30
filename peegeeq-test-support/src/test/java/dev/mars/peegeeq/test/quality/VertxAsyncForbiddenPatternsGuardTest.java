@@ -19,6 +19,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.function.ToIntFunction;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -197,8 +198,66 @@ class VertxAsyncForbiddenPatternsGuardTest {
         }
     }
 
+    private static final Pattern FAILURE_HANDLER = Pattern.compile("\\.\\s*onFailure\\s*\\(");
+    private static final Pattern COMPLETE_NOW = Pattern.compile("(?:\\.\\s*completeNow\\s*\\(|::\\s*completeNow\\b)");
+    private static final Pattern ASSERTION = Pattern.compile("\\bassert\\w*\\s*\\(");
+
+    @Test
+    void failureHandlersCannotCompleteTestsWithoutAnAssertion() throws IOException {
+        List<String> offenders = testSourceOffenders(
+                VertxAsyncForbiddenPatternsGuardTest::uncheckedCompletions, "unchecked failure completion");
+        if (!offenders.isEmpty()) {
+            fail("Propagate the failure with failNow or assert the expected failure before completing.\n"
+                    + String.join("\n", offenders));
+        }
+    }
+
+    @Test
+    void checksOnlyTheFailureHandlerBody() {
+        org.junit.jupiter.api.Assertions.assertEquals(2, uncheckedCompletions(maskNonCode("""
+                work.onFailure(err -> {
+                    if (unexpected(err)) { ctx.failNow(err); }
+                    else { /* assertTrue(true); */ ctx.completeNow(); }
+                });
+                work.onFailure(err -> ctx.completeNow());
+                """)));
+        org.junit.jupiter.api.Assertions.assertEquals(0, uncheckedCompletions(maskNonCode("""
+                if (active) { work.onFailure(err -> { ctx.failNow(err); }); }
+                else { ctx.completeNow(); }
+                work.onFailure(err -> ctx.verify(() -> {
+                    assertInstanceOf(IllegalArgumentException.class, err);
+                    ctx.completeNow();
+                }));
+                """)));
+    }
+
+    private static int uncheckedCompletions(String masked) {
+        Matcher start = FAILURE_HANDLER.matcher(masked);
+        int count = 0;
+        while (start.find()) {
+            int end = start.end();
+            int depth = 1;
+            while (depth > 0 && end < masked.length()) {
+                char token = masked.charAt(end++);
+                if (token == '(') depth++;
+                if (token == ')') depth--;
+            }
+            if (depth != 0) throw new IllegalStateException("Unclosed failure handler at " + start.start());
+            String body = masked.substring(start.end(), end - 1);
+            Matcher completion = COMPLETE_NOW.matcher(body);
+            while (completion.find()) {
+                if (!ASSERTION.matcher(body.substring(0, completion.start())).find()) count++;
+            }
+        }
+        return count;
+    }
+
     /** One line per test source file that contains {@code pattern} outside comments and strings. */
     private static List<String> testSourceOffenders(Pattern pattern, String label) throws IOException {
+        return testSourceOffenders(source -> Math.toIntExact(pattern.matcher(source).results().count()), label);
+    }
+
+    private static List<String> testSourceOffenders(ToIntFunction<String> scan, String label) throws IOException {
         Path workspaceRoot = locateWorkspaceRoot();
         List<String> offenders = new ArrayList<>();
         try (Stream<Path> modules = Files.list(workspaceRoot)) {
@@ -217,9 +276,7 @@ class VertxAsyncForbiddenPatternsGuardTest {
                             .filter(p -> !p.toString().replace('\\', '/').contains("/.history/"))
                             .filter(p -> !p.toString().replace('\\', '/').contains("/target/"))
                             .toList()) {
-                        int count = 0;
-                        Matcher m = pattern.matcher(maskNonCode(Files.readString(file, StandardCharsets.UTF_8)));
-                        while (m.find()) count++;
+                        int count = scan.applyAsInt(maskNonCode(Files.readString(file, StandardCharsets.UTF_8)));
                         if (count > 0) {
                             offenders.add("  " + workspaceRoot.relativize(file).toString().replace('\\', '/')
                                     + "  " + label + " x" + count);

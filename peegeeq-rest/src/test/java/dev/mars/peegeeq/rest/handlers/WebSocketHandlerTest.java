@@ -367,6 +367,77 @@ class WebSocketHandlerTest {
 
     @Test
     @Order(6)
+    @Timeout(value = 5, timeUnit = TimeUnit.SECONDS)
+    void invalidQueuePathClosesBeforeOpeningBrowser(VertxTestContext testContext) {
+        WebSocketConnectOptions options = new WebSocketConnectOptions()
+                .setHost("localhost").setPort(TEST_PORT)
+                .setURI("/ws/queues/" + testSetupId + "/" + testQueueName + "/extra");
+        wsClient.connect(options).onSuccess(ws -> {
+            ws.exceptionHandler(testContext::failNow);
+            ws.textMessageHandler(frame ->
+                    testContext.failNow(new AssertionError("Invalid path received a frame: " + frame)));
+            ws.closeHandler(v -> testContext.verify(() -> {
+                assertEquals(4000, ws.closeStatusCode().intValue());
+                testContext.completeNow();
+            }));
+        }).onFailure(testContext::failNow);
+    }
+
+    @Test
+    @Order(7)
+    @Timeout(value = 5, timeUnit = TimeUnit.SECONDS)
+    void healthFrameArrivesBeforeClose(VertxTestContext testContext) {
+        WebSocketConnectOptions options = new WebSocketConnectOptions()
+                .setHost("localhost").setPort(TEST_PORT).setURI("/ws/health");
+        AtomicReference<JsonObject> response = new AtomicReference<>();
+        wsClient.connect(options).onSuccess(ws -> {
+            ws.exceptionHandler(testContext::failNow);
+            ws.textMessageHandler(frame -> testContext.verify(() -> {
+                assertTrue(response.compareAndSet(null, new JsonObject(frame)));
+            }));
+            ws.closeHandler(v -> testContext.verify(() -> {
+                JsonObject health = response.getAcquire();
+                assertNotNull(health);
+                assertEquals("UP", health.getString("status"));
+                assertEquals("websocket", health.getString("type"));
+                testContext.completeNow();
+            }));
+        }).onFailure(testContext::failNow);
+    }
+
+    @Test
+    @Order(8)
+    @Timeout(value = 5, timeUnit = TimeUnit.SECONDS)
+    void resubscribeStartsANewBrowserOnTheSameSocket(VertxTestContext context) {
+        WebSocketConnectOptions options = new WebSocketConnectOptions()
+                .setHost("localhost").setPort(TEST_PORT)
+                .setURI("/ws/queues/" + testSetupId + "/" + testQueueName);
+        var initial = new java.util.concurrent.atomic.AtomicBoolean(true);
+        wsClient.connect(options).onSuccess(ws -> {
+            ws.exceptionHandler(context::failNow);
+            ws.textMessageHandler(frame -> context.verify(() -> {
+                JsonObject message = new JsonObject(frame);
+                String type = message.getString("type");
+                if ("subscribed".equals(type) && message.containsKey("queueName")) {
+                    assertEquals(testQueueName, message.getString("queueName"));
+                    if (initial.getAndSet(false)) {
+                        ws.writeTextMessage(new JsonObject().put("type", "unsubscribe").encode())
+                                .onFailure(context::failNow);
+                    } else {
+                        ws.close().onComplete(context.succeedingThenComplete());
+                    }
+                } else if ("unsubscribed".equals(type)) {
+                    ws.writeTextMessage(new JsonObject().put("type", "subscribe").encode())
+                            .onFailure(context::failNow);
+                } else if ("error".equals(type)) {
+                    context.failNow(new AssertionError(frame));
+                }
+            }));
+        }).onFailure(context::failNow);
+    }
+
+    @Test
+    @Order(9)
     void testWebSocketPathRejectsPlainHttpRequest(Vertx vertx, VertxTestContext testContext) {
         logger.info("=== Test 6: WebSocket Path Rejects Plain HTTP Request ===");
 

@@ -1,5 +1,6 @@
 package dev.mars.peegeeq.servicemanager.routing;
 
+import dev.mars.peegeeq.servicemanager.config.ServiceManagerConfig;
 import dev.mars.peegeeq.servicemanager.discovery.ConsulServiceDiscovery;
 import dev.mars.peegeeq.servicemanager.model.PeeGeeQInstance;
 import io.vertx.core.Future;
@@ -38,7 +39,7 @@ public class ConnectionRouter {
     private final ConcurrentHashMap<String, Instant> lastRequestTimes = new ConcurrentHashMap<>();
     
     public ConnectionRouter(ConsulServiceDiscovery serviceDiscovery, WebClient webClient) {
-        this(serviceDiscovery, webClient, LoadBalancingStrategy.ROUND_ROBIN, 10000, 3);
+        this(serviceDiscovery, webClient, LoadBalancingStrategy.ROUND_ROBIN, new ServiceManagerConfig().getRequestTimeout(), 3);
     }
     
     public ConnectionRouter(ConsulServiceDiscovery serviceDiscovery, WebClient webClient, 

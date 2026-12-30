@@ -24,7 +24,9 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.core.json.JsonObject;
-import io.vertx.sqlclient.Pool;
+import io.vertx.sqlclient.SqlConnection;
+import java.util.function.Function;
+import dev.mars.peegeeq.db.provider.PgDatabaseService;
 import io.vertx.sqlclient.RowSet;
 import io.vertx.sqlclient.Row;
 import io.vertx.sqlclient.TransactionPropagation;
@@ -208,8 +210,7 @@ public class OutboxProducer<T> implements dev.mars.peegeeq.api.messaging.Message
                     idempotencyKey);
 
             long sendStartNanos = System.nanoTime();
-            return getReactivePoolFuture()
-                    .compose(pool -> pool.preparedQuery(OUTBOX_INSERT_SQL).execute(params))
+            return insert(params, null)
                     .map(rows -> {
                         logSendOutcome(rows, finalCorrelationId, idempotencyKey, sendStartNanos);
                         return (Void) null;
@@ -223,7 +224,7 @@ public class OutboxProducer<T> implements dev.mars.peegeeq.api.messaging.Message
     }
 
     /**
-     * Sends a message inside its own dedicated transaction using Pool.withTransaction().
+     * Sends a message inside its own dedicated transaction using the connection manager.
      * This wraps the outbox insert in an isolated transaction it does NOT participate
      * in any caller-initiated transaction. For true transactional outbox semantics
      * (atomicity with business writes), use {@link #sendInExistingTransaction} instead.
@@ -289,7 +290,7 @@ public class OutboxProducer<T> implements dev.mars.peegeeq.api.messaging.Message
     }
 
     /**
-     * Core own-transaction implementation using Pool.withTransaction().
+     * Core own-transaction implementation using the connection manager.
      * Uses ON CONFLICT for SQL-native idempotency handling.
      */
     private Future<Void> sendInOwnTransactionInternal(T payload, Map<String, String> headers,
@@ -337,15 +338,7 @@ public class OutboxProducer<T> implements dev.mars.peegeeq.api.messaging.Message
                     idempotencyKey);
 
             long sendStartNanos = System.nanoTime();
-            return getReactivePoolFuture().compose(pool -> {
-                if (propagation != null) {
-                    return pool.withTransaction(propagation,
-                            client -> client.preparedQuery(OUTBOX_INSERT_SQL).execute(params));
-                } else {
-                    return pool.withTransaction(
-                            client -> client.preparedQuery(OUTBOX_INSERT_SQL).execute(params));
-                }
-            })
+            return insert(params, propagation)
             .map(rows -> {
                 logSendOutcome(rows, finalCorrelationId, idempotencyKey, sendStartNanos);
                 return (Void) null;
@@ -457,43 +450,31 @@ public class OutboxProducer<T> implements dev.mars.peegeeq.api.messaging.Message
         logger.info("Closed outbox producer for topic: {}", topic);
     }
 
-    /**
-     * Reactive acquisition of the pool without blocking.
-     * Uses clientId for pool lookup - null clientId is resolved to the default pool
-     * by PgClientFactory.
-     *
-     * @return Future that completes with the Pool instance
-     */
-    private Future<Pool> getReactivePoolFuture() {
-        // clientId can be null - PgClientFactory/ConnectionProvider resolves null to
-        // the default pool
-        if (databaseService != null) {
-            return databaseService.getConnectionProvider().getReactivePool(clientId);
-        }
-        if (clientFactory != null) {
-            try {
-                var connectionConfig = clientFactory.getConnectionConfig(clientId);
-                var poolConfig = clientFactory.getPoolConfig(clientId);
-                if (connectionConfig == null) {
-                    String poolName = clientId != null ? clientId : "default";
-                    return Future.failedFuture(
-                            new IllegalStateException("Connection configuration '" + poolName + "' not found"));
-                }
-                if (poolConfig == null) {
-                    poolConfig = new dev.mars.peegeeq.db.config.PgPoolConfig.Builder().build();
-                }
-                // Use clientId for pool creation - null is resolved to default by
-                // PgConnectionManager
-                String resolvedClientId = clientId != null ? clientId
-                        : dev.mars.peegeeq.db.PeeGeeQDefaults.DEFAULT_POOL_ID;
-                Pool pool = clientFactory.getConnectionManager()
-                        .getOrCreateReactivePool(resolvedClientId, connectionConfig, poolConfig);
-                return Future.succeededFuture(pool);
-            } catch (Exception e) {
-                return Future.failedFuture(e);
+    private Future<RowSet<Row>> insert(Tuple params, TransactionPropagation propagation) {
+        Function<SqlConnection, Future<RowSet<Row>>> operation =
+                connection -> connection.preparedQuery(OUTBOX_INSERT_SQL).execute(params);
+
+        // Vert.x 5.1 stores caller-owned CONTEXT transactions here. Let Vert.x join
+        // an existing transaction. A new transaction belongs to the connection manager.
+        if (propagation == TransactionPropagation.CONTEXT
+                && Vertx.currentContext() instanceof io.vertx.core.internal.ContextInternal context
+                && context.getLocal(io.vertx.sqlclient.impl.TransactionPropagationLocal.KEY) != null) {
+            if (databaseService != null) {
+                return databaseService.getConnectionProvider().getReactivePool(clientId)
+                        .compose(pool -> pool.withTransaction(propagation, operation));
             }
+            return clientFactory.getPool(clientId).orElseThrow().withTransaction(propagation, operation);
         }
-        return Future.failedFuture(new IllegalStateException("No client factory or database service available"));
+        if (databaseService instanceof PgDatabaseService postgres) {
+            return postgres.getClientFactory().getConnectionManager().withTransaction(clientId, operation);
+        }
+        if (databaseService != null) {
+            return databaseService.getConnectionProvider().withTransaction(clientId, operation);
+        }
+        if (clientFactory == null) {
+            return Future.failedFuture(new IllegalStateException("No client factory or database service available"));
+        }
+        return clientFactory.getConnectionManager().withTransaction(clientId, operation);
     }
 
     /**

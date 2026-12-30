@@ -1,6 +1,9 @@
 package dev.mars.peegeeq.db.setup;
 
 import dev.mars.peegeeq.api.database.DatabaseConfig;
+import dev.mars.peegeeq.api.database.ConnectionPoolConfig;
+import dev.mars.peegeeq.db.config.PeeGeeQConfiguration;
+import java.time.Duration;
 import dev.mars.peegeeq.api.database.DatabaseService;
 import dev.mars.peegeeq.api.database.QueueConfig;
 import dev.mars.peegeeq.api.messaging.ConsumerGroup;
@@ -271,6 +274,109 @@ class SetupQueueFactoryFailureIntegrationTest extends BaseIntegrationTest {
                 .transform(TestCleanup.cleanup(() -> service.close()))
                 .onSuccess(v -> ctx.completeNow())
                 .onFailure(ctx::failNow);
+    }
+
+    @Test
+    void queueFactoriesReceiveIsolatedSettingsOnCreateAndReconnect(VertxTestContext ctx) {
+        String id = "scoped_" + System.currentTimeMillis();
+        var service = new PeeGeeQDatabaseSetupService();
+        var seen = new java.util.ArrayList<PeeGeeQConfiguration>();
+        service.addFactoryRegistration(registrar -> registrar.registerFactory("native", (database, options) -> {
+            seen.add((PeeGeeQConfiguration) options.get("peeGeeQConfiguration"));
+            return new WorkingQueueFactory(database);
+        }));
+        var db = new DatabaseConfig.Builder().host(getPostgres().getHost()).port(getPostgres().getFirstMappedPort())
+                .username(getPostgres().getUsername()).password(getPostgres().getPassword()).databaseName(id)
+                .schema(PostgreSQLTestConstants.TEST_SCHEMA)
+                .poolConfig(new ConnectionPoolConfig(0, 4, Duration.ofMinutes(2),
+                        Duration.ofSeconds(7), Duration.ofSeconds(9))).build();
+        var queues = List.of(
+                new QueueConfig.Builder().queueName("early").implementationType("native").maxRetries(1)
+                        .visibilityTimeoutSeconds(11).batchSize(2).pollingInterval(Duration.ofSeconds(2)).build(),
+                new QueueConfig.Builder().queueName("late").implementationType("native").maxRetries(6)
+                        .visibilityTimeoutSeconds(57).batchSize(8).pollingInterval(Duration.ofSeconds(8)).build());
+        var request = new DatabaseSetupRequest(id, db, queues, List.of(), Map.of());
+        service.createCompleteSetup(request)
+                .compose(created -> service.detachSetup(id))
+                .compose(v -> service.connectToExistingSetup(request))
+                .map(connected -> {
+                    assertEquals(4, seen.size());
+                    for (var expected : queues) {
+                        assertEquals(2, seen.stream().filter(config -> {
+                            var actual = config.getQueueConfig();
+                            return actual.getBatchSize() == expected.getBatchSize()
+                                    && actual.getMaxRetries() == expected.getMaxRetries()
+                                    && actual.getPollingInterval().equals(expected.getPollingInterval())
+                                    && actual.getVisibilityTimeout().equals(expected.getVisibilityTimeout());
+                        }).count());
+                    }
+                    for (var config : seen) {
+                        assertEquals(4, config.getPoolConfig().getMaxSize());
+                        assertEquals(Duration.ofSeconds(7), config.getPoolConfig().getConnectionTimeout());
+                        assertEquals(Duration.ofSeconds(9), config.getPoolConfig().getIdleTimeout());
+                        assertEquals(Duration.ofMinutes(2), config.getPoolConfig().getMaxLifetime());
+                        assertEquals(db.getPassword(), config.getDatabaseConfig().getPassword());
+                    }
+                    return (Void) null;
+                }).transform(TestCleanup.cleanup(service::close))
+                .onComplete(ctx.succeeding(v -> ctx.completeNow()));
+    }
+
+    @Test
+    void rememberedSetupRestoresPoolLimits(VertxTestContext ctx) {
+        String id = "remember_" + System.currentTimeMillis();
+        var registry = new DatabaseConfig.Builder().host(getPostgres().getHost())
+                .port(getPostgres().getFirstMappedPort()).databaseName(getPostgres().getDatabaseName())
+                .username(getPostgres().getUsername()).password(getPostgres().getPassword()).schema(id).build();
+        var db = new DatabaseConfig.Builder().host(registry.getHost()).port(registry.getPort())
+                .username(registry.getUsername()).password(registry.getPassword()).databaseName(id).schema(id)
+                .poolConfig(new ConnectionPoolConfig(0, 3, null, Duration.ofSeconds(7), Duration.ZERO)).build();
+        var writer = new PeeGeeQDatabaseSetupService(null, registry, ref -> Future.succeededFuture(db.getPassword()));
+        var reader = new PeeGeeQDatabaseSetupService(null, registry, ref -> Future.succeededFuture(db.getPassword()));
+        writer.createCompleteSetup(new DatabaseSetupRequest(id, db, List.of(), List.of(), Map.of(), true, "ref"))
+                .transform(TestCleanup.cleanup(writer::close))
+                .compose(v -> reader.reloadPersistedSetups())
+                .compose(report -> reader.getDatabaseConfig(id))
+                .map(actual -> {
+                    assertEquals(3, actual.getPoolConfig().getMaxSize());
+                    assertEquals(Duration.ofSeconds(7), actual.getPoolConfig().getConnectionTimeout());
+                    assertEquals(Duration.ZERO, actual.getPoolConfig().getIdleTimeout());
+                    assertNull(actual.getPoolConfig().getMaxLifetime());
+                    return (Void) null;
+                }).transform(TestCleanup.cleanup(reader::close))
+                .onComplete(ctx.succeeding(v -> ctx.completeNow()));
+    }
+
+    @Test
+    void failedCloseRestoresQueueAndAllowsRetry(VertxTestContext ctx) {
+        String id = "retry_" + System.currentTimeMillis();
+        var service = new PeeGeeQDatabaseSetupService();
+        var first = new java.util.concurrent.atomic.AtomicBoolean(true);
+        service.addFactoryRegistration(registrar -> registrar.registerFactory("native", (database, options) ->
+                first.getAndSet(false) ? new WorkingQueueFactory(database) {
+                    @Override
+                    public Future<Void> close() {
+                        return Future.failedFuture(new IllegalStateException("failed close"));
+                    }
+                } : new WorkingQueueFactory(database)));
+        var queue = new QueueConfig.Builder().queueName("retry_queue").implementationType("native").build();
+        var request = new DatabaseSetupRequest(id, setupDb(id), List.of(queue), List.of(), Map.of());
+        service.createCompleteSetup(request).compose(setup -> {
+            var original = setup.getQueueFactories().get("retry_queue");
+            return service.removeQueue(id, "retry_queue").transform(result -> {
+                assertInstanceOf(IllegalStateException.class, result.cause());
+                assertNotNull(setup.getQueueConfig("retry_queue"));
+                assertNotSame(original, setup.getQueueFactories().get("retry_queue"));
+                return service.removeQueue(id, "retry_queue");
+            });
+        }).compose(v -> service.detachSetup(id))
+                .compose(v -> service.connectToExistingSetup(request))
+                .map(reloaded -> {
+                    assertFalse(reloaded.getQueueFactories().containsKey("retry_queue"));
+                    assertNull(reloaded.getQueueConfig("retry_queue"));
+                    return (Void) null;
+                }).transform(TestCleanup.cleanup(service::close))
+                .onComplete(ctx.succeeding(v -> ctx.completeNow()));
     }
 
     /** Queue factory that creates successfully. Its messaging operations are not exercised. */

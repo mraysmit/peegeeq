@@ -38,6 +38,9 @@ public class WebSocketConnection {
     
     // Non-destructive live observer (QueueBrowser.tail()). Never consumes/acks messages.
     private QueueBrowser<Object> browser;
+    private volatile long observationId;
+    private volatile boolean observing;
+    private final java.util.concurrent.atomic.AtomicBoolean cleanedUp = new java.util.concurrent.atomic.AtomicBoolean();
     
     // Statistics
     private volatile long messagesReceived = 0;
@@ -106,18 +109,17 @@ public class WebSocketConnection {
         
         try {
             webSocket.writeTextMessage(message.encode())
-                    .onFailure(writeFailure -> {
-                        logger.error("Error sending message to WebSocket connection {}: {}",
-                                connectionId, writeFailure.getMessage(), writeFailure);
-                        active = false;
+                    .onSuccess(v -> {
+                        messagesSent++;
+                        updateActivity();
+                    })
+                    .onFailure(error -> {
+                        logger.warn("WebSocket write failed for {}", connectionId, error);
+                        cleanup();
                     });
-            messagesSent++;
-            updateActivity();
-
-            logger.trace("Sent message to WebSocket connection {}: {}", connectionId, message.encode());
         } catch (Exception e) {
-            logger.error("Error sending message to WebSocket connection {}: {}", connectionId, e.getMessage(), e);
-            active = false;
+            logger.warn("WebSocket write failed for {}", connectionId, e);
+            cleanup();
         }
     }
     
@@ -210,30 +212,41 @@ public class WebSocketConnection {
         return true;
     }
     
-    /**
-     * Cleans up resources associated with this connection.
-     */
-    public void cleanup() {
-        logger.debug("Cleaning up WebSocket connection: {}", connectionId);
-        
-        active = false;
+    boolean needsObservation() {
+        return !observing && isHealthy();
+    }
+
+    long beginObservation() {
+        observing = true;
+        return ++observationId;
+    }
+
+    boolean isObserving(long id) {
+        return observing && id == observationId && isHealthy();
+    }
+
+    void stopObserving() {
+        observing = false;
         subscribed = false;
-        
-        // Close the non-destructive tail observer if it exists (stops observing; consumes nothing)
-        if (browser != null) {
+        QueueBrowser<Object> current = browser;
+        browser = null;
+        if (current != null) {
             try {
-                browser.close();
-                logger.debug("Closed tail browser for connection: {}", connectionId);
-            } catch (Exception e) {
-                logger.warn("Error closing tail browser for connection {}: {}", connectionId, e.getMessage());
+                current.close();
+            } catch (Exception error) {
+                logger.warn("Failed to close browser for {}", connectionId, error);
             }
-            browser = null;
         }
-        
-        // Close WebSocket if still open
+    }
+
+    public void cleanup() {
+        if (!cleanedUp.compareAndSet(false, true)) return;
+        active = false;
+        stopObserving();
+
         if (!webSocket.isClosed()) {
             try {
-                webSocket.close()
+                webSocket.close((short) 1001, "Stream closed")
                         .onFailure(closeFailure -> logger.warn("Error closing WebSocket for connection {}: {}",
                                 connectionId, closeFailure.getMessage()));
                 logger.debug("Closed WebSocket for connection: {}", connectionId);

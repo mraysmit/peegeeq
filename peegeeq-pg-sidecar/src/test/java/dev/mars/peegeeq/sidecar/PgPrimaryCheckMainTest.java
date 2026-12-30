@@ -17,6 +17,16 @@ import static org.junit.jupiter.api.Assertions.*;
 @Tag(TestCategories.CORE)
 @ExtendWith(VertxExtension.class)
 class PgPrimaryCheckMainTest {
+    @Test
+    void launcherUsesBundledPoolSizeAndValidatesOverrides() {
+        var values = new java.util.Properties();
+        assertEquals(2, PgPrimaryCheckMain.configuration(values).getInteger("pg.pool.max-size"));
+        values.setProperty("pg.pool.max-size", "6");
+        assertEquals(6, PgPrimaryCheckMain.configuration(values).getInteger("pg.pool.max-size"));
+        values.setProperty("pg.pool.max-size", "bad");
+        assertThrows(NumberFormatException.class, () -> PgPrimaryCheckMain.configuration(values));
+    }
+
     private final BindException startup = new BindException("Port in use");
 
     @Test

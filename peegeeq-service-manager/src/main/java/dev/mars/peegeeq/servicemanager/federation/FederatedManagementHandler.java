@@ -3,6 +3,7 @@ package dev.mars.peegeeq.servicemanager.federation;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.mars.peegeeq.api.tracing.TraceContextUtil;
 import dev.mars.peegeeq.api.tracing.TraceCtx;
+import dev.mars.peegeeq.servicemanager.config.ServiceManagerConfig;
 import dev.mars.peegeeq.servicemanager.discovery.ConsulServiceDiscovery;
 import dev.mars.peegeeq.servicemanager.model.PeeGeeQInstance;
 import io.vertx.core.Future;
@@ -39,9 +40,15 @@ public class FederatedManagementHandler {
     private final WebClient webClient;
     
     // Request timeout in milliseconds
-    private static final int REQUEST_TIMEOUT = 10000;
+    private final int requestTimeout;
     
     public FederatedManagementHandler(ConsulServiceDiscovery serviceDiscovery, ObjectMapper objectMapper) {
+        this(serviceDiscovery, objectMapper, new ServiceManagerConfig());
+    }
+
+    public FederatedManagementHandler(ConsulServiceDiscovery serviceDiscovery, ObjectMapper objectMapper,
+                                      ServiceManagerConfig settings) {
+        this.requestTimeout = settings.getRequestTimeout();
         this.serviceDiscovery = serviceDiscovery;
         this.webClient = WebClient.create(serviceDiscovery.getVertx());
     }
@@ -93,7 +100,7 @@ public class FederatedManagementHandler {
                         ctx.response()
                                 .setStatusCode(200)
                                 .putHeader("content-type", "application/json")
-                                .end(response.encode());
+                                .end(response.encode()).onFailure(error -> logger.warn("Failed to send response", error));
                     }
                 })
                 .onFailure(throwable -> {
@@ -151,7 +158,7 @@ public class FederatedManagementHandler {
                         ctx.response()
                                 .setStatusCode(200)
                                 .putHeader("content-type", "application/json")
-                                .end(response.encode());
+                                .end(response.encode()).onFailure(error -> logger.warn("Failed to send response", error));
                     }
                 })
                 .onFailure(throwable -> {
@@ -209,7 +216,7 @@ public class FederatedManagementHandler {
                         ctx.response()
                                 .setStatusCode(200)
                                 .putHeader("content-type", "application/json")
-                                .end(response.encode());
+                                .end(response.encode()).onFailure(error -> logger.warn("Failed to send response", error));
                     }
                 })
                 .onFailure(throwable -> {
@@ -267,7 +274,7 @@ public class FederatedManagementHandler {
                         ctx.response()
                                 .setStatusCode(200)
                                 .putHeader("content-type", "application/json")
-                                .end(response.encode());
+                                .end(response.encode()).onFailure(error -> logger.warn("Failed to send response", error));
                     }
                 })
                 .onFailure(throwable -> {
@@ -323,7 +330,7 @@ public class FederatedManagementHandler {
                         ctx.response()
                                 .setStatusCode(200)
                                 .putHeader("content-type", "application/json")
-                                .end(response.encode());
+                                .end(response.encode()).onFailure(error -> logger.warn("Failed to send response", error));
                     }
                 })
                 .onFailure(throwable -> {
@@ -449,7 +456,7 @@ public class FederatedManagementHandler {
         String url = instance.getBaseUrl() + path;
 
         return webClient.getAbs(url)
-                .timeout(REQUEST_TIMEOUT)
+                .timeout(requestTimeout)
                 .send()
                 .map(response -> response.bodyAsJsonObject())
                 .onFailure(throwable ->
@@ -477,7 +484,7 @@ public class FederatedManagementHandler {
                         ctx.response()
                                 .setStatusCode(200)
                                 .putHeader("content-type", "application/json")
-                                .end(response.encode());
+                                .end(response.encode()).onFailure(error -> logger.warn("Failed to send response", error));
                     }
                 })
                 .onFailure(throwable -> {
@@ -724,7 +731,7 @@ public class FederatedManagementHandler {
         ctx.response()
                 .setStatusCode(statusCode)
                 .putHeader("content-type", "application/json")
-                .end(error.encode());
+                .end(error.encode()).onFailure(failure -> logger.warn("Failed to send error response", failure));
     }
     
     /**

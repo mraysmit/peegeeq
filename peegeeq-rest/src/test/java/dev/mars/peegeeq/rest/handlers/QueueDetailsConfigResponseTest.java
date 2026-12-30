@@ -34,7 +34,7 @@ import dev.mars.peegeeq.test.vertx.TestCleanup;
  * <p>Two scenarios:
  * <ul>
  *   <li>Config stored → response reflects exact config values</li>
- *   <li>Config absent (null) → response uses hard-coded defaults</li>
+ *   <li>Config absent (null) → response uses queue builder defaults</li>
  * </ul>
  */
 @Tag(TestCategories.CORE)
@@ -46,7 +46,6 @@ class QueueDetailsConfigResponseTest {
     private static final String SETUP_ID  = "cfg-test-setup";
     private static final String QUEUE_NAME = "cfg-test-queue";
 
-    private WebClient webClient;
 
     // ── Minimal QueueFactory stub ─────────────────────────────────────────────
 
@@ -124,8 +123,9 @@ class QueueDetailsConfigResponseTest {
 
         vertx.deployVerticle(new PeeGeeQRestServer(restCfg, svc))
                 .compose(deployId -> {
-                    webClient = WebClient.create(vertx);
+                    WebClient webClient = WebClient.create(vertx);
                     return getDetails(webClient, PORT)
+                            .andThen(done -> webClient.close())
                             .transform(TestCleanup.cleanup(() -> vertx.undeploy(deployId)));
                 })
                 .onComplete(ctx.succeeding(body -> ctx.verify(() -> {
@@ -145,7 +145,7 @@ class QueueDetailsConfigResponseTest {
     }
 
     // =========================================================================
-    // C2 — config absent: response falls back to hard-coded defaults
+    // C2 — config absent: response falls back to queue builder defaults
     //
     // Setup: DatabaseSetupResult has no QueueConfig for the queue (getQueueConfig → null).
     // Assert: response.config contains the documented default values.
@@ -168,15 +168,16 @@ class QueueDetailsConfigResponseTest {
                 .compose(deployId -> {
                     WebClient auxClient = WebClient.create(vertx);
                     return getDetails(auxClient, auxPort)
+                            .andThen(done -> auxClient.close())
                             .transform(TestCleanup.cleanup(() -> vertx.undeploy(deployId)));
                 })
                 .onComplete(ctx.succeeding(body -> ctx.verify(() -> {
                     JsonObject config = body.getJsonObject("config");
                     assertNotNull(config, "Response must contain a 'config' sub-object even when no config is stored");
 
-                    // Hard-coded defaults from ManagementApiHandler.getQueueDetails
+                    // Queue builder defaults
                     assertEquals(3,     config.getInteger("maxRetries"),              "default maxRetries should be 3");
-                    assertEquals(300,   config.getInteger("visibilityTimeoutSeconds"), "default visibilityTimeoutSeconds should be 300");
+                    assertEquals(30,   config.getInteger("visibilityTimeoutSeconds"), "default visibilityTimeoutSeconds should be 30");
                     assertEquals(10,    config.getInteger("batchSize"),               "default batchSize should be 10");
                     assertEquals(5,     config.getInteger("pollingIntervalSeconds"),  "default pollingIntervalSeconds should be 5");
                     assertFalse(config.getBoolean("fifoEnabled"),                      "default fifoEnabled should be false");
@@ -221,6 +222,7 @@ class QueueDetailsConfigResponseTest {
                 .compose(deployId -> {
                     WebClient auxClient = WebClient.create(vertx);
                     return getDetails(auxClient, auxPort)
+                            .andThen(done -> auxClient.close())
                             .transform(TestCleanup.cleanup(() -> vertx.undeploy(deployId)));
                 })
                 .onComplete(ctx.succeeding(body -> ctx.verify(() -> {

@@ -240,7 +240,7 @@ public class CompletionTracker {
                     messageId, groupName, topic, errorMessage);
         }
 
-        return connectionManager.withConnection(serviceId, connection -> {
+        return connectionManager.withTransaction(serviceId, connection -> {
                         String validateSql = """
                                 SELECT 1
                                 FROM outbox o

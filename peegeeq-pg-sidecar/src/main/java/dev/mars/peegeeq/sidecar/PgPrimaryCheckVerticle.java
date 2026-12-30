@@ -9,6 +9,9 @@ import io.vertx.sqlclient.PoolOptions;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.Locale;
+import java.util.ResourceBundle;
+
 /**
  * Vert.x verticle that exposes a single HTTP endpoint for HAProxy primary detection.
  *
@@ -33,6 +36,7 @@ import org.slf4j.LoggerFactory;
  *   <li>{@code pg.port}      PostgreSQL port (default: 5432)</li>
  *   <li>{@code pg.database}  database name (default: postgres)</li>
  *   <li>{@code pg.user}      PostgreSQL user (default: haproxy_check)</li>
+ *   <li>{@code pg.pool.max-size} maximum concurrent connections (default: 2)</li>
  *   <li>{@code pg.password}  password (default: empty)</li>
  *   <li>{@code http.port}    HTTP listen port (default: 8008)</li>
  * </ul>
@@ -44,24 +48,34 @@ public class PgPrimaryCheckVerticle extends AbstractVerticle {
 
     private static final Logger logger = LoggerFactory.getLogger(PgPrimaryCheckVerticle.class);
 
+    static final ResourceBundle DEFAULTS = ResourceBundle.getBundle("pg-primary-check", Locale.ROOT);
+
     private Pool pool;
+
+    private int number(String key) {
+        return config().getInteger(key, Integer.parseInt(DEFAULTS.getString(key)));
+    }
 
     @Override
     public void start(Promise<Void> start) {
         PgConnectOptions connectOptions = new PgConnectOptions()
-                .setHost(config().getString("pg.host", "localhost"))
-                .setPort(config().getInteger("pg.port", 5432))
-                .setDatabase(config().getString("pg.database", "postgres"))
-                .setUser(config().getString("pg.user", "haproxy_check"))
-                .setPassword(config().getString("pg.password", ""));
+                .setHost(config().getString("pg.host", DEFAULTS.getString("pg.host")))
+                .setPort(number("pg.port"))
+                .setDatabase(config().getString("pg.database", DEFAULTS.getString("pg.database")))
+                .setUser(config().getString("pg.user", DEFAULTS.getString("pg.user")))
+                .setPassword(config().getString("pg.password", DEFAULTS.getString("pg.password")));
 
+        int maxSize = number("pg.pool.max-size");
+        if (maxSize < 1) {
+            start.fail(new IllegalArgumentException("pg.pool.max-size must be positive"));
+            return;
+        }
+        int httpPort = number("http.port");
         pool = PgBuilder.pool()
-                .with(new PoolOptions().setMaxSize(2))
+                .with(new PoolOptions().setMaxSize(maxSize))
                 .connectingTo(connectOptions)
                 .using(vertx)
                 .build();
-
-        int httpPort = config().getInteger("http.port", 8008);
 
         vertx.createHttpServer()
                 .requestHandler(req -> {

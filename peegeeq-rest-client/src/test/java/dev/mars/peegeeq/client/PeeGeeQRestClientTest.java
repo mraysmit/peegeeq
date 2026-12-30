@@ -30,7 +30,8 @@ import org.junit.jupiter.api.extension.ExtendWith;
 
 import java.time.Duration;
 import java.util.Map;
-import java.util.concurrent.TimeUnit;
+import dev.mars.peegeeq.client.exception.PeeGeeQNetworkException;
+import dev.mars.peegeeq.test.vertx.TestCleanup;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -157,7 +158,7 @@ class PeeGeeQRestClientTest {
     }
 
     @Test
-    void queryEvents_encodesQueryParameters(Vertx vertx, VertxTestContext testContext) throws Exception {
+    void queryEvents_encodesQueryParameters(Vertx vertx, VertxTestContext testContext) {
         AtomicReference<String> requestUri = new AtomicReference<>();
 
         HttpServer server = vertx.createHttpServer();
@@ -168,7 +169,7 @@ class PeeGeeQRestClientTest {
             // review, 2026-08-10).
             req.response()
                 .putHeader("content-type", "application/json")
-                .end("{\"events\":[],\"totalCount\":0,\"hasMore\":false}");
+                .end("{\"events\":[],\"totalCount\":0,\"hasMore\":false}").onFailure(testContext::failNow);
         }).listen(0).onSuccess(httpServer -> {
             PeeGeeQClient localClient = PeeGeeQRestClient.create(vertx, ClientConfig.builder()
                 .baseUrl("http://localhost:" + httpServer.actualPort())
@@ -196,15 +197,37 @@ class PeeGeeQRestClientTest {
                         assertFalse(uri.contains("Optional"), uri);
                     });
                     localClient.close();
-                    httpServer.close().onComplete(done -> testContext.completeNow());
+                    httpServer.close().onComplete(testContext.succeeding(done -> testContext.completeNow()));
                 });
         }).onFailure(testContext::failNow);
 
-        assertTrue(testContext.awaitCompletion(10, TimeUnit.SECONDS));
     }
 
     @Test
-    void getGlobalHealth_retriesOnServerErrors(Vertx vertx, VertxTestContext testContext) throws Exception {
+    void lostResponseDoesNotReplaySend(Vertx vertx, VertxTestContext testContext) {
+        AtomicInteger writes = new AtomicInteger();
+        HttpServer server = vertx.createHttpServer();
+        server.requestHandler(request -> request.body().compose(body -> {
+            assertEquals("once", body.toJsonObject().getString("payload"));
+            writes.incrementAndGet();
+            return request.connection().close();
+        }).onFailure(testContext::failNow)).listen(0).compose(listening -> {
+            client.close();
+            client = PeeGeeQRestClient.create(vertx, ClientConfig.builder()
+                    .baseUrl("http://localhost:" + listening.actualPort())
+                    .maxRetries(2).retryDelay(Duration.ofMillis(20)).build());
+            return client.sendMessage("setup", "queue", new MessageRequest("once"))
+                    .transform(outcome -> {
+                        assertInstanceOf(PeeGeeQNetworkException.class, outcome.cause());
+                        assertEquals(1, writes.get());
+                        return io.vertx.core.Future.<Void>succeededFuture();
+                    });
+        }).transform(TestCleanup.cleanup(server::close))
+                .onComplete(testContext.succeeding(v -> testContext.completeNow()));
+    }
+
+    @Test
+    void getGlobalHealth_retriesOnServerErrors(Vertx vertx, VertxTestContext testContext) {
         AtomicInteger attempts = new AtomicInteger();
 
         HttpServer server = vertx.createHttpServer();
@@ -214,11 +237,11 @@ class PeeGeeQRestClientTest {
                 req.response()
                     .setStatusCode(503)
                     .putHeader("content-type", "application/json")
-                    .end("{\"error\":\"TEMP\",\"message\":\"temporary\"}");
+                    .end("{\"error\":\"TEMP\",\"message\":\"temporary\"}").onFailure(testContext::failNow);
             } else {
                 req.response()
                     .putHeader("content-type", "application/json")
-                    .end("{\"status\":\"UP\"}");
+                    .end("{\"status\":\"UP\"}").onFailure(testContext::failNow);
             }
         }).listen(0).onSuccess(httpServer -> {
             PeeGeeQClient localClient = PeeGeeQRestClient.create(vertx, ClientConfig.builder()
@@ -235,15 +258,14 @@ class PeeGeeQRestClientTest {
                     assertEquals(3, attempts.get(), "Expected initial attempt + 2 retries");
                 });
                 localClient.close();
-                httpServer.close().onComplete(done -> testContext.completeNow());
+                httpServer.close().onComplete(testContext.succeeding(done -> testContext.completeNow()));
             });
         }).onFailure(testContext::failNow);
 
-        assertTrue(testContext.awaitCompletion(10, TimeUnit.SECONDS));
     }
 
     @Test
-    void getGlobalHealth_doesNotRetryOnClientErrors(Vertx vertx, VertxTestContext testContext) throws Exception {
+    void getGlobalHealth_doesNotRetryOnClientErrors(Vertx vertx, VertxTestContext testContext) {
         AtomicInteger attempts = new AtomicInteger();
 
         HttpServer server = vertx.createHttpServer();
@@ -252,7 +274,7 @@ class PeeGeeQRestClientTest {
             req.response()
                 .setStatusCode(400)
                 .putHeader("content-type", "application/json")
-                .end("{\"error\":\"BAD_REQUEST\",\"message\":\"invalid\"}");
+                .end("{\"error\":\"BAD_REQUEST\",\"message\":\"invalid\"}").onFailure(testContext::failNow);
         }).listen(0).onSuccess(httpServer -> {
             PeeGeeQClient localClient = PeeGeeQRestClient.create(vertx, ClientConfig.builder()
                 .baseUrl("http://localhost:" + httpServer.actualPort())
@@ -268,11 +290,10 @@ class PeeGeeQRestClientTest {
                     assertEquals(1, attempts.get(), "4xx responses should not be retried");
                 });
                 localClient.close();
-                httpServer.close().onComplete(done -> testContext.completeNow());
+                httpServer.close().onComplete(testContext.succeeding(done -> testContext.completeNow()));
             });
         }).onFailure(testContext::failNow);
 
-        assertTrue(testContext.awaitCompletion(10, TimeUnit.SECONDS));
     }
 }
 

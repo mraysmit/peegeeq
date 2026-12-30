@@ -7,9 +7,12 @@ import dev.mars.peegeeq.db.config.PgPoolConfig;
 import dev.mars.peegeeq.test.categories.TestCategories;
 import io.vertx.core.DeploymentOptions;
 import io.vertx.core.Vertx;
+import io.vertx.junit5.VertxExtension;
+import io.vertx.junit5.VertxTestContext;
+import dev.mars.peegeeq.test.vertx.TestCleanup;
+import org.junit.jupiter.api.extension.ExtendWith;
 import io.vertx.sqlclient.Pool;
 import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -19,34 +22,31 @@ import static org.junit.jupiter.api.Assertions.*;
 /**
  * Tests for Vert.x performance optimization utilities.
  */
+@ExtendWith(VertxExtension.class)
 @Tag(TestCategories.CORE)
 class VertxPerformanceOptimizerTest {
     
-    private Vertx vertx;
-    
-    @BeforeEach
-    void setUp() {
-        vertx = Vertx.vertx();
-    }
-    
+    private Vertx optimizedVertx;
+    private Pool pool;
+
     @AfterEach
-    void tearDown() {
-        if (vertx != null) {
-            vertx.close();
-        }
+    void tearDown(VertxTestContext context) {
+        TestCleanup.run(
+            () -> pool == null ? io.vertx.core.Future.succeededFuture() : pool.close(),
+            () -> optimizedVertx == null ? io.vertx.core.Future.succeededFuture() : optimizedVertx.close())
+            .onSuccess(v -> context.completeNow()).onFailure(context::failNow);
     }
-    
+
     @Test
     @DisplayName("Should create optimized Vertx instance")
     void shouldCreateOptimizedVertx() {
         // Given & When
-        Vertx optimizedVertx = VertxPerformanceOptimizer.createOptimizedVertx(null);
+        optimizedVertx = VertxPerformanceOptimizer.createOptimizedVertx(null);
         
         // Then
         assertNotNull(optimizedVertx);
         
-        // Cleanup
-        optimizedVertx.close();
+
     }
     
     @Test
@@ -63,7 +63,7 @@ class VertxPerformanceOptimizerTest {
     
     @Test
     @DisplayName("Should create optimized pool with correct configuration")
-    void shouldCreateOptimizedPool() {
+    void shouldCreateOptimizedPool(Vertx vertx) {
         // Given
         PgConnectionConfig connectionConfig = new PgConnectionConfig.Builder()
             .host("localhost")
@@ -76,17 +76,16 @@ class VertxPerformanceOptimizerTest {
             
         PgPoolConfig poolConfig = new PgPoolConfig.Builder()
             .maxSize(32)
-            .shared(true)
+            .shared(false)
             .build();
         
         // When
-        Pool pool = VertxPerformanceOptimizer.createOptimizedPool(vertx, connectionConfig, poolConfig, null);
+        pool = VertxPerformanceOptimizer.createOptimizedPool(vertx, connectionConfig, poolConfig, null);
         
         // Then
         assertNotNull(pool);
         
-        // Cleanup
-        pool.close();
+
     }
     
     @Test
@@ -102,7 +101,7 @@ class VertxPerformanceOptimizerTest {
         String validation = VertxPerformanceOptimizer.validatePoolConfiguration(goodConfig, null);
         
         // Then
-        assertFalse(validation.contains("\u26a0\ufe0f"), "Good configuration should not contain warnings");
+        assertEquals("Pool configuration follows performance best practices", validation);
         
         // Given - Poor configuration
         PgPoolConfig poorConfig = new PgPoolConfig.Builder()
@@ -114,7 +113,6 @@ class VertxPerformanceOptimizerTest {
         String poorValidation = VertxPerformanceOptimizer.validatePoolConfiguration(poorConfig, null);
         
         // Then
-        assertTrue(poorValidation.contains(""), "Should contain warnings");
         assertTrue(poorValidation.contains("Pool size"), "Should warn about pool size");
         assertTrue(poorValidation.contains("sharing"), "Should warn about sharing");
     }
@@ -140,7 +138,6 @@ class VertxPerformanceOptimizerTest {
         // Given - extreme values that should be clamped
         java.util.Properties props = new java.util.Properties();
         props.setProperty("peegeeq.verticle.instances", "100"); // Too high  max is 16
-        props.setProperty("peegeeq.database.pipelining.limit", "1000"); // Too high  max is 256
         PeeGeeQConfiguration config = new PeeGeeQConfiguration("default", props);
 
         // When

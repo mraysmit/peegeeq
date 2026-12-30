@@ -26,14 +26,11 @@ import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.Row;
-import io.vertx.sqlclient.SqlConnection;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 
 
@@ -58,7 +55,6 @@ import dev.mars.peegeeq.test.vertx.TestCleanup;
 @ExtendWith({SharedPostgresTestExtension.class, VertxExtension.class})
 public class PgClientTest {
 
-    private static final Logger logger = LoggerFactory.getLogger(PgClientTest.class);
 
     private PgClientFactory clientFactory;
     private PgClient pgClient;
@@ -80,7 +76,7 @@ public class PgClientTest {
 
         // Create pool config
         PgPoolConfig poolConfig = new PgPoolConfig.Builder()
-                .maxSize(3)
+                .maxSize(1)
                 .shared(false)
                 .idleTimeout(Duration.ofSeconds(2))
                 .connectionTimeout(Duration.ofSeconds(5))
@@ -91,10 +87,9 @@ public class PgClientTest {
     }
 
     @AfterEach
-    void tearDown() {
-        if (clientFactory != null) {
-            clientFactory.close().onFailure(e -> logger.warn("clientFactory.close() failed in tearDown", e));
-        }
+    void tearDown(VertxTestContext testContext) {
+        TestCleanup.run(() -> clientFactory == null ? Future.succeededFuture() : clientFactory.close())
+                .onComplete(testContext.succeeding(v -> testContext.completeNow()));
     }
 
     @Test
@@ -151,24 +146,28 @@ public class PgClientTest {
     }
 
     @Test
-    void testReactiveMethodsWork() {
-        // Test reactive connection methods work
-        assertDoesNotThrow(() -> {
-            Future<SqlConnection> connectionFuture = pgClient.getReactiveConnection();
-            assertNotNull(connectionFuture);
-        });
+    void releasesConnectionWhenConsumerThrows(VertxTestContext testContext) {
+        verifyRelease(pgClient.withReactiveConnection(conn -> {
+            throw new IllegalStateException("callback");
+        }), IllegalStateException.class, testContext);
+    }
 
-        // Test reactive withConnection works
-        assertDoesNotThrow(() -> {
-            Future<Void> result = pgClient.withReactiveConnection(conn -> Future.succeededFuture());
-            assertNotNull(result);
-        });
+    @Test
+    void releasesConnectionWhenFunctionRejects(VertxTestContext testContext) {
+        verifyRelease(pgClient.withReactiveConnectionResult(conn -> Future.failedFuture(
+                new IllegalArgumentException("callback"))), IllegalArgumentException.class, testContext);
+    }
 
-        // Test reactive withConnectionResult works
-        assertDoesNotThrow(() -> {
-            Future<String> result = pgClient.withReactiveConnectionResult(conn -> Future.succeededFuture("test"));
-            assertNotNull(result);
-        });
+    @Test
+    void releasesConnectionWhenFunctionReturnsNull(VertxTestContext testContext) {
+        verifyRelease(pgClient.withReactiveConnectionResult(conn -> null), NullPointerException.class, testContext);
+    }
+
+    private void verifyRelease(Future<?> operation, Class<? extends Throwable> type, VertxTestContext testContext) {
+        operation.transform(outcome -> {
+            assertInstanceOf(type, outcome.cause());
+            return pgClient.withReactiveConnection(conn -> conn.query("SELECT 1").execute().mapEmpty());
+        }).onComplete(testContext.succeeding(v -> testContext.completeNow()));
     }
 
     @Test

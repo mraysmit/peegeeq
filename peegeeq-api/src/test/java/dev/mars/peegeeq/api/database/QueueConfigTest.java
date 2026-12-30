@@ -47,9 +47,10 @@ class QueueConfigTest {
             null
         );
 
-        assertEquals(Duration.ofMinutes(5), config.getVisibilityTimeout());
+        assertEquals(Duration.ofSeconds(30), config.getVisibilityTimeout());
+        assertEquals(config.getVisibilityTimeout(), new QueueConfig.Builder().build().getVisibilityTimeout());
         assertEquals(10, config.getBatchSize());
-        assertEquals(Duration.ofSeconds(1), config.getPollingInterval());
+        assertEquals(Duration.ofSeconds(5), config.getPollingInterval());
     }
     
     @Test

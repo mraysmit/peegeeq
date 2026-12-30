@@ -41,10 +41,11 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
-import java.util.ArrayList;
+import dev.mars.peegeeq.api.async.AsyncLoop;
+import dev.mars.peegeeq.test.config.PeeGeeQTestConfig;
+import dev.mars.peegeeq.test.vertx.TestCleanup;
 import java.util.List;
-
-import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -95,32 +96,12 @@ class MultiTenantSchemaIsolationTest {
             SchemaComponent.NATIVE_QUEUE, SchemaComponent.OUTBOX, SchemaComponent.DEAD_LETTER_QUEUE);
         logger.info("Finished initializing schema for Tenant B");
 
-        // Verify tables were created in the correct schemas (removed - will verify after factory creation)
-
-        // Create configuration for Tenant A using programmatic constructor
-        PeeGeeQConfiguration configTenantA = new PeeGeeQConfiguration(
-            "tenant-a",
-            postgres.getHost(),
-            postgres.getFirstMappedPort(),
-            postgres.getDatabaseName(),
-            postgres.getUsername(),
-            postgres.getPassword(),
-            schemaTenantA
-        );
+        var configTenantA = new PeeGeeQConfiguration("tenant-a",
+                PeeGeeQTestConfig.builder().from(postgres).schema(schemaTenantA).build());
+        var configTenantB = new PeeGeeQConfiguration("tenant-b",
+                PeeGeeQTestConfig.builder().from(postgres).schema(schemaTenantB).build());
         managerTenantA = new PeeGeeQManager(configTenantA, new SimpleMeterRegistry());
-
-        // Create configuration for Tenant B using programmatic constructor
-        PeeGeeQConfiguration configTenantB = new PeeGeeQConfiguration(
-            "tenant-b",
-            postgres.getHost(),
-            postgres.getFirstMappedPort(),
-            postgres.getDatabaseName(),
-            postgres.getUsername(),
-            postgres.getPassword(),
-            schemaTenantB
-        );
         managerTenantB = new PeeGeeQManager(configTenantB, new SimpleMeterRegistry());
-
         managerTenantA.start()
                 .compose(v -> {
                     PgDatabaseService dbServiceTenantA = new PgDatabaseService(managerTenantA);
@@ -129,7 +110,7 @@ class MultiTenantSchemaIsolationTest {
                     factoryTenantA = providerTenantA.createFactory("native", dbServiceTenantA);
                     return managerTenantB.start();
                 })
-                .onSuccess(v -> {
+                .onSuccess(v -> ctx.verify(() -> {
                     PgDatabaseService dbServiceTenantB = new PgDatabaseService(managerTenantB);
                     PgQueueFactoryProvider providerTenantB = new PgQueueFactoryProvider();
                     PgNativeFactoryRegistrar.registerWith((QueueFactoryRegistrar) providerTenantB);
@@ -137,84 +118,64 @@ class MultiTenantSchemaIsolationTest {
                     logger.info("Multi-tenant setup complete");
                     logger.info("========== SETUP COMPLETE ==========");
                     ctx.completeNow();
-                })
+                }))
                 .onFailure(ctx::failNow);
     }
 
     @AfterEach
-    void tearDown(VertxTestContext ctx) throws InterruptedException {
-        logger.info("Tearing down multi-tenant test");
-        (factoryTenantA != null ? factoryTenantA.close() : Future.<Void>succeededFuture())
-                .compose(v -> factoryTenantB != null ? factoryTenantB.close() : Future.<Void>succeededFuture())
-                .compose(v -> managerTenantA != null ? managerTenantA.closeReactive() : Future.<Void>succeededFuture())
-                .compose(v -> managerTenantB != null ? managerTenantB.closeReactive() : Future.<Void>succeededFuture())
-                .onSuccess(v -> ctx.completeNow())
-                .onFailure(err -> {
-                    logger.error("Teardown close failed", err);
-                    ctx.failNow(err);
-                });
-        assertTrue(ctx.awaitCompletion(30, TimeUnit.SECONDS));
+    void tearDown(VertxTestContext ctx) {
+        TestCleanup.run(
+                () -> factoryTenantB != null ? factoryTenantB.close() : Future.succeededFuture(),
+                () -> factoryTenantA != null ? factoryTenantA.close() : Future.succeededFuture(),
+                () -> managerTenantB != null ? managerTenantB.closeReactive() : Future.succeededFuture(),
+                () -> managerTenantA != null ? managerTenantA.closeReactive() : Future.succeededFuture())
+                .onComplete(ctx.succeeding(v -> ctx.completeNow()));
     }
 
-    /**
-     * Test 1: Verify that messages sent by one tenant are not visible to another tenant.
-     */
+    private Future<Void> consumed(Vertx vertx, QueueFactory factory, String topic) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        return AsyncLoop.repeatWhile(() -> factory.countMessages(topic).compose(count -> {
+            if (count == 0) return Future.succeededFuture(false);
+            assertTrue(System.nanoTime() < deadline, "Message was not acknowledged");
+            return vertx.timer(20).map(true);
+        }));
+    }
+
+    private Future<Void> subscribe(QueueFactory factory, String topic, List<String> received) {
+        MessageConsumer<String> consumer = factory.createConsumer(topic, String.class);
+        return consumer.subscribe(message -> {
+            received.add(message.getPayload());
+            return Future.succeededFuture();
+        });
+    }
+
     @Test
-    void testMessageIsolationBetweenTenants(Vertx vertx, VertxTestContext testContext) throws Exception {
-        logger.info("Test 1: Testing message isolation between tenants");
-
-        // Tenant A sends a message
-        MessageProducer<String> producerA = factoryTenantA.createProducer("test-queue", String.class);
-        producerA.send("tenant-a-message").onFailure(testContext::failNow);
-        logger.info("Tenant A sent message: tenant-a-message");
-
-        // Give a moment for the message to be persisted
-        CountDownLatch tenantBLatch = new CountDownLatch(1);
-
-        // Tenant B creates a consumer
-        MessageConsumer<String> consumerB = factoryTenantB.createConsumer("test-queue", String.class);
-        List<String> receivedB = new ArrayList<>();
-
-        consumerB.subscribe(msg -> {
-            receivedB.add(msg.getPayload());
-            tenantBLatch.countDown();
-            return Future.succeededFuture();
-        }).onFailure(testContext::failNow);
-
-        // Wait for any cross-tenant leakage
-        boolean receivedMessage = tenantBLatch.await(3, TimeUnit.SECONDS);
-
-        // Verify tenant B did NOT receive tenant A's message
-        assertFalse(receivedMessage, "Tenant B should not receive Tenant A's messages");
-        assertEquals(0, receivedB.size(), "Tenant B should have 0 messages");
-
-        // Verify tenant A can receive its own message
-        MessageConsumer<String> consumerA = factoryTenantA.createConsumer("test-queue", String.class);
-        List<String> receivedA = new ArrayList<>();
-
-        consumerA.subscribe(msg -> {
-            logger.info("Tenant A consumer received message: {}", msg.getPayload());
-            receivedA.add(msg.getPayload());
-            testContext.completeNow();
-            return Future.succeededFuture();
-        }).onFailure(testContext::failNow);
-
-        logger.info("Waiting for Tenant A to receive message...");
-        boolean receivedByA = testContext.awaitCompletion(10, TimeUnit.SECONDS);
-        logger.info("Tenant A wait result: {}, received count: {}", receivedByA, receivedA.size());
-
-        assertTrue(receivedByA, "Tenant A should receive its own message");
-        assertEquals(1, receivedA.size(), "Tenant A should have 1 message");
-        assertEquals("tenant-a-message", receivedA.get(0), "Message content should match");
-
-        logger.info("Test 1: Message isolation verified successfully");
+    void testMessageIsolationBetweenTenants(Vertx vertx, VertxTestContext testContext) {
+        String topic = "test-queue";
+        var producer = factoryTenantA.createProducer(topic, String.class);
+        var receivedA = new CopyOnWriteArrayList<String>();
+        var receivedB = new CopyOnWriteArrayList<String>();
+        subscribe(factoryTenantB, topic, receivedB)
+                .compose(v -> producer.send("tenant-a-message"))
+                .compose(v -> factoryTenantB.countMessages(topic))
+                .compose(count -> {
+                    assertEquals(0L, count);
+                    return subscribe(factoryTenantA, topic, receivedA);
+                })
+                .compose(v -> consumed(vertx, factoryTenantA, topic))
+                .andThen(done -> producer.close())
+                .onComplete(testContext.succeeding(v -> testContext.verify(() -> {
+                    assertEquals(List.of("tenant-a-message"), receivedA);
+                    assertTrue(receivedB.isEmpty());
+                    testContext.completeNow();
+                })));
     }
 
     /**
      * Test 2: Verify that queue statistics are isolated between tenants.
      */
     @Test
-    void testStatsIsolationBetweenTenants(VertxTestContext testContext) throws InterruptedException {
+    void testStatsIsolationBetweenTenants(VertxTestContext testContext) {
         logger.info("Test 2: Testing stats isolation between tenants");
 
         // Tenant A sends 5 messages sequentially (must complete before getStats)
@@ -232,7 +193,9 @@ class MultiTenantSchemaIsolationTest {
                 .compose(v -> producerB.send("tenant-b-message-2"));
 
         // Get stats only after all sends have completed
-        Future.all(sendsFutureA, sendsFutureB)
+        Future.join(sendsFutureA, sendsFutureB)
+                .andThen(done -> producerA.close())
+                .andThen(done -> producerB.close())
                 .compose(cf -> factoryTenantA.getStats("stats-queue"))
                 .compose(statsA -> factoryTenantB.getStats("stats-queue")
                         .map(statsB -> {
@@ -248,57 +211,30 @@ class MultiTenantSchemaIsolationTest {
                 })
                 .onFailure(testContext::failNow);
 
-        assertTrue(testContext.awaitCompletion(15, TimeUnit.SECONDS), "Stats test should complete within timeout");
     }
 
     /**
      * Test 3: Verify that queue names can be the same across tenants without collision.
      */
     @Test
-    void testSameQueueNameAcrossTenants(Vertx vertx, VertxTestContext testContext) throws Exception {
-        logger.info("Test 3: Testing same queue name across tenants");
-
-        String queueName = "shared-queue-name";
-
-        // Both tenants send messages to queues with the same name
-        MessageProducer<String> producerA = factoryTenantA.createProducer(queueName, String.class);
-        MessageProducer<String> producerB = factoryTenantB.createProducer(queueName, String.class);
-
-        producerA.send("tenant-a-data").onFailure(testContext::failNow);
-        producerB.send("tenant-b-data").onFailure(testContext::failNow);
-
-        logger.info("Both tenants sent messages to queue: {}", queueName);
-
-        // Tenant A consumes from its queue
-        MessageConsumer<String> consumerA = factoryTenantA.createConsumer(queueName, String.class);
-        List<String> receivedA = new ArrayList<>();
-        CountDownLatch latchA = new CountDownLatch(1);
-
-        consumerA.subscribe(msg -> {
-            receivedA.add(msg.getPayload());
-            latchA.countDown();
-            return Future.succeededFuture();
-        }).onFailure(testContext::failNow);
-
-        assertTrue(latchA.await(10, TimeUnit.SECONDS), "Tenant A should receive message");
-        assertEquals(1, receivedA.size(), "Tenant A should have 1 message");
-        assertEquals("tenant-a-data", receivedA.get(0), "Tenant A should receive its own message");
-
-        // Tenant B consumes from its queue
-        MessageConsumer<String> consumerB = factoryTenantB.createConsumer(queueName, String.class);
-        List<String> receivedB = new ArrayList<>();
-
-        consumerB.subscribe(msg -> {
-            receivedB.add(msg.getPayload());
-            testContext.completeNow();
-            return Future.succeededFuture();
-        }).onFailure(testContext::failNow);
-
-        assertTrue(testContext.awaitCompletion(10, TimeUnit.SECONDS), "Tenant B should receive message");
-        assertEquals(1, receivedB.size(), "Tenant B should have 1 message");
-        assertEquals("tenant-b-data", receivedB.get(0), "Tenant B should receive its own message");
-
-        logger.info("Test 3: Same queue name isolation verified successfully");
+    void testSameQueueNameAcrossTenants(Vertx vertx, VertxTestContext testContext) {
+        String topic = "shared-queue-name";
+        var producerA = factoryTenantA.createProducer(topic, String.class);
+        var producerB = factoryTenantB.createProducer(topic, String.class);
+        var receivedA = new CopyOnWriteArrayList<String>();
+        var receivedB = new CopyOnWriteArrayList<String>();
+        Future.join(producerA.send("tenant-a-data"), producerB.send("tenant-b-data"))
+                .compose(v -> Future.join(subscribe(factoryTenantA, topic, receivedA),
+                        subscribe(factoryTenantB, topic, receivedB)))
+                .compose(v -> Future.join(consumed(vertx, factoryTenantA, topic),
+                        consumed(vertx, factoryTenantB, topic)))
+                .andThen(done -> producerA.close())
+                .andThen(done -> producerB.close())
+                .onComplete(testContext.succeeding(v -> testContext.verify(() -> {
+                    assertEquals(List.of("tenant-a-data"), receivedA);
+                    assertEquals(List.of("tenant-b-data"), receivedB);
+                    testContext.completeNow();
+                })));
     }
 }
 

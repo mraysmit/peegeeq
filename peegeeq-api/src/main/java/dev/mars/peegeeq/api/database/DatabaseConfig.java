@@ -59,7 +59,8 @@ public class DatabaseConfig {
         private boolean sslEnabled = false;
         private String templateDatabase;
         private String encoding = "UTF8";
-        private ConnectionPoolConfig poolConfig = new ConnectionPoolConfig();
+        // An omitted pool inherits the deployment profile.
+        private ConnectionPoolConfig poolConfig;
 
         public Builder host(String host) { this.host = host; return this; }
         public Builder port(int port) { this.port = port; return this; }

@@ -1,11 +1,38 @@
+import { readFileSync } from 'node:fs'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
   PeeGeeQApiError,
   PeeGeeQClient,
   PeeGeeQNetworkError,
 } from './PeeGeeQClient'
-import { resetBackendConfig, saveBackendConfig } from '../services/configService'
+import { resetBackendConfig, saveBackendConfig, testSSEConnection } from '../services/configService'
 import { HttpTestServer } from '../tests/fixtures/httpTestServer'
+
+const router = readFileSync('../peegeeq-rest/src/main/java/dev/mars/peegeeq/rest/PeeGeeQRestServer.java', 'utf8')
+const routes = [...router.matchAll(/^\s*router\.(get|put|post|delete|patch)\("([^"]+)"/gm)]
+  .map(([, method, path]) => ({ method: method.toUpperCase(), parts: path.split('/') }))
+
+function registered(method: string, path: string): boolean {
+  const parts = path.split('?')[0].split('/')
+  return routes.some(route => route.method === method && route.parts.length === parts.length &&
+    route.parts.every((part, i) => part.startsWith(':') ? Boolean(parts[i]) : part === parts[i]))
+}
+
+it('only advertises HTTP operations registered by the REST server', () => {
+  const api = readFileSync('../peegeeq-openapi/src/main/resources/peegeeq-api.yaml', 'utf8')
+  const missing: string[] = []
+  let path = ''
+  let count = 0
+  for (const [, route, method] of api.matchAll(/^  (\/\S+):\s*$|^    (get|put|post|delete|patch):\s*$/gm)) {
+    if (route) path = route
+    else {
+      count++
+      if (!registered(method.toUpperCase(), path)) missing.push(method + ' ' + path)
+    }
+  }
+  expect(count).toBeGreaterThan(0)
+  expect(missing).toEqual([])
+})
 
 const writeJson = (response: import('node:http').ServerResponse, value: unknown, status = 200): void => {
   response.statusCode = status
@@ -36,20 +63,55 @@ describe('PeeGeeQClient', () => {
   })
 
   it('serializes a request and parses its JSON response over HTTP', async () => {
-    server.setResponder((_request, response) => {
-      writeJson(response, { setupId: 'alpha', status: 'created' })
-    })
+    const body = {
+      setupId: 'alpha',
+      databaseConfig: {
+        databaseName: 'inventory_db', schema: 'inventory', username: 'test', password: '',
+        poolConfig: { maxSize: 4, connectionTimeout: 'PT5S' },
+      },
+      queues: [{ name: 'orders', visibilityTimeoutSeconds: 20, pollingIntervalSeconds: 2 }],
+    }
+    const created = { setupId: 'alpha', status: 'ACTIVE', message: 'created', queueCount: 1, eventStoreCount: 0 }
+    server.setResponder((_request, response) => writeJson(response, created, 201))
 
-    const result = await client.createSetup({ setupId: 'alpha' } as never)
+    const result = await client.createSetup(body)
 
-    expect(result).toEqual({ setupId: 'alpha', status: 'created' })
+    expect(result).toEqual(created)
     expect(server.requests).toHaveLength(1)
     expect(server.requests[0]).toMatchObject({
       method: 'POST',
       url: '/api/v1/setups',
-      body: JSON.stringify({ setupId: 'alpha' }),
+      body: JSON.stringify(body),
     })
     expect(server.requests[0].headers['content-type']).toBe('application/json')
+  })
+
+  it('uses the explicit HTTP backend even when another server is saved', async () => {
+    const other = new HttpTestServer()
+    try {
+      const baseUrl = await other.start()
+      const explicit = new PeeGeeQClient({ baseUrl: baseUrl + '/prefix/' })
+      await explicit.listSetups()
+      expect(other.requests.map(r => r.url)).toEqual(['/prefix/api/v1/setups'])
+      expect(server.requests).toHaveLength(0)
+    } finally {
+      await other.stop()
+    }
+  })
+
+  it.each(['lost response', '503', '307'])('sends a write once on %s', async failure => {
+    server.setResponder((_request, response) => {
+      if (failure === 'lost response') {
+        response.destroy()
+        return
+      }
+      if (failure === '307') response.setHeader('Location', '/second')
+      writeJson(response, { message: 'failed' }, Number(failure))
+    })
+    client = new PeeGeeQClient({ retryAttempts: 3, retryDelayMs: 0 })
+    await expect(client.sendMessage('alpha', 'orders', { payload: { id: 1 } })).rejects.toBeInstanceOf(
+      failure === 'lost response' ? PeeGeeQNetworkError : PeeGeeQApiError)
+    expect(server.requests).toHaveLength(1)
   })
 
   it('encodes event query fields and omits undefined values', async () => {
@@ -128,10 +190,10 @@ describe('PeeGeeQClient', () => {
         writeJson(response, { message: 'temporary failure' }, 503)
         return
       }
-      writeJson(response, [{ setupId: 'recovered' }])
+      writeJson(response, { setupIds: ['recovered'], count: 1 })
     })
 
-    await expect(client.listSetups()).resolves.toEqual([{ setupId: 'recovered' }])
+    await expect(client.listSetups()).resolves.toEqual({ setupIds: ['recovered'], count: 1 })
     expect(attempts).toBe(3)
   })
 
@@ -146,6 +208,17 @@ describe('PeeGeeQClient', () => {
   })
 
   it('routes the public operation families through their protocol endpoints', async () => {
+    const members = [{ consumerId: 'c1', groupName: 'workers', topic: 'orders' }]
+    const stats = { messagesProcessed: 4, messagesFailed: 0, messagesFiltered: 1 }
+    server.setResponder((request, response) => {
+      const path = request.url.split('?')[0]
+      if (path.endsWith('/stats')) return writeJson(response, { stats: { totalEvents: 9 } })
+      if (path.endsWith('/eventstores')) return writeJson(response, { eventStores: ['events'], count: 1 })
+      if (path.endsWith('/consumer-groups/workers')) return writeJson(response, { members, stats })
+      if (path.endsWith('/consumer-groups')) return writeJson(response, { groups: [{ groupName: 'workers' }] })
+      if (path.endsWith('/messages')) return writeJson(response, { messages: [{ id: 'm1' }] })
+      writeJson(response, {})
+    })
     const operations: Array<() => Promise<unknown>> = [
       () => client.listSetups(),
       () => client.getSetupStatus('alpha'),
@@ -168,33 +241,29 @@ describe('PeeGeeQClient', () => {
       () => client.getOverallHealth('alpha'),
       () => client.getComponentsHealth('alpha'),
       () => client.getComponentHealth('alpha', 'database'),
-      () => client.listEventStores('alpha'),
-      () => client.getEventStore('alpha', 'events'),
+      () => expect(client.listEventStores('alpha')).resolves.toEqual(['events']),
+      () => expect(client.getEventStore('alpha', 'events')).resolves.toEqual({ name: 'events', eventCount: 9 }),
       () => client.appendEvent('alpha', 'events', { eventType: 'created', payload: {} } as never),
       () => client.getEvent('alpha', 'events', 'event-1'),
       () => client.getEventVersions('alpha', 'events', 'event-1'),
       () => client.correctEvent('alpha', 'events', 'event-1', { payload: {} } as never),
       () => client.getUniqueAggregates('alpha', 'events', 'Order', 20, 5),
-      () => client.listConsumerGroups('alpha', 'orders'),
+      () => expect(client.listConsumerGroups('alpha', 'orders')).resolves.toEqual([{ groupName: 'workers' }]),
       () => client.getConsumerGroup('alpha', 'orders', 'workers'),
-      () => client.getConsumerGroupMembers('alpha', 'orders', 'workers'),
-      () => client.getConsumerGroupStats('alpha', 'orders', 'workers'),
+      () => expect(client.getConsumerGroupMembers('alpha', 'orders', 'workers')).resolves.toEqual(members),
+      () => expect(client.getConsumerGroupStats('alpha', 'orders', 'workers')).resolves.toEqual(stats),
       () => client.sendMessage('alpha', 'orders', { payload: { id: 1 } } as never),
-      () => client.getMessages('alpha', 'orders', { count: 10 }),
-      () => client.acknowledgeMessage('alpha', 'orders', 'message-1'),
-      () => client.negativeAcknowledgeMessage('alpha', 'orders', 'message-1'),
+      () => expect(client.getMessages('alpha', 'orders', { count: 10 })).resolves.toEqual([{ id: 'm1' }]),
       () => client.getQueueDetails('alpha', 'orders'),
       () => client.getQueueStats('alpha', 'orders'),
       () => client.getQueueConsumers('alpha', 'orders'),
       () => client.getQueueBindings('alpha', 'orders'),
       () => client.purgeQueue('alpha', 'orders'),
       () => client.createWebhookSubscription('alpha', 'orders', { url: 'https://example.test/hook' } as never),
-      () => client.listWebhookSubscriptions('alpha', 'orders'),
       () => client.getWebhookSubscription('subscription-1'),
-      () => client.updateWebhookSubscription('subscription-1', { enabled: false } as never),
       () => client.deleteWebhookSubscription('subscription-1'),
       () => client.getSubscriptionOptions('alpha', 'orders', 'workers'),
-      () => client.updateSubscriptionOptions('alpha', 'orders', 'workers', { batchSize: 10 } as never),
+      () => client.updateSubscriptionOptions('alpha', 'orders', 'workers', { heartbeatIntervalSeconds: 10 }),
     ]
 
     for (const operation of operations) {
@@ -202,14 +271,15 @@ describe('PeeGeeQClient', () => {
     }
 
     expect(server.requests).toHaveLength(operations.length)
+    expect(server.requests.filter(r => !registered(r.method, r.url)).map(r => r.method + ' ' + r.url)).toEqual([])
     expect(server.requests.map(request => `${request.method} ${request.url}`)).toEqual(expect.arrayContaining([
       'GET /api/v1/setups/alpha/status',
-      'GET /api/v1/setups/alpha/deadletter/messages?page=2&pageSize=25&topic=orders',
+      'GET /api/v1/setups/alpha/deadletter/messages?limit=25&offset=25&topic=orders',
       'POST /api/v1/setups/alpha/subscriptions/orders/workers/pause',
       'GET /api/v1/eventstores/alpha/events/aggregates?limit=20&offset=5&eventType=Order',
-      'POST /api/v1/queues/alpha/orders/messages/message-1/ack',
+      'POST /api/v1/setups/alpha/deadletter/cleanup?retentionDays=30',
       'DELETE /api/v1/webhook-subscriptions/subscription-1',
-      'PUT /api/v1/setups/alpha/subscriptions/orders/workers/options',
+      'POST /api/v1/consumer-groups/alpha/orders/workers/subscription',
     ]))
   })
 })
@@ -242,9 +312,31 @@ describe('PeeGeeQClient event streaming', () => {
   const originalEventSource = globalThis.EventSource
 
   afterEach(() => {
+    resetBackendConfig()
     BrowserEventSourceFake.instances = []
     if (originalEventSource) globalThis.EventSource = originalEventSource
     else delete (globalThis as { EventSource?: typeof EventSource }).EventSource
+  })
+
+  it('uses the current saved backend for each newly opened stream', () => {
+    globalThis.EventSource = BrowserEventSourceFake as unknown as typeof EventSource
+    const client = new PeeGeeQClient()
+    for (const base of ['http://first.test', 'https://second.test/proxy']) {
+      saveBackendConfig({ apiUrl: base + '/' })
+      const close = client.streamEvents('alpha', 'orders', () => {})
+      close()
+      expect(BrowserEventSourceFake.instances.at(-1)?.url)
+        .toBe(base + '/api/v1/eventstores/alpha/orders/events/stream')
+    }
+  })
+
+  it('reports malformed SSE health data and closes the stream', async () => {
+    globalThis.EventSource = BrowserEventSourceFake as unknown as typeof EventSource
+    const result = testSSEConnection('https://backend.test')
+    const source = BrowserEventSourceFake.instances[0]
+    source.emit('invalid json')
+    expect((await result).success).toBe(false)
+    expect(source.closed).toBe(true)
   })
 
   it('delivers parsed events, reports stream errors, and closes cleanly', () => {
@@ -256,7 +348,7 @@ describe('PeeGeeQClient event streaming', () => {
     const close = client.streamEvents('alpha', 'events', event => events.push(event), error => errors.push(error))
     const source = BrowserEventSourceFake.instances[0]
 
-    expect(source.url).toBe('http://stream.test/api/v1/eventstores/alpha/events/stream')
+    expect(source.url).toBe('http://stream.test/api/v1/eventstores/alpha/events/events/stream')
     source.emit(JSON.stringify({ id: 'event-1', payload: { value: 42 } }))
     source.emit('{invalid-json')
     source.fail()

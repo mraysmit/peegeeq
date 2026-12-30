@@ -32,7 +32,7 @@ export interface CreateQueueRequest {
 /** Default advanced settings surfaced in the Create Queue form. */
 export const DEFAULT_QUEUE_CONFIG = {
   maxRetries: 3,
-  visibilityTimeoutSeconds: 300,
+  visibilityTimeoutSeconds: 30,
   batchSize: 10,
   deadLetterEnabled: true,
   fifoEnabled: false,

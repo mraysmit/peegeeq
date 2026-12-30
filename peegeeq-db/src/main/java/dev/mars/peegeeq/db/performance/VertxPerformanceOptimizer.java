@@ -79,19 +79,15 @@ public class VertxPerformanceOptimizer {
         // Set application name for monitoring (checklist item #7)
         connectOptions.addProperty("application_name", "peegeeq-optimized");
         
-        PoolOptions poolOptions = new PoolOptions()
-            .setMaxSize(poolConfig.getMaxSize())
-            .setShared(poolConfig.isShared()) // Share across verticles (checklist item #2)
-            // Name the shared pool by its connection identity so distinct databases never collide on
-            // one Vert.x. Without a name, Vert.x shared pools to different databases silently share one
-            // underlying pool pinned to the first (see PgConnectionManager.createReactivePool for the
-            // full rationale and the verified F1 root-cause analysis).
-            .setName("peegeeq-optimized-pool-" + connectionConfig.getHost() + ":" + connectionConfig.getPort()
-                    + "/" + connectionConfig.getDatabase())
-            .setMaxWaitQueueSize(poolConfig.getMaxSize() * 4); // Prevent queue buildup
+        PoolOptions poolOptions = poolConfig.toPoolOptions("peegeeq-optimized-pool-"
+            + connectionConfig.getHost() + ":" + connectionConfig.getPort()
+            + "/" + connectionConfig.getDatabase() + "/" + connectionConfig.getSchema()
+            + "/" + connectionConfig.getUsername() + "/" + connectionConfig.isSslEnabled()
+            + "/" + pipeliningLimit + "/" + poolConfig);
         
         Pool pool = PgBuilder.pool()
             .with(poolOptions)
+            .with(new io.vertx.core.net.NetClientOptions().setConnectTimeout(poolOptions.getConnectionTimeout()))
             .connectingTo(connectOptions)
             .using(vertx)
             .build();
@@ -126,9 +122,7 @@ public class VertxPerformanceOptimizer {
      */
     private static int getOptimalEventLoopSize(PeeGeeQConfiguration config) {
         int processors = Runtime.getRuntime().availableProcessors();
-        int configured = (config != null)
-                ? config.getInt("peegeeq.database.event.loop.size", 0)
-                : 0;
+        int configured = (config == null ? PeeGeeQConfiguration.defaults() : config).getInt("peegeeq.database.event.loop.size");
         int eventLoops = (configured > 0) ? configured : processors * 2;
 
         // Ensure reasonable bounds
@@ -142,9 +136,7 @@ public class VertxPerformanceOptimizer {
      */
     private static int getOptimalWorkerPoolSize(PeeGeeQConfiguration config) {
         int processors = Runtime.getRuntime().availableProcessors();
-        int configured = (config != null)
-                ? config.getInt("peegeeq.database.worker.pool.size", 0)
-                : 0;
+        int configured = (config == null ? PeeGeeQConfiguration.defaults() : config).getInt("peegeeq.database.worker.pool.size");
         int workers = (configured > 0) ? configured : processors * 4;
 
         // Ensure reasonable bounds
@@ -158,9 +150,7 @@ public class VertxPerformanceOptimizer {
      */
     private static int getOptimalVerticleInstances(PeeGeeQConfiguration config) {
         int processors = Runtime.getRuntime().availableProcessors();
-        int configured = (config != null)
-                ? config.getInt("peegeeq.verticle.instances", 0)
-                : 0;
+        int configured = (config == null ? PeeGeeQConfiguration.defaults() : config).getInt("peegeeq.verticle.instances");
         int instances = (configured > 0) ? configured : processors;
 
         // Ensure reasonable bounds
@@ -173,19 +163,7 @@ public class VertxPerformanceOptimizer {
      * @return Optimal pipelining limit
      */
     private static int getPipeliningLimit(PeeGeeQConfiguration config) {
-        if (config == null) {
-            return 32; // default when no config provided
-        }
-
-        boolean pipeliningEnabled = config.getBoolean("peegeeq.database.pipelining.enabled", true);
-        if (!pipeliningEnabled) {
-            return 1; // Disable pipelining
-        }
-
-        int limit = config.getInt("peegeeq.database.pipelining.limit", 32);
-
-        // Ensure reasonable bounds (8-256 as per checklist)
-        return Math.max(8, Math.min(limit, 256));
+        return (config == null ? PeeGeeQConfiguration.defaults() : config).getPipeliningLimit();
     }
     
     /**

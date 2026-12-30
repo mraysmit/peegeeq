@@ -116,7 +116,7 @@ public class PgConnectionManager {
         this.noticeConfig = noticeConfig;
         this.noticeMetrics = noticeMetrics;
         this.circuitBreakerManager = circuitBreakerManager;
-        this.instanceId = Integer.toHexString(System.identityHashCode(this));
+        this.instanceId = java.util.UUID.randomUUID().toString();
         logger.info("PgConnectionManager@{}: Initialized with Vert.x 5.x reactive support "
                 + "(notice handling: {}, circuit breaking: {})",
                    instanceId,
@@ -137,7 +137,7 @@ public class PgConnectionManager {
      * Gets the instance ID of this PgConnectionManager.
      * Useful for correlating log messages across components.
      *
-     * @return The instance ID (hex string)
+     * @return The instance ID (UUID)
      */
     public String getInstanceId() {
         return instanceId;
@@ -411,25 +411,9 @@ public class PgConnectionManager {
         connectOptions.setProperties(properties);
         logger.debug("Setting search_path={} in PgConnectOptions for schema isolation", normalized);
 
-        PoolOptions poolOptions = new PoolOptions()
-            .setMaxSize(poolConfig.getMaxSize())
-            .setMaxWaitQueueSize(poolConfig.getMaxWaitQueueSize())
-            .setConnectionTimeout(Math.toIntExact(poolConfig.getConnectionTimeout().toMillis()))
-            .setConnectionTimeoutUnit(TimeUnit.MILLISECONDS)
-            .setIdleTimeout(Math.toIntExact(poolConfig.getIdleTimeout().toMillis()))
-            .setIdleTimeoutUnit(TimeUnit.MILLISECONDS)
-            .setMaxLifetime(Math.toIntExact(poolConfig.getMaxLifetime().toMillis()))
-            .setMaxLifetimeUnit(TimeUnit.MILLISECONDS)
-            .setShared(poolConfig.isShared())
-            // Vert.x shared pools are keyed by (Vert.x instance, pool name). A shared pool with NO
-            // name uses one default name, so every shared pool built on the same Vert.x collapses onto
-            // a single underlying pool pinned to the FIRST connectOptions it saw. If a Vert.x is ever
-            // shared across setups/databases, a second setup's pooled operations then silently execute
-            // against the FIRST setup's database (verified: SCHEMA-PROCESSING-GAPS-CRITICAL, "F1 root
-            // cause"). Name the pool by its full connection identity (host/port/database/search_path)
-            // so pools to distinct targets never collide, while genuine same-target callers still
-            // share connections as intended.
-            .setName("peegeeq-pool-" + connectionConfig.getHost() + ":" + connectionConfig.getPort()
+        // Vert.x keys shared pools by name. Distinct targets and settings need distinct names.
+        PoolOptions poolOptions = poolConfig.toPoolOptions("peegeeq-pool-"
+                    + connectionConfig.getHost() + ":" + connectionConfig.getPort()
                     + "/" + connectionConfig.getDatabase() + "?search_path=" + normalized
                     + "&user=" + connectionConfig.getUsername() + "&ssl=" + connectionConfig.isSslEnabled()
                     + "&pool=" + poolConfig);

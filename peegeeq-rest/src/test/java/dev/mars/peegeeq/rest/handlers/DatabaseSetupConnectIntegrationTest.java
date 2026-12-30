@@ -14,6 +14,9 @@ import dev.mars.peegeeq.test.logging.ExpectedErrorLog;
 import dev.mars.peegeeq.test.schema.PeeGeeQTestSchemaInitializer;
 import dev.mars.peegeeq.test.schema.PeeGeeQTestSchemaInitializer.SchemaComponent;
 import io.vertx.core.Future;
+import io.vertx.core.Promise;
+import io.vertx.sqlclient.Tuple;
+import dev.mars.peegeeq.api.async.AsyncLoop;
 import io.vertx.core.Vertx;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
@@ -28,6 +31,8 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
+import com.fasterxml.jackson.dataformat.yaml.YAMLMapper;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 
@@ -69,6 +74,7 @@ public class DatabaseSetupConnectIntegrationTest {
     private String deploymentId;
     private WebClient webClient;
     private DatabaseSetupService provisioningService;
+    private DatabaseSetupService serverSetupService;
 
     private String provisionedSetupId;
     private String provisionedDbName;
@@ -102,7 +108,11 @@ public class DatabaseSetupConnectIntegrationTest {
         DatabaseSetupRequest createReq = new DatabaseSetupRequest(
                 provisionedSetupId, dbConfig, List.of(queue), List.of(store), Map.of());
 
-        DatabaseSetupService serverSetupService = PeeGeeQRuntime.createDatabaseSetupService();
+        var adminSettings = new java.util.Properties();
+        adminSettings.setProperty("peegeeq.database.pool.admin-max-size", "1");
+        adminSettings.setProperty("peegeeq.database.pool.max-wait-queue-size", "0");
+        serverSetupService = PeeGeeQRuntime.createDatabaseSetupService(
+                dev.mars.peegeeq.runtime.RuntimeConfig.defaults(), adminSettings);
 
         RestServerConfig testConfig = new RestServerConfig(TEST_PORT,
                 RestServerConfig.MonitoringConfig.defaults(), java.util.List.of("*"));
@@ -131,6 +141,7 @@ public class DatabaseSetupConnectIntegrationTest {
     void tearDown(Vertx vertx, VertxTestContext testContext) {
         logger.info("=== Tearing down Database Setup Connect Integration Test ===");
 
+        if (webClient != null) webClient.close();
         Future<Void> undeploy = deploymentId != null
                 ? vertx.undeploy(deploymentId)
                 : Future.succeededFuture();
@@ -188,6 +199,49 @@ public class DatabaseSetupConnectIntegrationTest {
 
     @Test
     @Order(2)
+    void deleteUnregistersWithoutPurgingAndSurvivesReconnect(VertxTestContext ctx) {
+        var queue = new QueueConfig.Builder().queueName("preserved").implementationType("native").build();
+        String id = provisionedSetupId;
+        serverSetupService.addQueue(id, queue)
+                .compose(v -> serverSetupService.getSetupResult(id))
+                .compose(result -> {
+                    var factory = result.getQueueFactories().get("preserved");
+                    var producer = factory.createProducer("preserved", String.class);
+                    return producer.send("saved").transform(TestCleanup.cleanup(() -> {
+                        producer.close();
+                        return Future.succeededFuture();
+                    }));
+                })
+                .compose(v -> webClient.delete(TEST_PORT, "localhost", "/api/v1/queues/" + id + "/preserved").send())
+                .compose(response -> {
+                    assertEquals(200, response.statusCode(), response.bodyAsString());
+                    assertEquals(0, response.bodyAsJsonObject().getInteger("deletedMessages"));
+                    return serverSetupService.getSetupResult(id);
+                }).compose(result -> {
+                    assertNull(result.getQueueConfig("preserved"));
+                    assertFalse(result.getQueueFactories().containsKey("preserved"));
+                    return serverSetupService.getDatabaseConfig(id);
+                }).compose(db -> serverSetupService.detachSetup(id).compose(v ->
+                        serverSetupService.connectToExistingSetup(
+                                new DatabaseSetupRequest(id, db, List.of(), List.of(), Map.of()))))
+                .compose(result -> {
+                    assertFalse(result.getQueueFactories().containsKey("preserved"));
+                    assertTrue(result.getQueueFactories().containsKey("connectqueue"));
+                    return serverSetupService.addQueue(id, queue);
+                }).compose(v -> serverSetupService.getSetupResult(id))
+                .compose(result -> result.getQueueFactories().get("preserved").countMessages("preserved"))
+                .compose(count -> {
+                    assertEquals(1L, count);
+                    return webClient.delete(TEST_PORT, "localhost", "/api/v1/management/queues/" + id + "/preserved").send();
+                }).onComplete(ctx.succeeding(response -> ctx.verify(() -> {
+                    assertEquals(200, response.statusCode(), response.bodyAsString());
+                    assertEquals(0, response.bodyAsJsonObject().getInteger("deletedMessages"));
+                    ctx.completeNow();
+                })));
+    }
+
+    @Test
+    @Order(3)
     @DisplayName("Connect with an absent PeeGeeQ schema returns 400")
     @ExpectedErrorLog(
             logger = "dev.mars.peegeeq.db.setup.PeeGeeQDatabaseSetupService",
@@ -234,5 +288,131 @@ public class DatabaseSetupConnectIntegrationTest {
                     testContext.completeNow();
                 })
                 .onFailure(testContext::failNow);
+    }
+
+    @Test
+    @Order(4)
+    void queueLocksMatchManagementBeforeAndAfterReconnect(Vertx vertx, VertxTestContext ctx) {
+        var first = new QueueConfig.Builder().queueName("short_lock").implementationType("native")
+                .visibilityTimeoutSeconds(12).batchSize(2).maxRetries(1).build();
+        var second = new QueueConfig.Builder().queueName("long_lock").implementationType("native")
+                .visibilityTimeoutSeconds(63).batchSize(8).maxRetries(5).build();
+        String id = provisionedSetupId;
+        serverSetupService.addQueue(id, first)
+                .compose(v -> serverSetupService.addQueue(id, second))
+                .compose(v -> serverSetupService.getDatabaseConfig(id))
+                .compose(db -> checkDelivery(vertx, db, first)
+                        .compose(v -> checkDelivery(vertx, db, second))
+                        .compose(v -> serverSetupService.detachSetup(id))
+                        .compose(v -> serverSetupService.connectToExistingSetup(
+                                new DatabaseSetupRequest(id, db, List.of(), List.of(), Map.of())))
+                        .compose(v -> checkDelivery(vertx, db, first))
+                        .compose(v -> checkDelivery(vertx, db, second)))
+                .onComplete(ctx.succeeding(v -> ctx.completeNow()));
+    }
+
+    @Test
+    @Order(5)
+    void publishedSetupExampleCreatesAndReconnects(VertxTestContext ctx) throws Exception {
+        var spec = new YAMLMapper().readTree(Path.of("..", "peegeeq-openapi", "src", "main", "resources",
+                "peegeeq-api.yaml").toFile());
+        var request = spec.at("/components/schemas/DatabaseSetupRequest");
+        assertEquals(List.of("setupId", "databaseConfig"),
+                new JsonArray(request.required("required").toString()).getList());
+        var example = new JsonObject(request.required("example").toString());
+        var db = example.getJsonObject("databaseConfig");
+        db.put("host", postgres.getHost()).put("port", postgres.getFirstMappedPort())
+                .put("username", postgres.getUsername()).put("password", postgres.getPassword());
+        String id = example.getString("setupId");
+        webClient.post(TEST_PORT, "localhost", "/api/v1/setups").sendJsonObject(example)
+                .compose(response -> {
+                    assertEquals(201, response.statusCode(), response.bodyAsString());
+                    assertEquals(1, response.bodyAsJsonObject().getInteger("queueCount"));
+                    return serverSetupService.detachSetup(id);
+                })
+                .compose(v -> webClient.post(TEST_PORT, "localhost", "/api/v1/database-setup/connect")
+                        .sendJsonObject(example))
+                .compose(response -> {
+                    assertEquals(200, response.statusCode(), response.bodyAsString());
+                    assertEquals(1, response.bodyAsJsonObject().getInteger("queueCount"));
+                    return serverSetupService.getDatabaseConfig(id);
+                })
+                .onComplete(ctx.succeeding(config -> ctx.verify(() -> {
+                    assertEquals(db.getJsonObject("poolConfig").getInteger("maxSize"),
+                            config.getPoolConfig().getMaxSize());
+                    ctx.completeNow();
+                })));
+    }
+
+    @Test
+    @Order(6)
+    @ExpectedErrorLog(
+            logger = "dev.mars.peegeeq.rest.handlers.DatabaseTelemetryHandler",
+            message = "Failed to collect database telemetry for setup: connect-rest-",
+            messageMatch = ExpectedErrorLog.MessageMatch.PREFIX,
+            throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS,
+            throwableType = java.util.concurrent.RejectedExecutionException.class)
+    @ExpectedErrorLog(
+            logger = "io.vertx.ext.web.handler.LoggerHandler",
+            message = "127.0.0.1 - - [",
+            messageMatch = ExpectedErrorLog.MessageMatch.PREFIX,
+            throwable = ExpectedErrorLog.ThrowablePolicy.NONE)
+    void telemetryHonoursAdministrativeCapacity(VertxTestContext ctx) {
+        String path = "/api/v1/setups/" + provisionedSetupId + "/db-telemetry";
+        serverSetupService.withAdminConnection(provisionedSetupId, (db, connection) ->
+                webClient.get(TEST_PORT, "localhost", path).timeout(5000).send())
+                .compose(response -> {
+                    assertEquals(503, response.statusCode(), response.bodyAsString());
+                    assertTrue(response.bodyAsString().contains("Administrative connection queue full"));
+                    return webClient.get(TEST_PORT, "localhost", path).send();
+                })
+                .onComplete(ctx.succeeding(response -> ctx.verify(() -> {
+                    assertEquals(200, response.statusCode(), response.bodyAsString());
+                    ctx.completeNow();
+                })));
+    }
+
+    private Future<Void> checkDelivery(Vertx vertx, DatabaseConfig db, QueueConfig expected) {
+        String topic = expected.getQueueName();
+        long seconds = expected.getVisibilityTimeout().toSeconds();
+        return webClient.get(TEST_PORT, "localhost", "/api/v1/queues/" + provisionedSetupId + "/" + topic)
+                .send().compose(response -> {
+                    assertEquals(200, response.statusCode(), response.bodyAsString());
+                    var config = response.bodyAsJsonObject().getJsonObject("config");
+                    assertEquals(seconds, config.getLong("visibilityTimeoutSeconds"));
+                    assertEquals(expected.getMaxRetries(), config.getInteger("maxRetries"));
+                    assertEquals(expected.getBatchSize(), config.getInteger("batchSize"));
+                    return serverSetupService.getSetupResult(provisionedSetupId);
+                }).compose(setup -> {
+                    var factory = setup.getQueueFactories().get(topic);
+                    var consumer = factory.createConsumer(topic, String.class);
+                    var producer = factory.createProducer(topic, String.class);
+                    Promise<Void> checked = Promise.promise();
+                    return serverSetupService.withAdminConnection(provisionedSetupId, (config, conn) ->
+                            conn.query("SELECT clock_timestamp()").execute()
+                                    .map(rows -> rows.iterator().next().getOffsetDateTime(0)))
+                            .compose(start -> consumer.subscribe(message ->
+                                    serverSetupService.withAdminConnection(provisionedSetupId, (config, conn) ->
+                                            conn.preparedQuery("SELECT lock_until, clock_timestamp() FROM "
+                                                    + db.getSchema() + ".queue_messages WHERE topic = $1 AND status = 'LOCKED'")
+                                                    .execute(Tuple.of(topic)))
+                                            .<Void>map(rows -> {
+                                                assertEquals(topic, message.getPayload());
+                                                var row = rows.iterator().next();
+                                                var claimed = row.getOffsetDateTime(0).minusSeconds(seconds);
+                                                assertFalse(claimed.isBefore(start));
+                                                assertFalse(claimed.isAfter(row.getOffsetDateTime(1)));
+                                                return null;
+                                            }).andThen(checked)))
+                            .compose(v -> producer.send(topic))
+                            .compose(v -> checked.future().timeout(10, java.util.concurrent.TimeUnit.SECONDS))
+                            .compose(v -> AsyncLoop.repeatWhile(() -> factory.countMessages(topic)
+                                    .compose(count -> count == 0 ? Future.succeededFuture(false) : vertx.timer(20).map(true)))
+                                    .timeout(10, java.util.concurrent.TimeUnit.SECONDS))
+                            .transform(TestCleanup.cleanup(() -> {
+                                producer.close();
+                                return consumer.closeAsync();
+                            }));
+                });
     }
 }

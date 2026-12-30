@@ -228,7 +228,7 @@ const QueueDetailsPage = () => {
                         message.success(`Queue ${action}d successfully. ${count} subscription(s) affected.`);
                         refetch(); // Refresh the queue details
                     } else {
-                        const errorData = await response.json().catch(() => ({}));
+                        const errorData = await response.json();
                         message.error(`Failed to ${action} queue: ${errorData.message || response.statusText}`);
                     }
                 } catch (error) {
@@ -257,7 +257,7 @@ const QueueDetailsPage = () => {
                         message.success(`Queue purged successfully. ${data.purgedCount} message(s) removed.`);
                         refetch(); // Refresh the queue details
                     } else {
-                        const errorData = await response.json().catch(() => ({}));
+                        const errorData = await response.json();
                         message.error(`Failed to purge queue: ${errorData.message || response.statusText}`);
                     }
                 } catch (error) {
@@ -275,7 +275,7 @@ const QueueDetailsPage = () => {
                 <div>
                     <p>Are you sure you want to delete queue <strong>"{queueName}"</strong>?</p>
                     <p style={{ color: '#ff4d4f', marginTop: 8 }}>
-                        ⚠️ This action cannot be undone. All messages and queue configuration will be permanently deleted.
+                        This removes the queue registration and configuration. Messages remain in the database.
                     </p>
                 </div>
             ),
@@ -289,12 +289,11 @@ const QueueDetailsPage = () => {
                     );
 
                     if (response.ok) {
-                        const data = await response.json();
-                        message.success(`Queue deleted successfully. ${data.deletedMessages || 0} message(s) removed.`);
+                        message.success('Queue unregistered. Messages preserved.');
                         // Navigate back to queues list after successful deletion
                         navigate('/queues');
                     } else {
-                        const errorData = await response.json().catch(() => ({}));
+                        const errorData = await response.json();
                         message.error(`Failed to delete queue: ${errorData.message || response.statusText}`);
                     }
                 } catch (error) {
@@ -674,7 +673,7 @@ const QueueDetailsPage = () => {
                                                         <Text strong>Max Retries:</Text> <Text>{queue.config?.maxRetries ?? 3}</Text>
                                                     </div>
                                                     <div>
-                                                        <Text strong>Visibility Timeout:</Text> <Text>{queue.config?.visibilityTimeoutSeconds ?? 300}s</Text>
+                                                        <Text strong>Visibility Timeout:</Text> <Text>{queue.config.visibilityTimeoutSeconds}s</Text>
                                                     </div>
                                                     <div>
                                                         <Text strong>Batch Size:</Text> <Text>{queue.config?.batchSize ?? 10}</Text>

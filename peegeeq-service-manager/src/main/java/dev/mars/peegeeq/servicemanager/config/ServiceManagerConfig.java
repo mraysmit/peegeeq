@@ -41,6 +41,9 @@ public class ServiceManagerConfig {
         this.servicePort = config.getInteger("service.port", DEFAULT_SERVICE_PORT);
         this.requestTimeout = config.getInteger("request.timeout", DEFAULT_REQUEST_TIMEOUT);
         this.cacheRefreshInterval = config.getInteger("cache.refresh.interval", DEFAULT_CACHE_REFRESH_INTERVAL);
+        if (requestTimeout <= 0 || cacheRefreshInterval <= 0) {
+            throw new IllegalArgumentException("request.timeout and cache.refresh.interval must be positive milliseconds");
+        }
         this.serviceName = config.getString("service.name", "peegeeq-service-manager");
         this.environment = config.getString("environment", "development");
         this.region = config.getString("region", "default");

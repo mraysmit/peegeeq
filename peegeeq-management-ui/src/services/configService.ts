@@ -11,9 +11,11 @@ export interface BackendConfig {
     wsUrl?: string
 }
 
+export const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8088'
+
 const DEFAULT_CONFIG: BackendConfig = {
-    apiUrl: 'http://127.0.0.1:8088',
-    wsUrl: 'ws://127.0.0.1:8088'
+    apiUrl: API_BASE_URL,
+    wsUrl: API_BASE_URL.replace(/^http/, 'ws')
 }
 
 /**
@@ -140,10 +142,10 @@ export const testSSEConnection = async (apiUrl: string): Promise<{ success: bool
                         success: true,
                         message: `SSE connected (${data.status || 'UP'})`
                     })
-                } catch {
+                } catch (error) {
                     resolve({
-                        success: true,
-                        message: 'SSE connected'
+                        success: false,
+                        message: error instanceof Error ? error.message : 'Invalid SSE health response'
                     })
                 }
             }

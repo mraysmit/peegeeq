@@ -5,6 +5,8 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 import java.time.Duration;
 
 public class QueueConfig {
+    private static final Duration DEFAULT_VISIBILITY = Duration.ofSeconds(30);
+    private static final Duration DEFAULT_POLLING = Duration.ofSeconds(5);
     private final String queueName;
     private final Duration visibilityTimeout;
     private final int maxRetries;
@@ -43,11 +45,11 @@ public class QueueConfig {
                       @JsonProperty("deadLetterQueueName") String deadLetterQueueName,
                       @JsonProperty("implementationType") String implementationType) {
         this.queueName = queueName;
-        this.visibilityTimeout = visibilityTimeout != null ? visibilityTimeout : Duration.ofMinutes(5);
+        this.visibilityTimeout = visibilityTimeout != null ? visibilityTimeout : DEFAULT_VISIBILITY;
         this.maxRetries = maxRetries;
         this.deadLetterEnabled = deadLetterEnabled;
         this.batchSize = batchSize > 0 ? batchSize : 10;
-        this.pollingInterval = pollingInterval != null ? pollingInterval : Duration.ofSeconds(1);
+        this.pollingInterval = pollingInterval != null ? pollingInterval : DEFAULT_POLLING;
         this.fifoEnabled = fifoEnabled;
         this.deadLetterQueueName = deadLetterQueueName;
         this.implementationType = implementationType;
@@ -70,11 +72,11 @@ public class QueueConfig {
 
     public static class Builder {
         private String queueName;
-        private Duration visibilityTimeout = Duration.ofMinutes(5);
+        private Duration visibilityTimeout = DEFAULT_VISIBILITY;
         private int maxRetries = 3;
         private boolean deadLetterEnabled = true;
         private int batchSize = 10;
-        private Duration pollingInterval = Duration.ofSeconds(5);
+        private Duration pollingInterval = DEFAULT_POLLING;
         private boolean fifoEnabled = false;
         private String deadLetterQueueName;
         private String implementationType;

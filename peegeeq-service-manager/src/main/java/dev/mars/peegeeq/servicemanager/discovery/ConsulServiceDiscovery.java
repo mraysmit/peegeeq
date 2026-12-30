@@ -1,6 +1,7 @@
 package dev.mars.peegeeq.servicemanager.discovery;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import dev.mars.peegeeq.servicemanager.config.ServiceManagerConfig;
 import dev.mars.peegeeq.servicemanager.model.PeeGeeQInstance;
 import dev.mars.peegeeq.servicemanager.model.ServiceHealth;
 import io.vertx.core.Future;
@@ -41,10 +42,15 @@ public class ConsulServiceDiscovery {
     private static final String PEEGEEQ_SERVICE_NAME = "peegeeq-instance";
     
     public ConsulServiceDiscovery(Vertx vertx, ConsulClient consulClient, ObjectMapper objectMapper) {
+        this(vertx, consulClient, objectMapper, new ServiceManagerConfig());
+    }
+
+    public ConsulServiceDiscovery(Vertx vertx, ConsulClient consulClient, ObjectMapper objectMapper,
+                                  ServiceManagerConfig settings) {
         this.vertx = vertx;
         this.consulClient = consulClient;
         // Start periodic cache refresh
-        startCacheRefresh();
+        startCacheRefresh(settings.getCacheRefreshInterval());
     }
 
     public Vertx getVertx() {
@@ -165,21 +171,7 @@ public class ConsulServiceDiscovery {
         
         logger.info(" Querying Consul for healthy services with name: {}", PEEGEEQ_SERVICE_NAME);
 
-        // First, let's see ALL services (healthy and unhealthy) for debugging
-        consulClient.healthServiceNodes(PEEGEEQ_SERVICE_NAME, false)
-            .onSuccess(allResult -> {
-                logger.info(" DEBUG: Total services (healthy + unhealthy): {}", allResult.getList().size());
-                allResult.getList().forEach(entry -> {
-                    logger.info(" DEBUG: Service {} has {} health checks",
-                            entry.getService().getId(), entry.getChecks().size());
-                    entry.getChecks().forEach(check -> {
-                        logger.info(" DEBUG: Check status: {}, output: {}",
-                                check.getStatus(), check.getOutput());
-                    });
-                });
-            });
-
-        // Now query for only healthy services
+        // Only query for healthy services.
         consulClient.healthServiceNodes(PEEGEEQ_SERVICE_NAME, true)
             .onSuccess(result -> {
                 try {
@@ -342,13 +334,12 @@ public class ConsulServiceDiscovery {
 
         } catch (Exception e) {
             logger.error("Error converting Consul service entry to PeeGeeQ instance", e);
-            return null;
+            throw new IllegalStateException("Invalid Consul service entry", e);
         }
     }
     
-    private void startCacheRefresh() {
-        // Refresh cache every 30 seconds
-        vertx.setPeriodic(30000, timerId -> {
+    private void startCacheRefresh(int interval) {
+        vertx.setPeriodic(interval, timerId -> {
             discoverInstances()
                     .onSuccess(instances -> logger.debug("Cache refreshed with {} instances", instances.size()))
                     .onFailure(throwable -> logger.warn("Failed to refresh instance cache", throwable));

@@ -94,6 +94,8 @@ test.describe('Connect to existing setup', () => {
     // Fill the connect form with the REAL coordinates of the pre-provisioned setup.
     await page.getByLabel('Setup ID').fill(CONNECT_SETUP_ID)
     await page.getByLabel('Database name').fill(CONNECT_DB_NAME)
+    await expect(page.getByLabel(/^Username$/)).toHaveValue('')
+    await page.getByLabel(/^Username$/).fill(db.username)
     await page.getByLabel('Database password').fill(db.password)
 
     // Expand connection details to set the real testcontainers host/port.
@@ -125,6 +127,8 @@ test.describe('Connect to existing setup', () => {
 
     await page.getByLabel('Setup ID').fill('does-not-exist')
     await page.getByLabel('Database name').fill(CONNECT_DB_NAME)
+    await expect(page.getByLabel(/^Username$/)).toHaveValue('')
+    await page.getByLabel(/^Username$/).fill(db.username)
     await page.getByLabel('Database password').fill(db.password)
 
     await page.getByText('Connection details').click()

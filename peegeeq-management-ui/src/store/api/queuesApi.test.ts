@@ -82,6 +82,16 @@ describe('queuesApi', () => {
     )
   })
 
+  it('uses the documented visibility timeout when a legacy response omits it', async () => {
+    server.setResponder((_request, response) => writeJson(response, { setup: 'alpha', name: 'legacy' }))
+    const subscription = store.dispatch(queuesApi.endpoints.getQueueDetails.initiate({
+      setupId: 'alpha', queueName: 'legacy',
+    }))
+    const result = await subscription
+    subscription.unsubscribe()
+    expect(result.data?.config?.visibilityTimeoutSeconds).toBe(30)
+  })
+
   it('maps backend queue details and nested statistics into the UI model', async () => {
     server.setResponder((_request, response) => writeJson(response, {
       setup: 'alpha',

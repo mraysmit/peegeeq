@@ -30,10 +30,6 @@ import io.vertx.core.http.ServerWebSocket;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import io.vertx.ext.web.RoutingContext;
-import io.vertx.pgclient.PgBuilder;
-import io.vertx.pgclient.PgConnectOptions;
-import io.vertx.sqlclient.Pool;
-import io.vertx.sqlclient.PoolOptions;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -185,7 +181,8 @@ public class SystemMonitoringHandler {
                 wsConnections.size(), sseConnections.size());
 
         if (managementEventConsumer != null) {
-            managementEventConsumer.unregister();
+            managementEventConsumer.unregister()
+                    .onFailure(error -> log.warn("Failed to unregister monitoring consumer", error));
             managementEventConsumer = null;
         }
 
@@ -254,7 +251,8 @@ public class SystemMonitoringHandler {
         wsConnections.values().forEach(conn -> {
             try {
                 if (!conn.webSocket.isClosed()) {
-                    conn.webSocket.writeTextMessage(frame);
+                    conn.webSocket.writeTextMessage(frame)
+                            .onFailure(SystemMonitoringHandler::reportStreamFailure);
                 }
             } catch (Exception e) {
                 log.debug("Failed to forward management_event to {}: {}", conn.connectionId, e.getMessage());
@@ -271,7 +269,8 @@ public class SystemMonitoringHandler {
         // Check global connection limit
         if (totalConnections.get() >= config.maxConnections()) {
             log.warn("Rejecting WebSocket connection from {}: max connections reached", clientIp);
-            ws.close();
+            ws.close()
+                    .onFailure(SystemMonitoringHandler::reportStreamFailure);
             return;
         }
 
@@ -279,7 +278,8 @@ public class SystemMonitoringHandler {
         AtomicInteger ipConnections = connectionsByIp.computeIfAbsent(clientIp, k -> new AtomicInteger(0));
         if (ipConnections.get() >= config.maxConnectionsPerIp()) {
             log.warn("Rejecting WebSocket connection from {}: per-IP limit reached", clientIp);
-            ws.close();
+            ws.close()
+                    .onFailure(SystemMonitoringHandler::reportStreamFailure);
             return;
         }
 
@@ -300,7 +300,8 @@ public class SystemMonitoringHandler {
                 .put("connectionId", connectionId)
                 .put("timestamp", System.currentTimeMillis())
                 .put("message", "Connected to PeeGeeQ system monitoring");
-        ws.writeTextMessage(welcome.encode());
+        ws.writeTextMessage(welcome.encode())
+                .onFailure(SystemMonitoringHandler::reportStreamFailure);
 
         // Send initial stats update immediately (off event loop).
         // This MUST be a fresh collection, not a cached one: the per-connection rate
@@ -337,14 +338,16 @@ public class SystemMonitoringHandler {
                 ws.writeTextMessage(new JsonObject()
                         .put("type", "error")
                         .put("message", "Invalid command format")
-                        .encode());
+                        .encode())
+                        .onFailure(SystemMonitoringHandler::reportStreamFailure);
             } catch (Exception e) {
                 // Unexpected server-side fault while dispatching a well-formed command — keep this loud.
                 log.error("Error handling WebSocket command from {}", connectionId, e);
                 ws.writeTextMessage(new JsonObject()
                         .put("type", "error")
                         .put("message", "Invalid command format")
-                        .encode());
+                        .encode())
+                        .onFailure(SystemMonitoringHandler::reportStreamFailure);
             }
         });
 
@@ -370,7 +373,8 @@ public class SystemMonitoringHandler {
             long now = System.currentTimeMillis();
             if ((now - connection.lastActivity) > config.idleTimeoutMs()) {
                 log.info("Closing idle WebSocket connection: {}", connectionId);
-                ws.close();
+                ws.close()
+                        .onFailure(SystemMonitoringHandler::reportStreamFailure);
             }
         });
 
@@ -388,7 +392,8 @@ public class SystemMonitoringHandler {
         // Check global connection limit
         if (totalConnections.get() >= config.maxConnections()) {
             log.warn("Rejecting SSE connection from {}: max connections reached", clientIp);
-            ctx.response().setStatusCode(503).end("Max connections reached");
+            ctx.response().setStatusCode(503).end("Max connections reached")
+                    .onFailure(SystemMonitoringHandler::reportStreamFailure);
             return;
         }
 
@@ -396,7 +401,8 @@ public class SystemMonitoringHandler {
         AtomicInteger ipConnections = connectionsByIp.computeIfAbsent(clientIp, k -> new AtomicInteger(0));
         if (ipConnections.get() >= config.maxConnectionsPerIp()) {
             log.warn("Rejecting SSE connection from {}: per-IP limit reached", clientIp);
-            ctx.response().setStatusCode(429).end("Per-IP connection limit reached");
+            ctx.response().setStatusCode(429).end("Per-IP connection limit reached")
+                    .onFailure(SystemMonitoringHandler::reportStreamFailure);
             return;
         }
 
@@ -408,7 +414,8 @@ public class SystemMonitoringHandler {
             interval = parseInterval(request.getParam("interval"));
             heartbeat = parseHeartbeat(request.getParam("heartbeat"));
         } catch (IllegalArgumentException invalid) {
-            ctx.response().setStatusCode(400).end(invalid.getMessage());
+            ctx.response().setStatusCode(400).end(invalid.getMessage())
+                    .onFailure(SystemMonitoringHandler::reportStreamFailure);
             return;
         }
 
@@ -435,7 +442,8 @@ public class SystemMonitoringHandler {
         connEvent.append("event: connected\n");
         connEvent.append("data: {\"connectionId\":\"").append(connectionId).append("\"");
         connEvent.append(",\"timestamp\":").append(System.currentTimeMillis()).append("}\n\n");
-        response.write(connEvent.toString());
+        response.write(connEvent.toString())
+                .onFailure(SystemMonitoringHandler::reportStreamFailure);
 
         // Send initial stats update immediately (off event loop)
         sendMetricsToSse(connection, () -> cleanupSSEConnection(connectionId, clientIp));
@@ -487,7 +495,8 @@ public class SystemMonitoringHandler {
             long now = System.currentTimeMillis();
             if ((now - connection.lastActivity) > config.idleTimeoutMs()) {
                 log.info("Closing idle SSE connection: {}", connectionId);
-                response.end();
+                response.end()
+                        .onFailure(SystemMonitoringHandler::reportStreamFailure);
             }
         });
 
@@ -608,8 +617,7 @@ public class SystemMonitoringHandler {
                             .put("threadsActive", Thread.activeCount())
                             // Phase 11: the old composite "activeConnections" (browser sessions +
                             // subscription count) was meaningless. Emit three distinct dimensions.
-                            .put("monitoringSessions", totalConnections.get())
-                            .put("activeSubscriptions", agg.getInteger("activeConsumerConnections", 0))
+                                    .put("activeSubscriptions", agg.getInteger("activeConsumerConnections", 0))
                             .put("dbPool", new JsonObject()
                                     .put("active", agg.getInteger("dbPoolActive", 0))
                                     .put("idle", agg.getInteger("dbPoolIdle", 0))
@@ -749,22 +757,8 @@ public class SystemMonitoringHandler {
      * single unreachable setup never breaks the aggregate.
      */
     private Future<JsonObject> collectDbPoolForSetup(String setupId) {
-        return setupService.getDatabaseConfig(setupId)
-                .compose(dbConfig -> {
-                    PgConnectOptions connectOptions = new PgConnectOptions()
-                            .setHost(dbConfig.getHost())
-                            .setPort(dbConfig.getPort())
-                            .setDatabase(dbConfig.getDatabaseName())
-                            .setUser(dbConfig.getUsername())
-                            .setPassword(dbConfig.getPassword());
-
-                    Pool tempPool = PgBuilder.pool()
-                            .with(new PoolOptions().setMaxSize(1))
-                            .connectingTo(connectOptions)
-                            .using(vertx)
-                            .build();
-
-                    return tempPool
+        return setupService.withAdminConnection(setupId, (dbConfig, connection) -> {
+                    return connection
                             .preparedQuery("SELECT "
                                     + "COUNT(*) FILTER (WHERE state = 'active')::int AS active, "
                                     + "COUNT(*) FILTER (WHERE state = 'idle')::int   AS idle, "
@@ -780,8 +774,7 @@ public class SystemMonitoringHandler {
                                         .put("idle", row.getInteger("idle"))
                                         .put("pending", row.getInteger("pending"))
                                         .put("total", row.getInteger("total"));
-                            })
-                            .eventually(() -> tempPool.close());
+                            });
                 })
                 .transform(ar -> {
                     if (ar.failed()) {
@@ -918,7 +911,8 @@ public class SystemMonitoringHandler {
                 JsonObject error = new JsonObject()
                         .put("type", "error")
                         .put("message", "Unknown command type: " + type);
-                connection.webSocket.writeTextMessage(error.encode());
+                connection.webSocket.writeTextMessage(error.encode())
+                        .onFailure(SystemMonitoringHandler::reportStreamFailure);
         }
     }
 
@@ -931,7 +925,8 @@ public class SystemMonitoringHandler {
             pong.put("id", command.getValue("id"));
         }
 
-        connection.webSocket.writeTextMessage(pong.encode());
+        connection.webSocket.writeTextMessage(pong.encode())
+                .onFailure(SystemMonitoringHandler::reportStreamFailure);
     }
 
     private void handleConfigure(WebSocketConnection connection, JsonObject command) {
@@ -942,7 +937,8 @@ public class SystemMonitoringHandler {
                     .put("type", "error")
                     .put("message", "Invalid interval: must be between " + config.minIntervalSeconds() + " and "
                             + config.maxIntervalSeconds());
-            connection.webSocket.writeTextMessage(error.encode());
+            connection.webSocket.writeTextMessage(error.encode())
+                    .onFailure(SystemMonitoringHandler::reportStreamFailure);
             return;
         }
 
@@ -967,7 +963,8 @@ public class SystemMonitoringHandler {
                 .put("type", "configured")
                 .put("interval", interval)
                 .put("timestamp", System.currentTimeMillis());
-        connection.webSocket.writeTextMessage(confirmation.encode());
+        connection.webSocket.writeTextMessage(confirmation.encode())
+                .onFailure(SystemMonitoringHandler::reportStreamFailure);
     }
 
     private void cleanupWebSocketConnection(String connectionId, String clientIp) {
@@ -1036,7 +1033,7 @@ public class SystemMonitoringHandler {
      * client session — not collector-owned metric state. The first frame reports {@code 0.0}
      * (no prior point to delta against).
      */
-    private static JsonObject withPerConnectionRate(JsonObject metrics, long nowMs,
+    private JsonObject withPerConnectionRate(JsonObject metrics, long nowMs,
             AtomicLong prevTotalMessages, AtomicLong prevMessagesTimestampMs) {
         long totalPending = metrics.getLong("totalPendingMessages", 0L);
         long prevMessages = prevTotalMessages.getAndSet(totalPending);
@@ -1044,7 +1041,12 @@ public class SystemMonitoringHandler {
         long intervalMs = nowMs - prevTs;
         double rate = prevTs > 0 && intervalMs > 0
                 ? (totalPending - prevMessages) / (intervalMs / 1000.0) : 0.0;
-        return metrics.copy().put("messagesPerSecond", rate);
+        return sessionMetrics(metrics, rate);
+    }
+
+    // Connection counts change independently of the database sample and its cache TTL.
+    private JsonObject sessionMetrics(JsonObject metrics, double rate) {
+        return metrics.copy().put("messagesPerSecond", rate).put("monitoringSessions", totalConnections.get());
     }
 
     /**
@@ -1068,7 +1070,7 @@ public class SystemMonitoringHandler {
                     cachedMetrics.set(new CachedMetrics(metrics, now));
                     connection.prevTotalMessages.set(metrics.getLong("totalPendingMessages", 0L));
                     connection.prevMessagesTimestampMs.set(now);
-                    connection.sendMetrics(metrics.copy().put("messagesPerSecond", 0.0));
+                    connection.sendMetrics(sessionMetrics(metrics, 0.0));
                     connection.lastActivity = now;
                 })
                 .onFailure(error ->
@@ -1131,6 +1133,14 @@ public class SystemMonitoringHandler {
             }
         }
         return false;
+    }
+
+    private static void reportStreamFailure(Throwable error) {
+        if (isClientDisconnect(error)) {
+            log.debug("Monitoring client disconnected", error);
+        } else {
+            log.warn("Monitoring stream operation failed", error);
+        }
     }
 
     private int parseInterval(String param) {
@@ -1212,7 +1222,8 @@ public class SystemMonitoringHandler {
                     .put("type", "system_stats")
                     .put("data", metrics)
                     .put("timestamp", System.currentTimeMillis());
-            webSocket.writeTextMessage(message.encode());
+            webSocket.writeTextMessage(message.encode())
+                    .onFailure(SystemMonitoringHandler::reportStreamFailure);
         }
     }
 
@@ -1244,14 +1255,16 @@ public class SystemMonitoringHandler {
             sse.append("event: metrics\n");
             sse.append("id: ").append(eventId).append("\n");
             sse.append("data: ").append(metrics.encode()).append("\n\n");
-            response.write(sse.toString());
+            response.write(sse.toString())
+                    .onFailure(SystemMonitoringHandler::reportStreamFailure);
         }
 
         void sendHeartbeat() {
             StringBuilder sse = new StringBuilder();
             sse.append("event: heartbeat\n");
             sse.append("data: {\"timestamp\":").append(System.currentTimeMillis()).append("}\n\n");
-            response.write(sse.toString());
+            response.write(sse.toString())
+                    .onFailure(SystemMonitoringHandler::reportStreamFailure);
         }
     }
 }

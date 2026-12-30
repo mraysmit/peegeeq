@@ -16,6 +16,7 @@
 
 package dev.mars.peegeeq.db.setup;
 
+import dev.mars.peegeeq.api.database.ConnectionPoolConfig;
 import java.util.Objects;
 
 /**
@@ -34,6 +35,7 @@ import java.util.Objects;
  * @param schemaName    the setup's schema within that database
  * @param username      the database user to connect as
  * @param sslEnabled    whether the setup's connection uses SSL
+ * @param poolConfig optional explicit pool limits, null to inherit the profile
  * @param credentialRef opaque, nullable pointer into the adopter's secret store; never interpreted
  *                      by PeeGeeQ
  *
@@ -49,7 +51,13 @@ public record SetupBinding(
         String schemaName,
         String username,
         boolean sslEnabled,
-        String credentialRef) {
+        String credentialRef,
+        ConnectionPoolConfig poolConfig) {
+
+    public SetupBinding(String setupId, String host, int port, String databaseName, String schemaName,
+                        String username, boolean sslEnabled, String credentialRef) {
+        this(setupId, host, port, databaseName, schemaName, username, sslEnabled, credentialRef, null);
+    }
 
     public SetupBinding {
         Objects.requireNonNull(setupId, "setupId cannot be null");
