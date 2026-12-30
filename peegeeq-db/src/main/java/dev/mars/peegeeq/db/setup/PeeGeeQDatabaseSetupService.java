@@ -499,7 +499,8 @@ public class PeeGeeQDatabaseSetupService implements DatabaseSetupService {
                                                 + recoveredSetupId + "' but connect requested '" + expectedSetupId + "'"));
                             }
                             return conn.preparedQuery("SELECT object_name, kind, config::text AS config FROM "
-                                            + schema + ".peegeeq_object_registry ORDER BY object_name").execute()
+                                            + schema + ".peegeeq_object_registry "
+                                            + "WHERE config <> jsonb_build_object('deleted', true) ORDER BY object_name").execute()
                                     .compose(objRows -> buildReconstitutedContents(recoveredSetupId, objRows));
                         })
         );
@@ -1197,11 +1198,26 @@ public class PeeGeeQDatabaseSetupService implements DatabaseSetupService {
         }
         // Roll back the registration change on a failed close. Never delete message rows.
         var closing = new AtomicBoolean();
-        String sql = "DELETE FROM " + db.getSchema()
-                + ".peegeeq_object_registry WHERE object_name = $1 AND kind <> 'bitemporal'";
+        // A subscription's message id belongs to the original implementation's table.
+        // Keep only its kind and a deletion marker until the queue is registered again.
+        String sql = """
+                WITH retained AS (
+                    UPDATE %1$s.peegeeq_object_registry
+                    SET config = jsonb_build_object('deleted', true)
+                    WHERE object_name = $1 AND kind <> 'bitemporal'
+                      AND EXISTS (SELECT 1 FROM %1$s.outbox_topic_subscriptions WHERE topic = $1)
+                    RETURNING object_name
+                ), removed AS (
+                    DELETE FROM %1$s.peegeeq_object_registry
+                    WHERE object_name = $1 AND kind <> 'bitemporal'
+                      AND NOT EXISTS (SELECT 1 FROM retained)
+                    RETURNING object_name
+                )
+                SELECT object_name FROM retained UNION ALL SELECT object_name FROM removed
+                """.formatted(db.getSchema());
         return admin.withTransaction(db, conn -> conn.preparedQuery(sql).execute(Tuple.of(name))
                 .compose(rows -> {
-                    if (rows.rowCount() != 1) {
+                    if (rows.size() != 1) {
                         return Future.failedFuture(new IllegalStateException("Queue registration missing: " + name));
                     }
                     closing.set(true);

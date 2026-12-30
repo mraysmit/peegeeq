@@ -10,7 +10,9 @@ import dev.mars.peegeeq.api.messaging.MessageProducer;
 import dev.mars.peegeeq.api.messaging.QueueBrowser;
 import dev.mars.peegeeq.api.messaging.QueueFactory;
 import dev.mars.peegeeq.api.messaging.SubscriptionOptions;
+import dev.mars.peegeeq.api.setup.DatabaseSetupRequest;
 import dev.mars.peegeeq.api.setup.DatabaseSetupService;
+import dev.mars.peegeeq.test.vertx.TestCleanup;
 import dev.mars.peegeeq.rest.PeeGeeQRestServer;
 import dev.mars.peegeeq.rest.config.RestServerConfig;
 import dev.mars.peegeeq.runtime.PeeGeeQRuntime;
@@ -46,6 +48,7 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.Predicate;
 
@@ -150,12 +153,13 @@ public class SubscriptionStoreRestIntegrationTest {
 
     @AfterAll
     void tearDown(Vertx vertx, VertxTestContext testContext) {
-        if (webClient != null) {
-            webClient.close();
-        }
-        Future<Void> poolClose = pool != null ? pool.close() : Future.succeededFuture();
-        poolClose
-            .compose(v -> deploymentId != null ? vertx.undeploy(deploymentId) : Future.<Void>succeededFuture())
+        TestCleanup.run(
+                () -> {
+                    if (webClient != null) webClient.close();
+                    return Future.succeededFuture();
+                },
+                () -> pool == null ? Future.succeededFuture() : pool.close(),
+                () -> deploymentId == null ? Future.succeededFuture() : vertx.undeploy(deploymentId))
             .onSuccess(v -> testContext.completeNow())
             .onFailure(testContext::failNow);
     }
@@ -423,13 +427,41 @@ public class SubscriptionStoreRestIntegrationTest {
             .compose(response -> assertStatus(response, 201))
             .compose(v -> deleteQueue(queueName))
             .compose(response -> assertStatus(response, 200))
+            .compose(v -> assertReconnectedInventory(queueName, false))
             .compose(v -> createQueue(queueName, "outbox"))
             .compose(response -> assertStatus(response, 409))
+            .compose(v -> addQueueToSetup(queueName, "outbox"))
+            .compose(response -> assertStatus(response, 409))
             .compose(v -> registeredKind(queueName))
-            .onComplete(testContext.succeeding(kind -> testContext.verify(() -> {
+            .compose(kind -> {
                 assertEquals("native", kind, "The registered implementation type must be unchanged");
+                return createQueue(queueName, "native");
+            })
+            .compose(response -> assertStatus(response, 201))
+            .compose(v -> assertReconnectedInventory(queueName, true))
+            .compose(v -> subscriptionsOfGroup(groupName))
+            .onSuccess(subscriptions -> testContext.verify(() -> {
+                assertEquals(1, subscriptions.size());
+                assertEquals(queueName, subscriptions.getFirst().topic());
+                assertEquals("ACTIVE", subscriptions.getFirst().status());
                 testContext.completeNow();
-            })));
+            }))
+            .onFailure(testContext::failNow);
+    }
+
+    private Future<Void> assertReconnectedInventory(String queueName, boolean present) {
+        var reader = PeeGeeQRuntime.createDatabaseSetupService();
+        return setupService.getDatabaseConfig(setupId)
+            .compose(db -> reader.connectToExistingSetup(
+                new DatabaseSetupRequest(setupId, db, List.of(), List.of(), Map.of())))
+            .map(setup -> {
+                assertTrue(setup.getQueueFactories().containsKey(NATIVE_QUEUE));
+                assertEquals(present, setup.getQueueFactories().containsKey(queueName));
+                assertEquals(present, setup.getQueueConfig(queueName) != null);
+                if (present) assertEquals("native", setup.getQueueConfig(queueName).getImplementationType());
+                return (Void) null;
+            })
+            .transform(TestCleanup.cleanup(reader::close));
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
