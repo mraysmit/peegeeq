@@ -258,17 +258,31 @@ public class PgConnectionManager {
         if (service == null) {
             return Future.failedFuture(new IllegalStateException("No reactive pool found for service: " + id));
         }
-        return executeWithPoolCircuitBreaker(id, writer, ignored -> {
-            var call = new PgOperation<T>(id, service.config(), writer);
-            return call.run(vertx, service.pool(), connection -> connection.begin()
-                .compose(tx -> executeOwnedTransaction(service, call, connection, tx, operation)))
-                .andThen(outcome -> {
-                    if (outcome.cause() instanceof PgCommitOutcomeUnknownException unknown) {
-                        logger.error("Commit outcome unknown for service '{}': the write may or may not be durable: {}",
-                            id, unknown.getMessage(), unknown);
+        CircuitBreaker breaker = circuitBreakerManager == null
+            ? null : circuitBreakerManager.getCircuitBreaker("db.pool." + id);
+        if (breaker != null && !breaker.tryAcquirePermission()) {
+            return Future.failedFuture(CallNotPermittedException.createCallNotPermittedException(breaker));
+        }
+
+        long startNanos = System.nanoTime();
+        var call = new PgOperation<T>(id, service.config(), writer);
+        return Future.succeededFuture()
+            .compose(ignored -> call.run(vertx, service.pool(), connection -> connection.begin()
+                .compose(tx -> executeOwnedTransaction(service, call, connection, tx, operation))))
+            .andThen(outcome -> {
+                if (outcome.cause() instanceof PgCommitOutcomeUnknownException unknown) {
+                    logger.error("Commit outcome unknown for service '{}': the write may or may not be durable: {}",
+                        id, unknown.getMessage(), unknown);
+                }
+                if (breaker != null) {
+                    long duration = System.nanoTime() - startNanos;
+                    switch (call.availability(outcome.cause())) {
+                        case AVAILABLE -> breaker.onSuccess(duration, TimeUnit.NANOSECONDS);
+                        case UNAVAILABLE -> breaker.onError(duration, TimeUnit.NANOSECONDS, outcome.cause());
+                        case INCONCLUSIVE -> breaker.releasePermission();
                     }
-                });
-        });
+                }
+            });
     }
 
     private <T> Future<T> executeOwnedTransaction(
@@ -341,45 +355,6 @@ public class PgConnectionManager {
                     new IllegalStateException("PostgreSQL warning during commit: " + warning.getMessage()));
             }
             return value;
-        });
-    }
-
-    /**
-     * Brackets the complete pooled operation with one breaker named for the logical pool.
-     * A read-only rejection on a deliberate read still proves the server was reachable.
-     */
-    private <T> Future<T> executeWithPoolCircuitBreaker(
-            String serviceId, boolean writer, Function<Void, Future<T>> pooledOperation) {
-        CircuitBreaker breaker = circuitBreakerManager == null
-            ? null
-            : circuitBreakerManager.getCircuitBreaker("db.pool." + serviceId);
-        if (breaker == null) {
-            return pooledOperation.apply(null);
-        }
-        if (!breaker.tryAcquirePermission()) {
-            return Future.failedFuture(
-                CallNotPermittedException.createCallNotPermittedException(breaker));
-        }
-
-        long startNanos = System.nanoTime();
-        Future<T> result;
-        try {
-            result = pooledOperation.apply(null);
-        } catch (RuntimeException failure) {
-            breaker.onError(System.nanoTime() - startNanos, TimeUnit.NANOSECONDS, failure);
-            logger.warn("Pooled operation for service '{}' failed before returning a Future",
-                serviceId, failure);
-            return Future.failedFuture(failure);
-        }
-
-        return result.andThen(outcome -> {
-            long duration = System.nanoTime() - startNanos;
-            if (outcome.succeeded() || (!writer && !(outcome.cause() instanceof PgCommitOutcomeUnknownException)
-                    && "25006".equals(PgOperation.sqlState(outcome.cause())))) {
-                breaker.onSuccess(duration, TimeUnit.NANOSECONDS);
-            } else {
-                breaker.onError(duration, TimeUnit.NANOSECONDS, outcome.cause());
-            }
         });
     }
 

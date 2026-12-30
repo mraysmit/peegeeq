@@ -16,6 +16,7 @@ package dev.mars.peegeeq.db.resilience;
  * limitations under the License.
  */
 
+import dev.mars.peegeeq.api.async.AsyncLoop;
 import dev.mars.peegeeq.db.PeeGeeQDefaults;
 import dev.mars.peegeeq.db.PeeGeeQManager;
 import dev.mars.peegeeq.db.config.PeeGeeQConfiguration;
@@ -26,7 +27,6 @@ import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.vertx.core.Future;
-import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.junit5.VertxExtension;
 import io.vertx.junit5.VertxTestContext;
@@ -131,7 +131,6 @@ class PgPoolCircuitBreakerIntegrationTest {
 
         PgConnectionManager connectionManager = manager.getClientFactory().getConnectionManager();
         CircuitBreakerManager breakerManager = manager.getCircuitBreakerManager();
-        long[] transactionMetricsBefore = new long[2];
 
         connectionManager.withConnection(PeeGeeQDefaults.DEFAULT_POOL_ID,
                 connection -> connection.query("SELECT 1").execute().mapEmpty())
@@ -179,9 +178,6 @@ class PgPoolCircuitBreakerIntegrationTest {
                 connection -> connection.query("SELECT 1").execute().mapEmpty()))
             .compose(ignored -> {
                 assertEquals("CLOSED", breakerManager.getMetrics(DEFAULT_BREAKER).getState());
-                CircuitBreakerManager.CircuitBreakerMetrics metrics = breakerManager.getMetrics(DEFAULT_BREAKER);
-                transactionMetricsBefore[0] = metrics.getSuccessfulCalls();
-                transactionMetricsBefore[1] = metrics.getFailedCalls();
                 return expectFailure(
                     connectionManager.withTransaction(PeeGeeQDefaults.DEFAULT_POOL_ID,
                         connection -> connection.query(
@@ -191,14 +187,15 @@ class PgPoolCircuitBreakerIntegrationTest {
             })
             .compose(ignored -> {
                 CircuitBreakerManager.CircuitBreakerMetrics metrics = breakerManager.getMetrics(DEFAULT_BREAKER);
-                assertEquals(transactionMetricsBefore[1] + 1, metrics.getFailedCalls());
+                assertEquals(0, metrics.getFailedCalls());
+                assertEquals(1, metrics.getSuccessfulCalls());
                 return connectionManager.withTransaction(PeeGeeQDefaults.DEFAULT_POOL_ID,
                     connection -> connection.query("SELECT 1").execute().mapEmpty());
             })
             .onSuccess(ignored -> testContext.verify(() -> {
                 CircuitBreakerManager.CircuitBreakerMetrics metrics = breakerManager.getMetrics(DEFAULT_BREAKER);
-                assertEquals(transactionMetricsBefore[0] + 1, metrics.getSuccessfulCalls());
-                assertEquals(transactionMetricsBefore[1] + 1, metrics.getFailedCalls());
+                assertEquals(2, metrics.getSuccessfulCalls());
+                assertEquals(0, metrics.getFailedCalls());
                 assertEquals("CLOSED", metrics.getState());
                 testContext.completeNow();
             }))
@@ -256,30 +253,12 @@ class PgPoolCircuitBreakerIntegrationTest {
 
     private static Future<Void> waitForDatabase(
             Vertx vertx, PgConnectionManager connectionManager, String serviceId) {
-        Promise<Void> result = Promise.promise();
-        attemptDatabaseProbe(vertx, connectionManager, serviceId,
-            System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(RECOVERY_DEADLINE_MS), result);
-        return result.future();
-    }
-
-    private static void attemptDatabaseProbe(
-            Vertx vertx,
-            PgConnectionManager connectionManager,
-            String serviceId,
-            long deadlineNanos,
-            Promise<Void> result) {
-        connectionManager.getReactiveConnection(serviceId)
-            .compose(connection -> connection.query("SELECT 1").execute().mapEmpty()
-                .transform(TestCleanup.cleanup(connection::close)))
-            .onSuccess(ignored -> result.complete())
-            .onFailure(failure -> {
-                if (System.nanoTime() >= deadlineNanos) {
-                    result.fail(failure);
-                    return;
-                }
-                vertx.setTimer(100L, ignored -> attemptDatabaseProbe(
-                    vertx, connectionManager, serviceId, deadlineNanos, result));
-            });
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(RECOVERY_DEADLINE_MS);
+        return AsyncLoop.repeatWhile(() -> connectionManager.getReactiveConnection(serviceId)
+            .compose(connection -> connection.query("SELECT 1").execute().map(false)
+                .transform(TestCleanup.cleanup(connection::close)),
+                failure -> System.nanoTime() >= deadline
+                    ? Future.failedFuture(failure) : vertx.timer(100).map(true)));
     }
 
     private static Future<Void> waitForBreakerState(
@@ -287,47 +266,24 @@ class PgPoolCircuitBreakerIntegrationTest {
             CircuitBreakerManager breakerManager,
             String breakerName,
             CircuitBreaker.State expectedState) {
-        Promise<Void> result = Promise.promise();
-        pollBreakerState(vertx, breakerManager, breakerName, expectedState,
-            System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(RECOVERY_DEADLINE_MS), result);
-        return result.future();
-    }
-
-    private static void pollBreakerState(
-            Vertx vertx,
-            CircuitBreakerManager breakerManager,
-            String breakerName,
-            CircuitBreaker.State expectedState,
-            long deadlineNanos,
-            Promise<Void> result) {
-        CircuitBreaker.State actualState = breakerManager.getCircuitBreaker(breakerName).getState();
-        if (actualState == expectedState) {
-            result.complete();
-            return;
-        }
-        if (System.nanoTime() >= deadlineNanos) {
-            result.fail(new AssertionError(
-                "Circuit breaker " + breakerName + " remained " + actualState
-                    + ", expected " + expectedState));
-            return;
-        }
-        vertx.setTimer(25L, ignored -> pollBreakerState(
-            vertx, breakerManager, breakerName, expectedState, deadlineNanos, result));
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(RECOVERY_DEADLINE_MS);
+        return AsyncLoop.repeatWhile(() -> {
+            CircuitBreaker.State actual = breakerManager.getCircuitBreaker(breakerName).getState();
+            if (actual == expectedState) return Future.succeededFuture(false);
+            if (System.nanoTime() >= deadline) {
+                return Future.failedFuture(new AssertionError(
+                    "Circuit breaker " + breakerName + " remained " + actual + ", expected " + expectedState));
+            }
+            return vertx.timer(25).map(true);
+        });
     }
 
     private static <T> Future<Void> expectFailure(
             Future<T> operation, Consumer<Throwable> assertion) {
-        Promise<Void> result = Promise.promise();
-        operation
-            .onSuccess(value -> result.fail(new AssertionError("Expected operation to fail")))
-            .onFailure(failure -> {
-                try {
-                    assertion.accept(failure);
-                    result.complete();
-                } catch (AssertionError assertionFailure) {
-                    result.fail(assertionFailure);
-                }
-            });
-        return result.future();
+        return operation.transform(outcome -> {
+            assertTrue(outcome.failed(), "Expected operation to fail");
+            assertion.accept(outcome.cause());
+            return Future.succeededFuture();
+        });
     }
 }

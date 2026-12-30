@@ -6,9 +6,12 @@ import io.vertx.core.AsyncResult;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
+import io.vertx.core.VertxException;
+import io.vertx.core.http.ConnectionPoolTooBusyException;
 import io.vertx.pgclient.PgConnection;
 import io.vertx.pgclient.PgException;
 import io.vertx.pgclient.impl.codec.PgCodec;
+import io.vertx.sqlclient.ClosedConnectionException;
 import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.SqlConnection;
 import io.vertx.sqlclient.codec.SocketConnectionBase;
@@ -17,7 +20,9 @@ import io.vertx.sqlclient.internal.SqlConnectionInternal;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
 import java.util.Objects;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Function;
@@ -31,6 +36,7 @@ final class PgOperation<T> {
     private final long deadline;
     private final Promise<T> result = Promise.promise();
     private SqlConnection borrowed;
+    private boolean acquiredConnection;
     private boolean committing;
     private boolean rollbackFailed;
     private Throwable primaryFailure;
@@ -69,6 +75,7 @@ final class PgOperation<T> {
         if (expired()) return cleanup(connection::close, expired).map(false);
         // The periodic pool cleaner can run after the next checkout.
         if (aged(connection, true)) return discard(connection).map(true);
+        acquiredConnection = true;
         borrowed = connection;
         return Future.succeededFuture(false);
     }
@@ -163,10 +170,38 @@ final class PgOperation<T> {
     }
 
     boolean mustDiscard(Throwable failure) {
-        if (failure instanceof PgCommitOutcomeUnknownException) return true;
-        String state = sqlState(failure);
+        return failure instanceof PgCommitOutcomeUnknownException || lostSession(sqlState(failure));
+    }
+
+    private boolean lostSession(String state) {
         return state != null && (state.startsWith("08") || "57P01".equals(state)
             || "57P02".equals(state) || "57P03".equals(state) || writer && "25006".equals(state));
+    }
+
+    enum Availability { AVAILABLE, UNAVAILABLE, INCONCLUSIVE }
+
+    // A caller can fail independently of PostgreSQL. Only a server response proves
+    // reachability, and only a managed deadline or transport failure proves an outage.
+    synchronized Availability availability(Throwable failure) {
+        if (failure == null) return Availability.AVAILABLE;
+        if (expired != null) return Availability.UNAVAILABLE;
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof ConnectionPoolTooBusyException || cause instanceof CancellationException) {
+                return Availability.INCONCLUSIVE;
+            }
+            if (cause instanceof PgException pg) {
+                String state = pg.getSqlState();
+                if (state == null) return Availability.INCONCLUSIVE;
+                return lostSession(state) || state.startsWith("53")
+                    ? Availability.UNAVAILABLE : Availability.AVAILABLE;
+            }
+            if (cause instanceof ClosedConnectionException
+                    || !acquiredConnection && (cause instanceof VertxException
+                        || cause instanceof IOException || cause instanceof TimeoutException)) {
+                return Availability.UNAVAILABLE;
+            }
+        }
+        return Availability.INCONCLUSIVE;
     }
 
     static String sqlState(Throwable failure) {
