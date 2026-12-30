@@ -30,8 +30,6 @@ peegeeq-benchmarking/src/test/java/dev/mars/peegeeq/outbox/OutboxPerformanceTest
 peegeeq-benchmarking/src/test/java/dev/mars/peegeeq/outbox/OutboxPerformanceTest.java,sendPacedLatency,1
 peegeeq-benchmarking/src/test/java/dev/mars/peegeeq/outbox/OutboxPerformanceTest.java,sendThroughputLane,1
 peegeeq-benchmarking/src/test/java/dev/mars/peegeeq/outbox/PerformanceBenchmarkTest.java,sendSequentially,1
-peegeeq-bitemporal/src/test/java/dev/mars/peegeeq/bitemporal/DurableBiTemporalReplayIntegrationTest.java,waitForRenewal,1
-peegeeq-bitemporal/src/test/java/dev/mars/peegeeq/bitemporal/DurableBiTemporalReplayIntegrationTest.java,waitForWriterBarrier,1
 peegeeq-bitemporal/src/test/java/dev/mars/peegeeq/bitemporal/HaProxyNotificationFailoverIntegrationTest.java,publishUntilReceived,1
 peegeeq-bitemporal/src/test/java/dev/mars/peegeeq/bitemporal/HaProxyNotificationFailoverIntegrationTest.java,queryUntilHealthy,1
 peegeeq-bitemporal/src/test/java/dev/mars/peegeeq/bitemporal/ReactiveNotificationHandlerFailurePathTest.java,waitForCondition,1

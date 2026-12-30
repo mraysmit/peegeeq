@@ -7,6 +7,7 @@ import dev.mars.peegeeq.db.PeeGeeQManager;
 import dev.mars.peegeeq.db.config.PeeGeeQConfiguration;
 import dev.mars.peegeeq.test.PostgreSQLTestConstants;
 import dev.mars.peegeeq.test.categories.TestCategories;
+import dev.mars.peegeeq.test.vertx.TestCleanup;
 import dev.mars.peegeeq.test.config.PeeGeeQTestConfig;
 import dev.mars.peegeeq.test.logging.ExpectedErrorLog;
 import dev.mars.peegeeq.test.schema.PeeGeeQTestSchemaInitializer;
@@ -70,17 +71,19 @@ class DurableBiTemporalReplayIntegrationTest {
     @AfterEach
     void tearDown(VertxTestContext context) {
         if (releaseWriter != null) releaseWriter.tryComplete();
-        (writer == null ? Future.<Void>succeededFuture() : writer)
-            .transform(written -> Future.join(service == null ? Future.succeededFuture() : service.close(),
-            store == null ? Future.succeededFuture() : store.close(),
-            otherStore == null ? Future.succeededFuture() : otherStore.close(),
-            typedStore == null ? Future.succeededFuture() : typedStore.close(),
-            competitor == null ? Future.succeededFuture() : competitor.close())
-            .transform(closed -> Future.join(manager == null ? Future.succeededFuture() : manager.closeReactive(),
-                otherManager == null ? Future.succeededFuture() : otherManager.closeReactive())
-                .compose(v -> closed.failed() ? Future.failedFuture(closed.cause())
-                    : written.failed() ? Future.failedFuture(written.cause()) : Future.succeededFuture())))
-            .onComplete(context.succeeding(v -> context.completeNow()));
+        // Finish the writer and its dependants before shutting down either manager's event loop.
+        TestCleanup.run(
+                () -> writer == null ? Future.succeededFuture() : writer,
+                () -> competitor == null ? Future.succeededFuture() : competitor.close(),
+                () -> service == null ? Future.succeededFuture() : service.close(),
+                () -> otherStore == null ? Future.succeededFuture() : otherStore.close(),
+                () -> typedStore == null ? Future.succeededFuture() : typedStore.close(),
+                () -> store == null ? Future.succeededFuture() : store.close())
+            .transform(TestCleanup.cleanup(
+                () -> otherManager == null ? Future.succeededFuture() : otherManager.closeReactive(),
+                () -> manager == null ? Future.succeededFuture() : manager.closeReactive()))
+            .onSuccess(v -> context.completeNow())
+            .onFailure(context::failNow);
     }
 
     private Future<Void> register(String filter, String aggregate) {
@@ -430,12 +433,12 @@ class DurableBiTemporalReplayIntegrationTest {
     }
 
     private Future<Void> waitForRenewal(Vertx vertx, java.time.OffsetDateTime initial, long deadline) {
-        return manager.getPool().query("SELECT lease_until FROM " + schema + ".bitemporal_subscriptions")
+        return AsyncLoop.repeatWhile(() -> manager.getPool().query("SELECT lease_until FROM " + schema + ".bitemporal_subscriptions")
             .execute().compose(rows -> {
-                if (rows.iterator().next().getOffsetDateTime("lease_until").isAfter(initial)) return Future.succeededFuture();
+                if (rows.iterator().next().getOffsetDateTime("lease_until").isAfter(initial)) return Future.succeededFuture(false);
                 if (System.nanoTime() >= deadline) return Future.failedFuture(new AssertionError("Lease was not renewed"));
-                return vertx.timer(10).compose(v -> waitForRenewal(vertx, initial, deadline));
-            });
+                return vertx.timer(10).map(true);
+            }));
     }
 
     @Test
@@ -519,14 +522,16 @@ class DurableBiTemporalReplayIntegrationTest {
     }
 
     private Future<Void> waitForWriterBarrier(Vertx vertx, Future<Void> replay, long deadline) {
-        if (replay.isComplete()) return Future.failedFuture(new AssertionError("Replay bypassed the uncommitted lower ID"));
-        return manager.getPool().preparedQuery("SELECT COUNT(*) AS waiting FROM pg_locks "
-            + "WHERE relation=$1::regclass AND mode='ShareLock' AND NOT granted")
-            .execute(io.vertx.sqlclient.Tuple.of(schema + "." + TABLE)).compose(rows -> {
-                if (rows.iterator().next().getLong("waiting") > 0) return Future.succeededFuture();
-                if (System.nanoTime() >= deadline) return Future.failedFuture(new AssertionError("No replay writer barrier observed"));
-                return vertx.timer(10).compose(v -> waitForWriterBarrier(vertx, replay, deadline));
-            });
+        return AsyncLoop.repeatWhile(() -> {
+            assertFalse(replay.isComplete(), "Replay bypassed the uncommitted lower ID");
+            return manager.getPool().preparedQuery("SELECT COUNT(*) AS waiting FROM pg_locks "
+                + "WHERE relation=$1::regclass AND mode='ShareLock' AND NOT granted")
+                .execute(io.vertx.sqlclient.Tuple.of(schema + "." + TABLE)).compose(rows -> {
+                    if (rows.iterator().next().getLong("waiting") > 0) return Future.succeededFuture(false);
+                    assertTrue(System.nanoTime() < deadline, "No replay writer barrier observed");
+                    return vertx.timer(10).map(true);
+                });
+        });
     }
 
     @Test
@@ -587,8 +592,8 @@ class DurableBiTemporalReplayIntegrationTest {
             })
             .compose(v -> competitor.getCurrentCursor(key()))
             .map(cursor -> {
-                assertEquals(last.get(), cursor);
-                assertEquals(events, delivered.get(), "Every event must be delivered, one page each");
+                assertEquals(last.longValue(), cursor);
+                assertEquals(events, delivered.intValue(), "Every event must be delivered, one page each");
                 return cursor;
             }).onComplete(context.succeeding(v -> context.completeNow()));
     }
