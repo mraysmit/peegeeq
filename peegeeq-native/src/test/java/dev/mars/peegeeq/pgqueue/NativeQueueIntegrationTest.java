@@ -19,7 +19,9 @@ package dev.mars.peegeeq.pgqueue;
 
 import dev.mars.peegeeq.api.QueueFactoryRegistrar;
 import dev.mars.peegeeq.api.database.DatabaseService;
-import dev.mars.peegeeq.api.messaging.Message;
+import dev.mars.peegeeq.api.async.AsyncLoop;
+import dev.mars.peegeeq.api.messaging.QueueStats;
+import dev.mars.peegeeq.test.vertx.TestCleanup;
 import dev.mars.peegeeq.api.messaging.MessageProducer;
 import dev.mars.peegeeq.api.messaging.MessageConsumer;
 import dev.mars.peegeeq.api.messaging.QueueFactory;
@@ -129,19 +131,17 @@ class NativeQueueIntegrationTest {
     void tearDown(VertxTestContext testContext) {
         Future<Void> closeExtras = Future.succeededFuture();
         for (PgNativeQueueFactory f : extraFactories) {
-            closeExtras = closeExtras.compose(v -> f.close());
+            closeExtras = closeExtras.transform(TestCleanup.cleanup(f::close));
         }
-        closeExtras
-                .compose(v -> queueFactory != null ? queueFactory.close() : Future.<Void>succeededFuture())
-                .compose(v -> manager != null ? manager.closeReactive() : Future.<Void>succeededFuture())
-                .onSuccess(v -> {
-                    manager = null;
-                    testContext.completeNow();
-                })
-                .onFailure(err -> {
-                    manager = null;
-                    testContext.failNow(err);
-                });
+        closeExtras.transform(TestCleanup.cleanup(
+                () -> {
+                    if (producer != null) producer.close();
+                    return Future.succeededFuture();
+                },
+                () -> queueFactory == null ? Future.succeededFuture() : queueFactory.close(),
+                () -> manager == null ? Future.succeededFuture() : manager.closeReactive()))
+            .onSuccess(v -> testContext.completeNow())
+            .onFailure(testContext::failNow);
     }
 
 
@@ -207,7 +207,8 @@ class NativeQueueIntegrationTest {
     }
 
     @Test
-    void testNativeQueueVisibilityTimeout(VertxTestContext testContext) throws InterruptedException {
+    @Timeout(value = 30, timeUnit = TimeUnit.SECONDS)
+    void testNativeQueueVisibilityTimeout(VertxTestContext testContext) {
         String testMessage = "Visibility timeout test";
         AtomicInteger processingAttempts = new AtomicInteger(0);
         Promise<Void> firstAttempt = Promise.promise();
@@ -224,20 +225,15 @@ class NativeQueueIntegrationTest {
                 secondAttempt.tryComplete();
                 return Future.succeededFuture();
             }
-        }).onFailure(testContext::failNow);
-
-        producer.send(testMessage).onFailure(testContext::failNow);
-
-        // Chain: wait for firstAttempt, then wait for secondAttempt, then verify
-        firstAttempt.future()
+        })
+                .compose(v -> producer.send(testMessage))
+                .compose(v -> firstAttempt.future())
                 .compose(v -> secondAttempt.future())
                 .onSuccess(v -> testContext.verify(() -> {
-                    assertTrue(processingAttempts.get() >= 2);
+                    assertTrue(processingAttempts.intValue() >= 2);
                     testContext.completeNow();
                 }))
                 .onFailure(testContext::failNow);
-
-        assertTrue(testContext.awaitCompletion(30, TimeUnit.SECONDS));
     }
 
     @Test
@@ -280,7 +276,8 @@ class NativeQueueIntegrationTest {
     }
 
     @Test
-    void testNativeQueueMessageLocking(Vertx vertx, VertxTestContext testContext) throws Exception {
+    @Timeout(value = 15, timeUnit = TimeUnit.SECONDS)
+    void testNativeQueueMessageLocking(VertxTestContext testContext) {
         // This test verifies that messages are properly locked during processing
         String testMessage = "Locking test message";
         AtomicInteger processingCount = new AtomicInteger(0);
@@ -291,45 +288,41 @@ class NativeQueueIntegrationTest {
         extraFactories.add(testQueueFactory);
         MessageConsumer<String> consumer2 = testQueueFactory.createConsumer("test-native-topic", String.class);
 
-        // First consumer holds the lock until finishProcessing completes
+        Promise<Void> locked = Promise.promise();
         consumer.subscribe(message -> {
             processingCount.incrementAndGet();
+            locked.tryComplete();
             return finishProcessing.future();
-        }).onFailure(testContext::failNow);
-
-        // Second consumer competes for the same message
-        consumer2.subscribe(message -> {
+        })
+        .compose(v -> producer.send(testMessage))
+        .compose(v -> locked.future())
+        // The second consumer completes a recovery scan while the first owns the lock.
+        .compose(v -> consumer2.subscribe(message -> {
             processingCount.incrementAndGet();
-            return Future.succeededFuture();
-        }).onFailure(testContext::failNow);
-
-        long[] timerId = {0L};
-        producer.send(testMessage)
-                .onFailure(testContext::failNow)
-                .onSuccess(v -> {
-                    timerId[0] = vertx.setPeriodic(100, id -> {
-                        if (processingCount.get() >= 1) {
-                            vertx.cancelTimer(timerId[0]);
-                            finishProcessing.tryComplete();
-                            vertx.setTimer(2000, id2 -> testContext.verify(() -> {
-                                assertEquals(1, processingCount.get());
-                                testContext.completeNow();
-                            }));
-                        }
-                    });
-                });
-
-        assertTrue(testContext.awaitCompletion(15, TimeUnit.SECONDS));
+            return Future.failedFuture(new AssertionError("Second consumer claimed a locked message"));
+        }))
+        .compose(v -> manager.getPool().preparedQuery("SELECT status FROM queue_messages WHERE topic = $1")
+                .execute(Tuple.of("test-native-topic")))
+        .map(rows -> {
+            assertEquals(1, rows.size());
+            assertEquals("LOCKED", rows.iterator().next().getString("status"));
+            return rows;
+        })
+        .andThen(result -> finishProcessing.tryComplete())
+        .compose(rows -> Future.join(consumer.closeAsync(), consumer2.closeAsync()))
+        .onSuccess(v -> testContext.verify(() -> {
+            assertEquals(1, processingCount.intValue());
+            testContext.completeNow();
+        }))
+        .onFailure(testContext::failNow);
     }
 
     @Test
-    void testNativeQueueFailureAndRetry(VertxTestContext testContext) throws InterruptedException {
+    @Timeout(value = 30, timeUnit = TimeUnit.SECONDS)
+    void testNativeQueueFailureAndRetry(VertxTestContext testContext) {
         String testMessage = "Retry test message";
         AtomicInteger attemptCount = new AtomicInteger(0);
         Promise<Void> success = Promise.promise();
-
-        // Send the message
-        producer.send(testMessage).onFailure(testContext::failNow);
 
         // Set up consumer that fails first few times
         consumer.subscribe(message -> {
@@ -343,22 +336,21 @@ class NativeQueueIntegrationTest {
                 success.tryComplete();
                 return Future.succeededFuture();
             }
-        }).onFailure(testContext::failNow);
-
-        // Wait for successful processing
-        success.future()
+        })
+                .compose(v -> producer.send(testMessage))
+                .compose(v -> success.future())
+                .compose(v -> consumer.closeAsync())
                 .onSuccess(v -> testContext.verify(() -> {
-                    assertTrue(attemptCount.get() >= 3);
+                    assertEquals(3, attemptCount.intValue());
                     testContext.completeNow();
                 }))
                 .onFailure(testContext::failNow);
-
-        assertTrue(testContext.awaitCompletion(30, TimeUnit.SECONDS));
     }
 
     @Test
+    @Timeout(value = 30, timeUnit = TimeUnit.SECONDS)
     void testFactoryCloseWaitsForNativeConsumerSettlementAndIsIdempotent(
-            VertxTestContext testContext) throws InterruptedException {
+            VertxTestContext testContext) {
         Promise<Void> handlerEntered = Promise.promise();
         Promise<Void> releaseHandler = Promise.promise();
 
@@ -390,53 +382,36 @@ class NativeQueueIntegrationTest {
             testContext.completeNow();
         }))
         .onFailure(testContext::failNow);
-
-        assertTrue(testContext.awaitCompletion(30, TimeUnit.SECONDS));
     }
 
     @Test
-    void testNativeQueueDeadLetterIntegration(Vertx vertx, VertxTestContext testContext) throws InterruptedException {
+    @Timeout(value = 60, timeUnit = TimeUnit.SECONDS)
+    void testNativeQueueDeadLetterIntegration(Vertx vertx, VertxTestContext testContext) {
         // Configure a message that will exceed retry limits
         String testMessage = "Dead letter test message";
         AtomicInteger attemptCount = new AtomicInteger(0);
-
-        // Send the message
-        producer.send(testMessage).onFailure(testContext::failNow);
 
         // Set up consumer that always fails
         consumer.subscribe(message -> {
             attemptCount.incrementAndGet();
             return Future.failedFuture(
                 new RuntimeException("Always fails"));
-        }).onFailure(testContext::failNow);
-
-        // Wait for the message to be moved to dead letter queue after retries
-        Promise<Void> inDlq = Promise.promise();
-        long[] pollTimer = new long[1];
-        pollTimer[0] = vertx.setPeriodic(100, id -> {
-            manager.getDeadLetterQueueManager().getStatistics()
-                .onSuccess(stats -> {
-                    if (stats.totalMessages() > 0) {
-                        inDlq.tryComplete();
-                    }
-                })
-                .onFailure(err -> logger.warn("DLQ statistics query failed", err));
-        });
-        inDlq.future()
+        })
+                .compose(v -> producer.send(testMessage))
+                .compose(v -> observe(vertx, 55, () -> manager.getDeadLetterQueueManager()
+                        .getStatistics().map(stats -> stats.totalMessages() > 0)))
                 .onSuccess(v -> testContext.verify(() -> {
-                    vertx.cancelTimer(pollTimer[0]);
                     int maxRetries = manager.getConfiguration().getQueueConfig().getMaxRetries();
-                    assertEquals(maxRetries + 1, attemptCount.get(),
+                    assertEquals(maxRetries + 1, attemptCount.intValue(),
                             "with max-retries N a native message is delivered N + 1 times before it is dead-lettered");
                     testContext.completeNow();
                 }))
                 .onFailure(testContext::failNow);
-
-        assertTrue(testContext.awaitCompletion(60, TimeUnit.SECONDS));
     }
 
     @Test
-    void testNativeQueueMetricsIntegration(Vertx vertx, VertxTestContext testContext) throws Exception {
+    @Timeout(value = 10, timeUnit = TimeUnit.SECONDS)
+    void testNativeQueueMetricsIntegration(Vertx vertx, VertxTestContext testContext) {
         String testMessage = "Metrics integration test";
 
         Promise<Void> handlerInvoked = Promise.promise();
@@ -448,55 +423,49 @@ class NativeQueueIntegrationTest {
         })
                 .compose(v -> producer.send(testMessage))
                 .compose(v -> handlerInvoked.future())
-                .compose(v -> awaitNativeMetrics(vertx, 100))
-                .onSuccess(v -> testContext.completeNow())
-                .onFailure(testContext::failNow);
-
-        assertTrue(testContext.awaitCompletion(10, TimeUnit.SECONDS));
-
-        var metrics = manager.getMetrics().getSummary();
-        assertTrue(metrics.getMessagesSent() > 0);
-        assertTrue(metrics.getMessagesReceived() > 0);
-        assertTrue(metrics.getMessagesProcessed() > 0);
-    }
-
-    private Future<Void> awaitNativeMetrics(Vertx vertx, int remainingAttempts) {
-        var metrics = manager.getMetrics().getSummary();
-        if (metrics.getMessagesSent() > 0
-                && metrics.getMessagesReceived() > 0
-                && metrics.getMessagesProcessed() > 0) {
-            return Future.succeededFuture();
-        }
-        if (remainingAttempts == 0) {
-            return Future.failedFuture("Native queue metrics were not recorded after handler settlement");
-        }
-        return vertx.timer(50)
-                .compose(v -> awaitNativeMetrics(vertx, remainingAttempts - 1));
-    }
-
-    @Test
-    void testNativeQueueHealthCheckIntegration(Vertx vertx, VertxTestContext testContext) throws InterruptedException {
-        // Verify system is healthy
-        assertTrue(manager.isHealthy());
-
-        // Poll briefly until the native-queue component is present (health checks run asynchronously)
-        var hcm = manager.getHealthCheckManager();
-        Promise<Void> componentReady = Promise.promise();
-        long[] pollTimer = new long[1];
-        pollTimer[0] = vertx.setPeriodic(100, id -> {
-            if (hcm.getOverallHealth().components().containsKey("native-queue")) {
-                componentReady.tryComplete();
-            }
-        });
-        componentReady.future()
+                .compose(v -> observe(vertx, 8, () -> {
+                    var metrics = manager.getMetrics().getSummary();
+                    return Future.succeededFuture(metrics.getMessagesSent() > 0
+                            && metrics.getMessagesReceived() > 0 && metrics.getMessagesProcessed() > 0);
+                }))
                 .onSuccess(v -> testContext.verify(() -> {
-                    vertx.cancelTimer(pollTimer[0]);
-                    assertTrue(hcm.getOverallHealth().isHealthy());
+                    var metrics = manager.getMetrics().getSummary();
+                    assertTrue(metrics.getMessagesSent() > 0);
+                    assertTrue(metrics.getMessagesReceived() > 0);
+                    assertTrue(metrics.getMessagesProcessed() > 0);
                     testContext.completeNow();
                 }))
                 .onFailure(testContext::failNow);
+    }
 
-        assertTrue(testContext.awaitCompletion(30, TimeUnit.SECONDS));
+    private Future<Void> observe(Vertx vertx, int seconds,
+                                 java.util.function.Supplier<Future<Boolean>> confirmed) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds);
+        return AsyncLoop.repeatWhile(() -> confirmed.get().compose(ready -> {
+            if (ready) return Future.succeededFuture(false);
+            assertTrue(System.nanoTime() < deadline, "Expected native queue state was not observed");
+            return vertx.timer(100).map(true);
+        }));
+    }
+
+    @Test
+    @Timeout(value = 30, timeUnit = TimeUnit.SECONDS)
+    void testNativeQueueHealthCheckIntegration(VertxTestContext testContext) {
+        manager.getHealthCheckManager().getOverallHealthAsync()
+                .onSuccess(health -> testContext.verify(() -> {
+                    assertTrue(health.components().containsKey("native-queue"));
+                    assertTrue(health.components().containsKey("disk-space"));
+                    health.components().forEach((name, status) -> {
+                        // Only the host disk warning can coexist with a healthy queue in this fixture.
+                        if ("disk-space".equals(name) && status.isDegraded()) return;
+                        assertTrue(status.isHealthy(), () -> name + " " + status.message());
+                    });
+                    boolean allHealthy = health.getHealthyCount() == health.components().size();
+                    assertEquals(allHealthy, health.isHealthy());
+                    assertEquals(allHealthy, manager.isHealthy());
+                    testContext.completeNow();
+                }))
+                .onFailure(testContext::failNow);
     }
 
     // testNativeQueueBackpressureIntegration deleted 2026-08-09 with the BackpressureManager
@@ -504,42 +473,35 @@ class NativeQueueIntegrationTest {
     // "backpressure" it asserted was a side channel no queue operation ever passed through).
 
     @Test
-    void testProcessingTimePercentilesExposedOnStats(Vertx vertx, VertxTestContext testContext) throws InterruptedException {
+    @Timeout(value = 30, timeUnit = TimeUnit.SECONDS)
+    void testProcessingTimePercentilesExposedOnStats(Vertx vertx, VertxTestContext testContext) {
         // Telemetry G1 (Phase T.1) end to end: real consumption feeds the
         // per-topic histogram, and getStats carries the derived distribution.
         // The native queue DELETES processed rows, so this app-side histogram
         // is the only latency source — stats must surface it.
         int messageCount = 20;
 
+        Promise<QueueStats> covered = Promise.promise();
         consumer.subscribe(message -> Future.succeededFuture())
-                .onFailure(testContext::failNow);
-
-        for (int i = 0; i < messageCount; i++) {
-            producer.send("Percentile message " + i).onFailure(testContext::failNow);
-        }
-
-        // The consumer records processing time at ack, after the handler
-        // future settles — poll the stats until the distribution covers every
-        // message (the dead-letter test's poll idiom), then verify its shape.
-        Promise<dev.mars.peegeeq.api.messaging.QueueStats> covered = Promise.promise();
-        long[] pollTimer = new long[1];
-        pollTimer[0] = vertx.setPeriodic(100, id ->
-            queueFactory.getStats("test-native-topic")
-                .onSuccess(stats -> {
+                .compose(v -> {
+                    List<Future<Void>> sends = new ArrayList<>();
+                    for (int i = 0; i < messageCount; i++) {
+                        sends.add(producer.send("Percentile message " + i));
+                    }
+                    return Future.join(sends);
+                })
+                .compose(v -> observe(vertx, 25, () -> queueFactory.getStats("test-native-topic").map(stats -> {
                     var percentiles = stats.getProcessingTimePercentiles();
                     var delivery = stats.getDeliveryLatencyPercentiles();
-                    // >= not ==: a visibility-timeout retry legitimately adds
-                    // a sample beyond the message count.
                     if (percentiles != null && percentiles.sampleCount() >= messageCount
                             && delivery != null && delivery.sampleCount() >= messageCount) {
                         covered.tryComplete(stats);
+                        return true;
                     }
-                })
-                .onFailure(err -> logger.warn("Stats query failed while polling", err)));
-
-        covered.future()
+                    return false;
+                })))
+                .compose(v -> covered.future())
                 .onSuccess(stats -> testContext.verify(() -> {
-                    vertx.cancelTimer(pollTimer[0]);
                     var percentiles = stats.getProcessingTimePercentiles();
                     assertNotNull(percentiles);
                     assertTrue(percentiles.sampleCount() >= messageCount);
@@ -562,8 +524,6 @@ class NativeQueueIntegrationTest {
                     testContext.completeNow();
                 }))
                 .onFailure(testContext::failNow);
-
-        assertTrue(testContext.awaitCompletion(30, TimeUnit.SECONDS));
     }
 
     @Test

@@ -29,7 +29,6 @@ import dev.mars.peegeeq.test.schema.PeeGeeQTestSchemaInitializer;
 import dev.mars.peegeeq.test.schema.PeeGeeQTestSchemaInitializer.SchemaComponent;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 
-import io.vertx.core.Vertx;
 import io.vertx.junit5.VertxExtension;
 import io.vertx.junit5.VertxTestContext;
 import org.junit.jupiter.api.AfterEach;
@@ -41,11 +40,12 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
-import java.lang.reflect.Field;
+import dev.mars.peegeeq.test.vertx.TestCleanup;
 import java.util.Properties;
 
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
+import io.vertx.core.Promise;
+import io.vertx.junit5.Timeout;
 
 import io.vertx.core.Future;
 
@@ -95,140 +95,96 @@ class PgNativeQueueShutdownTest {
         PeeGeeQConfiguration config = new PeeGeeQConfiguration("default", testProps);
         manager = new PeeGeeQManager(config, new SimpleMeterRegistry());
         manager.start()
-                .onSuccess(v -> {
+                .map(v -> {
                     // Initialize native queue components using DatabaseService pattern
                     DatabaseService databaseService = new PgDatabaseService(manager);
                     queueFactory = new PgNativeQueueFactory(databaseService);
                     producer = queueFactory.createProducer("test-native-topic", String.class);
                     consumer = queueFactory.createConsumer("test-native-topic", String.class);
-                    ctx.completeNow();
+                    return consumer;
                 })
+                .onSuccess(v -> ctx.completeNow())
                 .onFailure(ctx::failNow);
     }
 
     @AfterEach
-    void tearDown(VertxTestContext testContext) throws InterruptedException {
-        logger.info("Tearing down: closing resources and manager");
-        try {
-            if (consumer != null) consumer.close();
-            if (producer != null) producer.close();
-        } catch (Exception e) {
-            logger.warn("Error closing consumer/producer during teardown: {}", e.getMessage());
-        }
-        (manager != null ? manager.closeReactive() : Future.<Void>succeededFuture())
+    void tearDown(VertxTestContext testContext) {
+        TestCleanup.run(
+                () -> {
+                    if (producer != null) producer.close();
+                    return Future.succeededFuture();
+                },
+                () -> queueFactory == null ? Future.succeededFuture() : queueFactory.close(),
+                () -> manager == null ? Future.succeededFuture() : manager.closeReactive())
             .onSuccess(v -> testContext.completeNow())
-            .onFailure(err -> {
-                logger.error("Error during teardown", err);
-                testContext.failNow(err);
-            });
-        assertTrue(testContext.awaitCompletion(30, TimeUnit.SECONDS));
+            .onFailure(testContext::failNow);
     }
 
     @Test
-    void testBasicShutdownWithoutErrors(Vertx vertx, VertxTestContext testContext) throws Exception {
-        logger.info("Test: basic shutdown without errors");
-        // Step 1: Send a simple message
+    @Timeout(value = 10, timeUnit = TimeUnit.SECONDS)
+    void testBasicShutdownWithoutErrors(VertxTestContext testContext) {
         String testMessage = "Basic shutdown test";
-        // Step 2: Process the message
-        AtomicBoolean messageReceived = new AtomicBoolean(false);
-
-        Future<Void> subscription = consumer.subscribe(message -> {
-            messageReceived.set(true);
+        Promise<String> received = Promise.promise();
+        consumer.subscribe(message -> {
+            received.tryComplete(message.getPayload());
+            return Future.succeededFuture();
+        })
+        .compose(v -> producer.send(testMessage))
+        .compose(v -> received.future())
+        .compose(payload -> consumer.closeAsync().map(payload))
+        .onSuccess(payload -> testContext.verify(() -> {
+            assertEquals(testMessage, payload);
+            assertTrue(((PgNativeQueueConsumer<?>) consumer).isClosed());
             testContext.completeNow();
-            return Future.succeededFuture();
-        });
-        subscription.compose(v -> producer.send(testMessage)).onFailure(testContext::failNow);
-
-        // Step 3: Wait for processing
-        assertTrue(testContext.awaitCompletion(10, TimeUnit.SECONDS));
-        assertTrue(messageReceived.get());
-
-        // Step 4: Close consumer (this should not produce "Pool closed" errors)
-        consumer.close();
+        }))
+        .onFailure(testContext::failNow);
     }
 
     @Test
-    void testShutdownDuringMessageProcessing(Vertx vertx, VertxTestContext testContext) throws Exception {
-        logger.info("Test: shutdown during message processing");
-        // Step 1: Send a message
-        String testMessage = "Shutdown during processing test";
-        // Step 2: Set up consumer that will trigger shutdown during processing
-        AtomicBoolean messageReceived = new AtomicBoolean(false);
-
-        Future<Void> subscription = consumer.subscribe(message -> {
-            messageReceived.set(true);
-
-            // Initiate shutdown immediately after receiving message
-            vertx.setTimer(10, id -> {
-                try {
-                    consumer.close();
-                    testContext.completeNow();
-                } catch (Exception e) {
-                    logger.error("Consumer close failed during message processing", e);
-                    testContext.failNow(e);
-                }
-            });
-
-            return Future.succeededFuture();
-        });
-        subscription.compose(v -> producer.send(testMessage)).onFailure(testContext::failNow);
-
-        // Step 3: Wait for shutdown
-        assertTrue(testContext.awaitCompletion(10, TimeUnit.SECONDS));
-        assertTrue(messageReceived.get());
-    }
-
-    @Test
-    void testFactoryCloseClosesCreatedConsumers(Vertx vertx, VertxTestContext testContext) throws Exception {
-        logger.info("Test: factory close closes created consumers");
-        Future<Void> subscription = consumer.subscribe(message -> Future.succeededFuture());
-        subscription.onFailure(testContext::failNow);
-
-        PgNativeQueueConsumer<?> concrete = (PgNativeQueueConsumer<?>) consumer;
-
-        // Wait for consumer to be in open state
-        vertx.setPeriodic(100, openCheckId -> {
+    @Timeout(value = 10, timeUnit = TimeUnit.SECONDS)
+    void testShutdownDuringMessageProcessing(VertxTestContext testContext) {
+        Promise<Void> started = Promise.promise();
+        Promise<Void> release = Promise.promise();
+        consumer.subscribe(message -> {
+            started.tryComplete();
+            return release.future();
+        })
+        .compose(v -> producer.send("Shutdown during processing test"))
+        .compose(v -> started.future())
+        .compose(v -> {
+            Future<Void> closing = consumer.closeAsync();
             try {
-                if (!isClosed(concrete)) {
-                    vertx.cancelTimer(openCheckId);
-
-                    // Now close factory
-                    queueFactory.close().onFailure(testContext::failNow);
-
-                    // Wait for consumer to be closed
-                    vertx.setPeriodic(100, closeCheckId -> {
-                        try {
-                            if (isClosed(concrete)) {
-                                vertx.cancelTimer(closeCheckId);
-                                testContext.verify(() -> {
-                                    assertTrue(isClosed(concrete), "Factory close must close consumers it created");
-                                    assertEquals(-1L, getListenReconnectTimerId(concrete), "Closed consumers must not retain LISTEN reconnect timers");
-                                });
-                                testContext.completeNow();
-                            }
-                        } catch (Exception e) {
-                            testContext.failNow(e);
-                        }
-                    });
-                }
-            } catch (Exception e) {
-                testContext.failNow(e);
+                assertFalse(closing.isComplete(), "Close must wait for the handler");
+            } finally {
+                release.tryComplete();
             }
-        });
-
-        assertTrue(testContext.awaitCompletion(10, TimeUnit.SECONDS));
+            return closing;
+        })
+        .onSuccess(v -> testContext.verify(() -> {
+            assertTrue(((PgNativeQueueConsumer<?>) consumer).isClosed());
+            testContext.completeNow();
+        }))
+        .onFailure(testContext::failNow);
     }
 
-    private static boolean isClosed(PgNativeQueueConsumer<?> consumer) throws Exception {
-        Field field = PgNativeQueueConsumer.class.getDeclaredField("closed");
-        field.setAccessible(true);
-        return ((AtomicBoolean) field.get(consumer)).get();
-    }
-
-    private static long getListenReconnectTimerId(PgNativeQueueConsumer<?> consumer) throws Exception {
-        Field field = PgNativeQueueConsumer.class.getDeclaredField("listenReconnectTimerId");
-        field.setAccessible(true);
-        return field.getLong(consumer);
+    @Test
+    @Timeout(value = 10, timeUnit = TimeUnit.SECONDS)
+    void testFactoryCloseClosesCreatedConsumers(VertxTestContext testContext) {
+        PgNativeQueueConsumer<?> concrete = (PgNativeQueueConsumer<?>) consumer;
+        consumer.subscribe(message -> Future.succeededFuture())
+            .compose(v -> {
+                assertFalse(concrete.isClosed());
+                assertTrue(concrete.hasActiveListenConnection());
+                return queueFactory.close();
+            })
+            .onSuccess(v -> testContext.verify(() -> {
+                assertTrue(concrete.isClosed());
+                assertFalse(concrete.isSubscribed());
+                assertFalse(concrete.hasActiveListenConnection());
+                assertFalse(concrete.hasPendingListenReconnect());
+                testContext.completeNow();
+            }))
+            .onFailure(testContext::failNow);
     }
 }
 

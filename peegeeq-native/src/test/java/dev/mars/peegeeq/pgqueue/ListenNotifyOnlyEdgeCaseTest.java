@@ -37,10 +37,8 @@ import java.util.List;
 import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
 
+import io.vertx.sqlclient.Tuple;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 
@@ -68,6 +66,13 @@ class ListenNotifyOnlyEdgeCaseTest {
 
     private PeeGeeQManager manager;
     private QueueFactory factory;
+    private final List<MessageProducer<String>> producers = new ArrayList<>();
+
+    private MessageProducer<String> createProducer(String topic) {
+        MessageProducer<String> producer = factory.createProducer(topic, String.class);
+        producers.add(producer);
+        return producer;
+    }
 
     @BeforeEach
     void setUp(VertxTestContext ctx) {
@@ -88,7 +93,7 @@ class ListenNotifyOnlyEdgeCaseTest {
         PeeGeeQConfiguration config = new PeeGeeQConfiguration("default", testProps);
         manager = new PeeGeeQManager(config, new SimpleMeterRegistry());
         manager.start()
-                .onSuccess(v -> {
+                .map(v -> {
                     // Create factory using the proper pattern
                     PgDatabaseService databaseService = new PgDatabaseService(manager);
                     PgQueueFactoryProvider provider = new PgQueueFactoryProvider();
@@ -96,23 +101,26 @@ class ListenNotifyOnlyEdgeCaseTest {
                     PgNativeFactoryRegistrar.registerWith((QueueFactoryRegistrar) provider);
                     factory = provider.createFactory("native", databaseService);
                     logger.info("Test setup completed for LISTEN_NOTIFY_ONLY edge case testing");
-                    ctx.completeNow();
+                    return factory;
                 })
+                .onSuccess(v -> ctx.completeNow())
                 .onFailure(ctx::failNow);
     }
 
     @AfterEach
-    void tearDown(VertxTestContext testContext) throws InterruptedException {
-        logger.info("Tearing down: closing resources and manager");
-        (factory != null ? factory.close() : Future.<Void>succeededFuture())
-            .compose(v -> manager != null ? manager.closeReactive() : Future.succeededFuture())
+    void tearDown(VertxTestContext testContext) {
+        Future<Void> closing = Future.succeededFuture();
+        for (MessageProducer<String> producer : producers) {
+            closing = closing.transform(TestCleanup.cleanup(() -> {
+                producer.close();
+                return Future.succeededFuture();
+            }));
+        }
+        closing.transform(TestCleanup.cleanup(
+                () -> factory == null ? Future.succeededFuture() : factory.close(),
+                () -> manager == null ? Future.succeededFuture() : manager.closeReactive()))
             .onSuccess(v -> testContext.completeNow())
-            .onFailure(err -> {
-                logger.error("Error during teardown", err);
-                testContext.failNow(err);
-            });
-        assertTrue(testContext.awaitCompletion(30, TimeUnit.SECONDS));
-        logger.info("Test teardown completed");
+            .onFailure(testContext::failNow);
     }
 
     @Test
@@ -120,31 +128,32 @@ class ListenNotifyOnlyEdgeCaseTest {
     void testExistingMessagesProcessingAfterListenSetup(Vertx vertx, VertxTestContext testContext) {
         String topicName = "test-existing-messages";
 
-        // First, send messages BEFORE setting up the consumer
-        MessageProducer<String> producer = factory.createProducer(topicName, String.class);
-
-        producer.send("Message 1 - Before Consumer").onFailure(testContext::failNow);
-        producer.send("Message 2 - Before Consumer").onFailure(testContext::failNow);
-        producer.send("Message 3 - Before Consumer").onFailure(testContext::failNow);
-
-        // Now create LISTEN_NOTIFY_ONLY consumer
+        MessageProducer<String> producer = createProducer(topicName);
+        List<String> expected = List.of("Message 1", "Message 2", "Message 3");
+        List<String> delivered = new java.util.concurrent.CopyOnWriteArrayList<>();
         ConsumerConfig config = ConsumerConfig.builder()
                 .mode(ConsumerMode.LISTEN_NOTIFY_ONLY)
+                .batchSize(expected.size())
+                .consumerThreads(expected.size())
                 .build();
-
         MessageConsumer<String> consumer = factory.createConsumer(topicName, String.class, config);
 
-        AtomicInteger messageCount = new AtomicInteger(0);
-        Checkpoint atLeastOneReceived = testContext.checkpoint();
-
-        consumer.subscribe(message -> {
-            // Flag only the first delivery: three messages are in flight and the property under
-            // test is that at least one existing message is processed.
-            if (messageCount.incrementAndGet() == 1) {
-                atLeastOneReceived.flag();
-            }
-            return Future.succeededFuture();
-        }).onFailure(testContext::failNow);
+        // Commit the backlog before LISTEN. Startup must acknowledge the entire first batch.
+        producer.send(expected.get(0))
+            .compose(v -> producer.send(expected.get(1)))
+            .compose(v -> producer.send(expected.get(2)))
+            .compose(v -> consumer.subscribe(message -> {
+                delivered.add(message.getPayload());
+                return Future.succeededFuture();
+            }))
+            .compose(v -> manager.getPool().preparedQuery("SELECT id FROM queue_messages WHERE topic = $1")
+                .execute(Tuple.of(topicName)))
+            .onSuccess(rows -> testContext.verify(() -> {
+                assertEquals(expected, delivered.stream().sorted().toList());
+                assertEquals(0, rows.size());
+                testContext.completeNow();
+            }))
+            .onFailure(testContext::failNow);
     }
 
     @Test
@@ -157,7 +166,7 @@ class ListenNotifyOnlyEdgeCaseTest {
                 .build();
 
         MessageConsumer<String> consumer = factory.createConsumer(topicName, String.class, config);
-        MessageProducer<String> producer = factory.createProducer(topicName, String.class);
+        MessageProducer<String> producer = createProducer(topicName);
 
         // A strict checkpoint: a second delivery fails the test.
         Checkpoint messageReceived = testContext.checkpoint();
@@ -181,7 +190,7 @@ class ListenNotifyOnlyEdgeCaseTest {
                 .build();
 
         MessageConsumer<String> consumer = factory.createConsumer(topicName, String.class, config);
-        MessageProducer<String> producer = factory.createProducer(topicName, String.class);
+        MessageProducer<String> producer = createProducer(topicName);
 
         // Create a large message (about 5 MB)
         StringBuilder largeMessage = new StringBuilder();
@@ -216,9 +225,9 @@ class ListenNotifyOnlyEdgeCaseTest {
         // A strict checkpoint: exactly ten deliveries.
         CountDownLatch messagesReceived = testContext.checkpoint().asLatch(10);
 
-        List<MessageProducer<String>> producers = new ArrayList<>();
+        Checkpoint sent = testContext.checkpoint();
         for (int i = 0; i < 5; i++) {
-            producers.add(factory.createProducer(topicName, String.class));
+            createProducer(topicName);
         }
 
         consumer.subscribe(message -> {
@@ -236,19 +245,13 @@ class ListenNotifyOnlyEdgeCaseTest {
             }
             return Future.all(lanes);
         })
-        .transform(TestCleanup.cleanup(() -> {
-            // MessageProducer.close() is synchronous and void.
-            for (MessageProducer<String> p : producers) {
-                try { p.close(); } catch (Exception e) { logger.warn("Producer close failed: {}", e.getMessage()); }
-            }
-            return Future.succeededFuture();
-        }))
+        .onSuccess(v -> sent.flag())
         .onFailure(testContext::failNow);
     }
 
     @Test
     @Timeout(value = 15, timeUnit = TimeUnit.SECONDS)
-    void testShutdownDuringMessageProcessing(Vertx vertx, VertxTestContext testContext) throws Exception {
+    void testShutdownDuringMessageProcessing(Vertx vertx, VertxTestContext testContext) {
         logger.info(" Testing shutdown during message processing");
 
         String topicName = "test-shutdown-during-processing";
@@ -258,36 +261,31 @@ class ListenNotifyOnlyEdgeCaseTest {
                 .build();
 
         MessageConsumer<String> consumer = factory.createConsumer(topicName, String.class, config);
-        MessageProducer<String> producer = factory.createProducer(topicName, String.class);
+        MessageProducer<String> producer = createProducer(topicName);
 
-        AtomicInteger processedCount = new AtomicInteger(0);
-        AtomicBoolean processingStarted = new AtomicBoolean(false);
-        Checkpoint testComplete = testContext.checkpoint();
-
+        Promise<Void> started = Promise.promise();
+        Promise<Void> release = Promise.promise();
         consumer.subscribe(message -> {
-            processingStarted.set(true);
-            // Simulate slow message processing via timer
-            Promise<Void> promise = Promise.promise();
-            vertx.setTimer(2000, tid -> {
-                processedCount.incrementAndGet();
-                logger.info(" Processed message: {}", message.getPayload());
-                promise.complete();
-            });
-            return promise.future();
+            started.tryComplete();
+            return release.future();
         })
-        .onSuccess(ignored -> {
-            producer.send("Message for shutdown test").onFailure(testContext::failNow);
-            // Give time for message to arrive and processing to start
-            vertx.setTimer(1000, id2 -> {
-                logger.info(" Closing consumer during message processing");
-                consumer.close();
-                producer.close();
-                testContext.verify(() -> {
-                    assertTrue(processingStarted.get(), "Consumer should have started processing before shutdown");
-                });
-                testComplete.flag();
-            });
+        .compose(v -> producer.send("Message for shutdown test"))
+        .compose(v -> started.future())
+        .compose(v -> {
+            Future<Void> closing = consumer.closeAsync();
+            try {
+                assertFalse(closing.isComplete(), "Close must wait for the pending delivery");
+            } finally {
+                release.tryComplete();
+            }
+            return closing;
         })
+        .compose(v -> manager.getPool().preparedQuery("SELECT id FROM queue_messages WHERE topic = $1")
+            .execute(Tuple.of(topicName)))
+        .onSuccess(rows -> testContext.verify(() -> {
+            assertEquals(0, rows.size(), "Close must wait for acknowledgement");
+            testContext.completeNow();
+        }))
         .onFailure(testContext::failNow);
     }
 }
