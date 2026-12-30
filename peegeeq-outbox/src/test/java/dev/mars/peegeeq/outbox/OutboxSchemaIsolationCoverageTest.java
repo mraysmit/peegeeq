@@ -1,10 +1,10 @@
 package dev.mars.peegeeq.outbox;
 
-import dev.mars.peegeeq.api.database.DatabaseService;
-import dev.mars.peegeeq.api.deadletter.DeadLetterMessageInfo;
+import dev.mars.peegeeq.api.async.AsyncLoop;
+import dev.mars.peegeeq.test.vertx.TestCleanup;
 import dev.mars.peegeeq.api.messaging.ConsumerGroup;
 import dev.mars.peegeeq.api.messaging.MessageProducer;
-import dev.mars.peegeeq.api.messaging.QueueStats;
+import io.vertx.core.Promise;
 import dev.mars.peegeeq.api.messaging.ServerSideFilter;
 import dev.mars.peegeeq.db.PeeGeeQManager;
 import dev.mars.peegeeq.db.config.PeeGeeQConfiguration;
@@ -37,7 +37,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 
 import java.time.Duration;
-import java.util.ArrayList;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -86,27 +86,14 @@ public class OutboxSchemaIsolationCoverageTest {
     // -----------------------------------------------------------------------
 
     @AfterEach
-    void tearDown(VertxTestContext testContext) throws Exception {
-        List<Throwable> cleanupFailures = new ArrayList<>();
-
-        captureCleanupFailure(
-                factory != null ? factory.close() : Future.succeededFuture(),
-                cleanupFailures)
-            .compose(v -> captureCleanupFailure(
-                factoryB != null ? factoryB.close() : Future.succeededFuture(),
-                cleanupFailures))
-            .compose(v -> captureCleanupFailure(
-                manager != null ? manager.closeReactive() : Future.succeededFuture(),
-                cleanupFailures))
-            .compose(v -> captureCleanupFailure(
-                managerB != null ? managerB.closeReactive() : Future.succeededFuture(),
-                cleanupFailures))
-            .compose(v -> failIfCleanupFailed(cleanupFailures))
-                .onSuccess(v -> testContext.completeNow())
-                .onFailure(testContext::failNow);
-
-        assertTrue(testContext.awaitCompletion(20, TimeUnit.SECONDS),
-                "tearDown should complete within 20 seconds");
+    void tearDown(VertxTestContext testContext) {
+        TestCleanup.run(
+                () -> factory == null ? Future.succeededFuture() : factory.close(),
+                () -> factoryB == null ? Future.succeededFuture() : factoryB.close(),
+                () -> manager == null ? Future.succeededFuture() : manager.closeReactive(),
+                () -> managerB == null ? Future.succeededFuture() : managerB.closeReactive())
+            .onSuccess(v -> testContext.completeNow())
+            .onFailure(testContext::failNow);
     }
 
     // -----------------------------------------------------------------------
@@ -118,13 +105,9 @@ public class OutboxSchemaIsolationCoverageTest {
     void cleanupFailureAggregationRetainsAllFailures() {
         RuntimeException factoryFailure = new RuntimeException("factory close failed");
         RuntimeException managerFailure = new RuntimeException("manager close failed");
-        List<Throwable> cleanupFailures = new ArrayList<>();
-
-        Future<Void> cleanup = captureCleanupFailure(
-                Future.<Void>failedFuture(factoryFailure), cleanupFailures)
-            .compose(v -> captureCleanupFailure(
-                Future.<Void>failedFuture(managerFailure), cleanupFailures))
-            .compose(v -> failIfCleanupFailed(cleanupFailures));
+        Future<Void> cleanup = TestCleanup.run(
+                () -> Future.failedFuture(factoryFailure),
+                () -> Future.failedFuture(managerFailure));
 
         assertTrue(cleanup.failed(), "Cleanup should fail after every close has been attempted");
         assertEquals(factoryFailure, cleanup.cause());
@@ -389,6 +372,7 @@ public class OutboxSchemaIsolationCoverageTest {
         manager = new PeeGeeQManager(config, new SimpleMeterRegistry());
 
         // A strict checkpoint: a second delivery fails the test.
+        Checkpoint sent = testContext.checkpoint();
         Checkpoint received = testContext.checkpoint();
 
         manager.start()
@@ -403,6 +387,7 @@ public class OutboxSchemaIsolationCoverageTest {
                             })
                             .compose(v2 -> producer.send("roundtrip-payload"));
                 })
+                .onSuccess(v -> sent.flag())
                 .onFailure(testContext::failNow);
 
     }
@@ -533,6 +518,7 @@ public class OutboxSchemaIsolationCoverageTest {
         PeeGeeQConfiguration config = new PeeGeeQConfiguration("default", props);
         manager = new PeeGeeQManager(config, new SimpleMeterRegistry());
 
+        Checkpoint sent = testContext.checkpoint();
         CountDownLatch checkpoint = testContext.checkpoint().asLatch(2);
 
         manager.start()
@@ -552,6 +538,7 @@ public class OutboxSchemaIsolationCoverageTest {
                     return producer.send("group-msg-1")
                             .compose(ignored -> producer.send("group-msg-2"));
                 })
+                .onSuccess(v -> sent.flag())
                 .onFailure(testContext::failNow);
     }
 
@@ -644,6 +631,7 @@ public class OutboxSchemaIsolationCoverageTest {
 
         // Filter throws exactly once; on second poll the filter passes and the handler runs.
         AtomicBoolean filterHasThrown = new AtomicBoolean(false);
+        Checkpoint sent = testContext.checkpoint();
         Checkpoint messageCompleted  = testContext.checkpoint();
 
         manager.start()
@@ -669,6 +657,7 @@ public class OutboxSchemaIsolationCoverageTest {
                     return cg.start();
                 })
                 .compose(v -> factory.createProducer(topic, String.class).send("filter-reset-msg"))
+                .onSuccess(v -> sent.flag())
                 .onFailure(testContext::failNow);
     }
 
@@ -694,7 +683,8 @@ public class OutboxSchemaIsolationCoverageTest {
 
         String matchHeaderKey   = "msg-type";
         String matchHeaderValue = "tc-s11-match";
-        CountDownLatch matchReceived = testContext.checkpoint().asLatch(3); // exactly 3 matching messages expected
+        List<String> matches = new CopyOnWriteArrayList<>();
+        Promise<Void> delivered = Promise.promise();
 
         manager.start()
                 .compose(v -> {
@@ -705,22 +695,38 @@ public class OutboxSchemaIsolationCoverageTest {
                             .pollingInterval(Duration.ofMillis(100))
                             .build();
 
-                    Future<Void> subscribed = factory.createConsumer(topic, String.class, consumerConfig)
-                            .subscribe(msg -> {
-                                matchReceived.countDown();
-                                return Future.succeededFuture();
-                            });
-
+                    var consumer = factory.createConsumer(topic, String.class, consumerConfig);
                     MessageProducer<String> producer = factory.createProducer(topic, String.class);
                     Map<String, String> matchHeaders = Map.of(matchHeaderKey, matchHeaderValue);
 
-                    return subscribed
+                    return consumer.subscribe(msg -> {
+                                matches.add(msg.getPayload());
+                                if (matches.size() >= 3) delivered.tryComplete();
+                                return Future.succeededFuture();
+                            })
+                            .compose(ignored -> producer.send("no-match-1"))
                             .compose(ignored -> producer.send("match-1", matchHeaders))
+                            .compose(ignored -> producer.send("no-match-2"))
                             .compose(ignored -> producer.send("match-2", matchHeaders))
                             .compose(ignored -> producer.send("match-3", matchHeaders))
-                            .compose(ignored -> producer.send("no-match-1"))
-                            .compose(ignored -> producer.send("no-match-2"));
+                            .compose(ignored -> delivered.future())
+                            .compose(ignored -> consumer.closeAsync());
                 })
+                .compose(v -> manager.getPool().preparedQuery("""
+                        SELECT payload->>'value' AS body, status
+                        FROM %s.outbox WHERE topic = $1
+                        """.formatted(schema)).execute(Tuple.of(topic)))
+                .onSuccess(rows -> testContext.verify(() -> {
+                    assertEquals(List.of("match-1", "match-2", "match-3"), matches.stream().sorted().toList());
+                    Map<String, String> statuses = new HashMap<>();
+                    for (var row : rows) {
+                        statuses.put(row.getString("body"), row.getString("status"));
+                    }
+                    assertEquals(5, rows.size());
+                    assertEquals(Map.of("match-1", "COMPLETED", "match-2", "COMPLETED",
+                            "match-3", "COMPLETED", "no-match-1", "PENDING", "no-match-2", "PENDING"), statuses);
+                    testContext.completeNow();
+                }))
                 .onFailure(testContext::failNow);
     }
 
@@ -895,53 +901,16 @@ public class OutboxSchemaIsolationCoverageTest {
     // Helpers  polling and query utilities
     // -----------------------------------------------------------------------
 
-    private Future<Void> captureCleanupFailure(
-            Future<Void> cleanup,
-            List<Throwable> cleanupFailures) {
-        return cleanup.transform(result -> {
-            if (result.failed()) {
-                cleanupFailures.add(result.cause());
-            }
-            return Future.succeededFuture();
-        });
-    }
-
-    private Future<Void> failIfCleanupFailed(List<Throwable> cleanupFailures) {
-        if (cleanupFailures.isEmpty()) {
-            return Future.succeededFuture();
-        }
-
-        Throwable primaryFailure = cleanupFailures.getFirst();
-        cleanupFailures.stream().skip(1).forEach(primaryFailure::addSuppressed);
-        return Future.failedFuture(primaryFailure);
-    }
-
     private Future<Void> awaitDatabaseCondition(Vertx vertx,
                                                   AsyncCondition condition,
                                                   long timeoutMillis,
                                                   String failureMessage) {
-        long deadline = System.currentTimeMillis() + timeoutMillis;
-        return pollCondition(vertx, condition, deadline, failureMessage);
-    }
-
-    private Future<Void> pollCondition(Vertx vertx,
-                                        AsyncCondition condition,
-                                        long deadline,
-                                        String failureMessage) {
-        return condition.evaluate()
-                .transform(ar -> {
-                    if (ar.succeeded() && Boolean.TRUE.equals(ar.result())) {
-                        return Future.succeededFuture();
-                    }
-                    if (System.currentTimeMillis() > deadline) {
-                        String reason = ar.failed()
-                                ? "  condition threw: " + ar.cause().getMessage()
-                                : " (timed out)";
-                        return Future.failedFuture(new AssertionError(failureMessage + reason));
-                    }
-                    return vertx.timer(100)
-                            .compose(id -> pollCondition(vertx, condition, deadline, failureMessage));
-                });
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        return AsyncLoop.repeatWhile(() -> condition.evaluate().compose(ready -> {
+            if (ready) return Future.succeededFuture(false);
+            assertTrue(System.nanoTime() < deadline, failureMessage);
+            return vertx.timer(100).map(true);
+        }));
     }
 
     @FunctionalInterface

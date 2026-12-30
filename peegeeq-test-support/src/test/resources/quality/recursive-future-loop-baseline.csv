@@ -100,7 +100,6 @@ peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/OutboxRetryResilienceTest.j
 peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/OutboxRetryResilienceTest.java,terminateBlockedCompletionUpdate,1
 peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/OutboxRetryResilienceTest.java,terminateBlockedDeadLetterUpdate,1
 peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/OutboxRetryResilienceTest.java,terminateBlockedRetryUpdate,1
-peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/OutboxSchemaIsolationCoverageTest.java,pollCondition,1
 peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/RetryDebugTest.java,awaitDeadLetterState,1
 peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/examples/ConsumerGroupExampleTest.java,awaitCompletedMessages,1
 peegeeq-outbox/src/test/java/dev/mars/peegeeq/outbox/examples/EnhancedErrorHandlingExampleTest.java,awaitTerminalCounts,1
