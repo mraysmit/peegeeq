@@ -11,7 +11,12 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 
-import java.util.concurrent.ConcurrentLinkedQueue;
+import dev.mars.peegeeq.test.vertx.TestCleanup;
+import io.vertx.core.Future;
+import io.vertx.core.Promise;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -25,164 +30,82 @@ public class OutboxSmokeTest extends SmokeTestBase {
     @Test
     @DisplayName("Verify basic outbox publish and delivery flow via Webhook")
     void testOutboxPublishAndDelivery(VertxTestContext testContext) {
-        String setupId = generateSetupId();
-        // Create setup request with OUTBOX queue type
-        JsonObject setupRequest = createDatabaseSetupRequest(setupId, QUEUE_NAME);
-        setupRequest.getJsonArray("queues").getJsonObject(0).put("type", "outbox");
-
-        // Prepare Webhook Receiver
-        ConcurrentLinkedQueue<JsonObject> receivedMessages = new ConcurrentLinkedQueue<>();
-        int webhookPort = 9090 + (int)(Math.random() * 100); // Simple random port
-        String webhookPath = "/webhook-" + setupId;
-        String webhookUrl = "http://localhost:" + webhookPort + webhookPath;
-
-        HttpServer webhookServer = vertx.createHttpServer()
-            .requestHandler(req -> {
-                if (req.path().equals(webhookPath) && req.method().name().equals("POST")) {
-                    req.bodyHandler(body -> {
-                        logger.info("Webhook received: {}", body.toString());
-                        receivedMessages.add(body.toJsonObject());
-                        req.response().setStatusCode(200).end();
-                    });
-                } else {
-                    req.response().setStatusCode(404).end();
-                }
-            });
-
-        webhookServer.listen(webhookPort)
-            .compose(server -> {
-                logger.info("Webhook server started on port {}", webhookPort);
-                // 1. Create Database Setup
-                return webClient.post( "/api/v1/database-setup/create")
-                    .putHeader("content-type", "application/json")
-                    .sendJsonObject(setupRequest);
-            })
-            .compose(setupResponse -> {
-                assertTrue(setupResponse.statusCode() == 200 || setupResponse.statusCode() == 201, 
-                    "Setup creation failed with status " + setupResponse.statusCode());
-                logger.info("Setup created: {}", setupId);
-
-                // 2. Register Webhook Subscription
-                JsonObject webhookReq = new JsonObject().put("webhookUrl", webhookUrl);
-                return webClient.post( 
-                        "/api/v1/setups/" + setupId + "/queues/" + QUEUE_NAME + "/webhook-subscriptions")
-                    .putHeader("content-type", "application/json")
-                    .sendJsonObject(webhookReq);
-            })
-            .compose(subResponse -> {
-                assertTrue(subResponse.statusCode() == 200 || subResponse.statusCode() == 201, "Webhook subscription failed");
-                logger.info("Webhook subscribed: {}", webhookUrl);
-
-                // 3. Publish Message to Outbox
-                JsonObject messagePayload = new JsonObject()
-                    .put("payload", new JsonObject().put("data", "outbox-test-1"))
-                    .put("correlationId", "corr-1");
-                
-                return webClient.post( 
-                        "/api/v1/queues/" + setupId + "/" + QUEUE_NAME + "/messages")
-                    .putHeader("content-type", "application/json")
-                    .sendJsonObject(messagePayload);
-            })
-            .onComplete(testContext.succeeding(response -> {
-                assertEquals(200, response.statusCode(), "Message publish failed");
-                logger.info("Message published to outbox");
-
-                // 4. Verify Delivery (Non-blocking Poll)
-                long start = System.currentTimeMillis();
-                long timeout = 5000;
-                
-                vertx.setPeriodic(100, id -> {
-                    if (!receivedMessages.isEmpty()) {
-                        vertx.cancelTimer(id);
-                        testContext.verify(() -> {
-                            JsonObject received = receivedMessages.poll();
-                            assertEquals("outbox-test-1", received.getJsonObject("payload").getString("data"));
-                            assertEquals("corr-1", received.getString("correlationId"));
-                            
-                            webhookServer.close();
-                            cleanupSetup(setupId);
-                            testContext.completeNow();
-                        });
-                    } else if (System.currentTimeMillis() - start > timeout) {
-                        vertx.cancelTimer(id);
-                        testContext.failNow("Webhook did not receive message in time");
-                        webhookServer.close();
-                        cleanupSetup(setupId);
-                    }
-                });
-            }));
+        JsonObject message = new JsonObject()
+            .put("payload", new JsonObject().put("data", "outbox-test-1"))
+            .put("correlationId", "corr-1");
+        deliver(List.of(message))
+            .onSuccess(received -> testContext.verify(() -> {
+                assertEquals(1, received.size());
+                assertEquals("outbox-test-1", received.getFirst().getJsonObject("payload").getString("data"));
+                assertEquals("corr-1", received.getFirst().getString("correlationId"));
+                testContext.completeNow();
+            }))
+            .onFailure(testContext::failNow);
     }
 
     @Test
     @DisplayName("Verify outbox messages are processed in FIFO order")
     void testOutboxOrdering(VertxTestContext testContext) {
-        String setupId = generateSetupId();
-        JsonObject setupRequest = createDatabaseSetupRequest(setupId, QUEUE_NAME);
-        setupRequest.getJsonArray("queues").getJsonObject(0).put("type", "outbox");
-
-        ConcurrentLinkedQueue<JsonObject> receivedMessages = new ConcurrentLinkedQueue<>();
-        int webhookPort = 9091 + (int)(Math.random() * 100);
-        String webhookPath = "/webhook-ordering-" + setupId;
-        String webhookUrl = "http://localhost:" + webhookPort + webhookPath;
-
-        HttpServer webhookServer = vertx.createHttpServer()
-            .requestHandler(req -> {
-                if (req.path().equals(webhookPath)) {
-                    req.bodyHandler(body -> {
-                        receivedMessages.add(body.toJsonObject());
-                        req.response().setStatusCode(200).end();
-                    });
-                }
-            });
-
-        webhookServer.listen(webhookPort)
-            .compose(server -> webClient.post( "/api/v1/database-setup/create")
-                    .sendJsonObject(setupRequest))
-            .compose(r -> webClient.post( 
-                    "/api/v1/setups/" + setupId + "/queues/" + QUEUE_NAME + "/webhook-subscriptions")
-                    .sendJsonObject(new JsonObject().put("webhookUrl", webhookUrl)))
-            .compose(r -> {
-                // Publish 3 messages
-                return webClient.post( "/api/v1/queues/" + setupId + "/" + QUEUE_NAME + "/messages")
-                    .sendJsonObject(new JsonObject().put("payload", new JsonObject().put("seq", 1)));
-            })
-            .compose(r -> webClient.post( "/api/v1/queues/" + setupId + "/" + QUEUE_NAME + "/messages")
-                    .sendJsonObject(new JsonObject().put("payload", new JsonObject().put("seq", 2))))
-            .compose(r -> webClient.post( "/api/v1/queues/" + setupId + "/" + QUEUE_NAME + "/messages")
-                    .sendJsonObject(new JsonObject().put("payload", new JsonObject().put("seq", 3))))
-            .onComplete(testContext.succeeding(response -> {
-                // Verify Delivery (Non-blocking Poll)
-                long start = System.currentTimeMillis();
-                long timeout = 15000;
-
-                vertx.setPeriodic(100, id -> {
-                    if (receivedMessages.size() >= 3) {
-                        vertx.cancelTimer(id);
-                        testContext.verify(() -> {
-                            assertEquals(3, receivedMessages.size(), "Did not receive all 3 messages");
-                            
-                            // Verify Order
-                            assertEquals(1, receivedMessages.poll().getJsonObject("payload").getInteger("seq"));
-                            assertEquals(2, receivedMessages.poll().getJsonObject("payload").getInteger("seq"));
-                            assertEquals(3, receivedMessages.poll().getJsonObject("payload").getInteger("seq"));
-
-                            webhookServer.close();
-                            cleanupSetup(setupId);
-                            testContext.completeNow();
-                        });
-                    } else if (System.currentTimeMillis() - start > timeout) {
-                        vertx.cancelTimer(id);
-                        testContext.failNow("Did not receive all 3 messages in time. Received: " + receivedMessages.size());
-                        webhookServer.close();
-                        cleanupSetup(setupId);
-                    }
-                });
-            }));
+        List<JsonObject> messages = List.of(1, 2, 3).stream()
+            .map(seq -> new JsonObject().put("payload", new JsonObject().put("seq", seq)))
+            .toList();
+        deliver(messages)
+            .onSuccess(received -> testContext.verify(() -> {
+                assertEquals(List.of(1, 2, 3), received.stream()
+                    .map(body -> body.getJsonObject("payload").getInteger("seq")).toList());
+                testContext.completeNow();
+            }))
+            .onFailure(testContext::failNow);
     }
 
-    private void cleanupSetup(String setupId) {
-        webClient.delete( "/api/v1/setups/" + setupId)
-            .send()
-            .onFailure(err -> logger.warn("Failed to cleanup setup {}", setupId, err));
+    private Future<List<JsonObject>> deliver(List<JsonObject> messages) {
+        String setupId = generateSetupId();
+        JsonObject setupRequest = createDatabaseSetupRequest(setupId, QUEUE_NAME);
+        setupRequest.getJsonArray("queues").getJsonObject(0)
+            .put("implementationType", "outbox")
+            .put("pollingInterval", "PT0.1S");
+        String path = "/webhook-" + setupId;
+        List<JsonObject> received = new CopyOnWriteArrayList<>();
+        Promise<Void> delivered = Promise.promise();
+        HttpServer receiver = vertx.createHttpServer().requestHandler(request ->
+            request.body().compose(body -> {
+                assertEquals(path, request.path());
+                assertEquals("POST", request.method().name());
+                received.add(body.toJsonObject());
+                return request.response().setStatusCode(200).end();
+            }).onSuccess(v -> {
+                if (received.size() >= messages.size()) delivered.tryComplete();
+            }).onFailure(delivered::tryFail));
+
+        return receiver.listen(0, "127.0.0.1")
+            .compose(server -> webClient.post("/api/v1/database-setup/create").sendJsonObject(setupRequest))
+            .compose(created -> {
+                assertEquals(201, created.statusCode(), created.bodyAsString());
+                String url = "http://127.0.0.1:" + receiver.actualPort() + path;
+                return webClient.post("/api/v1/setups/" + setupId + "/queues/" + QUEUE_NAME + "/webhook-subscriptions")
+                    .sendJsonObject(new JsonObject().put("webhookUrl", url))
+                    .compose(subscription -> {
+                        assertEquals(201, subscription.statusCode(), subscription.bodyAsString());
+                        String id = subscription.bodyAsJsonObject().getString("subscriptionId");
+                        assertNotNull(id);
+                        Future<Void> sent = Future.succeededFuture();
+                        for (JsonObject message : messages) {
+                            sent = sent.compose(v -> webClient.post("/api/v1/queues/" + setupId + "/" + QUEUE_NAME + "/messages")
+                                .sendJsonObject(message).map(response -> {
+                                    assertEquals(200, response.statusCode(), response.bodyAsString());
+                                    return (Void) null;
+                                }));
+                        }
+                        return sent.compose(v -> delivered.future().timeout(5, TimeUnit.SECONDS))
+                            .transform(TestCleanup.cleanup(() -> webClient.delete("/api/v1/webhook-subscriptions/" + id)
+                                .send().map(response -> {
+                                    assertEquals(204, response.statusCode(), response.bodyAsString());
+                                    return (Void) null;
+                                })));
+                    })
+                    .transform(TestCleanup.cleanup(() -> cleanupSetupStrict(setupId)));
+            })
+            .transform(TestCleanup.cleanup(receiver::close))
+            .map(v -> List.copyOf(received));
     }
 }

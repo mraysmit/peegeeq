@@ -3,9 +3,9 @@ package dev.mars.peegeeq.integration.resilience;
 import dev.mars.peegeeq.api.database.DatabaseConfig;
 import dev.mars.peegeeq.api.setup.DatabaseSetupRequest;
 import dev.mars.peegeeq.integration.SmokeTestBase;
-import dev.mars.peegeeq.test.logging.ExpectedErrorLog;
+import dev.mars.peegeeq.api.async.AsyncLoop;
 import io.vertx.core.Future;
-import io.vertx.core.Promise;
+import io.vertx.core.json.JsonObject;
 import io.vertx.core.Vertx;
 import io.vertx.junit5.VertxExtension;
 import io.vertx.junit5.VertxTestContext;
@@ -36,8 +36,6 @@ import dev.mars.peegeeq.test.vertx.TestCleanup;
 @ExtendWith(VertxExtension.class)
 public class ResilienceSmokeTest extends SmokeTestBase {
 
-    private static final int HEALTH_POLL_ATTEMPTS = 10;
-    private static final long HEALTH_POLL_DELAY_MS = 1_000;
 
     @Test
     @DisplayName("Verify 503 Service Unavailable when DB connection is lost")
@@ -49,15 +47,11 @@ public class ResilienceSmokeTest extends SmokeTestBase {
                 "resilience_schema");
 
         setupService.createCompleteSetup(request)
-                .compose(v -> expectHealthStatus(setupId, 200, 500))
+                .compose(v -> awaitDatabaseState(vertx, setupId, "HEALTHY"))
                 .compose(v -> pauseDatabase(vertx)
-                        .compose(ignored -> pollHealthUntil(
-                                vertx, setupId, 503, 503, HEALTH_POLL_ATTEMPTS,
-                                "Service should return 503 when DB is paused"))
+                        .compose(ignored -> awaitDatabaseState(vertx, setupId, "UNHEALTHY"))
                         .transform(TestCleanup.cleanup(() -> unpauseDatabase(vertx))))
-                .compose(v -> pollHealthUntil(
-                        vertx, setupId, 200, 500, HEALTH_POLL_ATTEMPTS,
-                        "Service should recover with 200 after DB is unpaused"))
+                .compose(v -> awaitDatabaseState(vertx, setupId, "HEALTHY"))
                 .transform(TestCleanup.cleanup(() -> setupService.destroySetup(setupId)))
                 .onSuccess(v -> testContext.completeNow())
                 .onFailure(testContext::failNow);
@@ -66,13 +60,6 @@ public class ResilienceSmokeTest extends SmokeTestBase {
     @Test
     @Timeout(value = 60, timeUnit = TimeUnit.SECONDS)
     @DisplayName("Verify Circuit Breaker opens under load/failure")
-    @ExpectedErrorLog(
-            logger = "io.vertx.ext.web.handler.LoggerHandler",
-            message = "127.0.0.1 - - [",
-            messageMatch = ExpectedErrorLog.MessageMatch.PREFIX,
-            throwable = ExpectedErrorLog.ThrowablePolicy.NONE,
-            minOccurrences = 5,
-            maxOccurrences = 13)
     void testCircuitBreakerOpen(Vertx vertx, VertxTestContext testContext) {
         String setupId = UUID.randomUUID().toString();
         DatabaseSetupRequest request = setupRequest(
@@ -82,7 +69,7 @@ public class ResilienceSmokeTest extends SmokeTestBase {
 
         setupService.createCompleteSetup(request)
                 .compose(v -> pauseDatabase(vertx)
-                        .compose(ignored -> triggerCircuitBreakerChecks(vertx, setupId, 12))
+                        .compose(ignored -> awaitCachedFailure(vertx, setupId))
                         .compose(ignored -> verifyFastFailure(setupId))
                         .transform(TestCleanup.cleanup(() -> unpauseDatabase(vertx))))
                 .transform(TestCleanup.cleanup(() -> setupService.destroySetup(setupId)))
@@ -122,69 +109,62 @@ public class ResilienceSmokeTest extends SmokeTestBase {
         });
     }
 
-    private Future<Void> expectHealthStatus(String setupId, int expectedStatus, int failureStatus) {
-        return healthStatus(setupId, failureStatus).compose(status -> {
-            if (status == expectedStatus) {
-                return Future.succeededFuture();
-            }
-            return Future.failedFuture(new AssertionError(
-                    "Expected health status " + expectedStatus + " but received " + status));
-        });
+    private Future<Void> awaitDatabaseState(Vertx vertx, String setupId, String expected) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+        return AsyncLoop.repeatWhile(() -> databaseHealth(setupId).compose(database -> {
+            if (expected.equals(database.getString("state"))) return Future.succeededFuture(false);
+            assertTrue(System.nanoTime() < deadline, "Expected database state " + expected + " but received " + database);
+            return vertx.timer(250).map(true);
+        }));
     }
 
-    private Future<Integer> pollHealthUntil(
-            Vertx vertx,
-            String setupId,
-            int expectedStatus,
-            int failureStatus,
-            int attemptsRemaining,
-            String failureMessage) {
-        return healthStatus(setupId, failureStatus).compose(status -> {
-            if (status == expectedStatus) {
-                return Future.succeededFuture(status);
+    private Future<Void> awaitCachedFailure(Vertx vertx, String setupId) {
+        // An open breaker returns the cached probe instead of issuing a new database query.
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(45);
+        var previous = new java.util.concurrent.atomic.AtomicReference<String>();
+        return AsyncLoop.repeatWhile(() -> databaseHealth(setupId).compose(database -> {
+            String timestamp = database.getString("timestamp");
+            org.junit.jupiter.api.Assertions.assertNotNull(timestamp);
+            if ("UNHEALTHY".equals(database.getString("state"))
+                    && timestamp.equals(previous.getAndSet(timestamp))) {
+                return Future.succeededFuture(false);
             }
-            if (attemptsRemaining <= 1) {
-                return Future.failedFuture(new AssertionError(
-                        failureMessage + "; last status was " + status));
-            }
-            return vertx.timer(HEALTH_POLL_DELAY_MS)
-                    .compose(ignored -> pollHealthUntil(
-                            vertx,
-                            setupId,
-                            expectedStatus,
-                            failureStatus,
-                            attemptsRemaining - 1,
-                            failureMessage));
-        });
-    }
-
-    private Future<Void> triggerCircuitBreakerChecks(Vertx vertx, String setupId, int checksRemaining) {
-        if (checksRemaining == 0) {
-            return Future.succeededFuture();
-        }
-        return healthStatus(setupId, 503)
-                .compose(status -> vertx.timer(1_100))
-                .compose(ignored -> triggerCircuitBreakerChecks(vertx, setupId, checksRemaining - 1));
+            assertTrue(System.nanoTime() < deadline, "The breaker did not return cached database failures");
+            return vertx.timer(250).map(true);
+        }));
     }
 
     private Future<Void> verifyFastFailure(String setupId) {
         long startNanos = System.nanoTime();
-        return healthStatus(setupId, 503).compose(status -> {
+        return databaseHealth(setupId).map(database -> {
             long durationMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
             assertTrue(durationMs < 800,
                     "Circuit breaker should fail fast (took " + durationMs + "ms)");
-            assertEquals(503, status);
-            return Future.succeededFuture();
+            assertEquals("UNHEALTHY", database.getString("state"));
+            return (Void) null;
         });
     }
 
-    private Future<Integer> healthStatus(String setupId, int failureStatus) {
-        Promise<Integer> result = Promise.promise();
-        webClient.get("/api/v1/setups/" + setupId + "/health")
-                .timeout(2_000)
+    private Future<JsonObject> databaseHealth(String setupId) {
+        return webClient.get("/api/v1/setups/" + setupId + "/health")
+                .timeout(10_000)
                 .send()
-                .onSuccess(response -> result.complete(response.statusCode()))
-                .onFailure(error -> result.complete(failureStatus));
-        return result.future();
+                .map(response -> {
+                    JsonObject body = response.bodyAsJsonObject();
+                    JsonObject components = body.getJsonObject("components");
+                    JsonObject database = components.getJsonObject("database");
+                    boolean allHealthy = components.fieldNames().stream()
+                            .allMatch(name -> "HEALTHY".equals(components.getJsonObject(name).getString("state")));
+                    assertEquals(allHealthy, body.getBoolean("healthy"), body.encode());
+                    assertEquals(allHealthy ? 200 : 503, response.statusCode(), body.encode());
+                    if ("HEALTHY".equals(database.getString("state"))) {
+                        components.fieldNames().forEach(name -> {
+                            String state = components.getJsonObject(name).getString("state");
+                            if ("disk-space".equals(name) && "DEGRADED".equals(state)) return;
+                            assertEquals("HEALTHY", state, body.encode());
+                        });
+                    }
+                    return database;
+                });
     }
 }

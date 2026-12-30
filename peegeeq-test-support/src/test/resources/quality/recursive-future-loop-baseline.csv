@@ -58,8 +58,6 @@ peegeeq-db/src/test/java/dev/mars/peegeeq/db/subscription/SubscriptionStartBound
 peegeeq-examples/src/test/java/dev/mars/peegeeq/examples/nativequeue/NativeQueueFeatureTest.java,pollGroupStats,1
 peegeeq-examples/src/test/java/dev/mars/peegeeq/examples/outbox/ConsumerGroupResilienceTest.java,pollUntil,1
 peegeeq-integration-tests/src/test/java/dev/mars/peegeeq/integration/nativequeue/NativeConcurrencySmokeTest.java,pollUntil,1
-peegeeq-integration-tests/src/test/java/dev/mars/peegeeq/integration/resilience/ResilienceSmokeTest.java,pollHealthUntil,1
-peegeeq-integration-tests/src/test/java/dev/mars/peegeeq/integration/resilience/ResilienceSmokeTest.java,triggerCircuitBreakerChecks,1
 peegeeq-native/src/test/java/dev/mars/peegeeq/pgqueue/ConsumerModeFailureTest.java,pollUntil,1
 peegeeq-native/src/test/java/dev/mars/peegeeq/pgqueue/ConsumerModeMetricsTest.java,awaitDepth,1
 peegeeq-native/src/test/java/dev/mars/peegeeq/pgqueue/ListenNotifyOnlyStuckMessageIntegrationTest.java,awaitDelivery,1
