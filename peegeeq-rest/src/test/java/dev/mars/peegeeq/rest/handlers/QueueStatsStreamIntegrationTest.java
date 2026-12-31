@@ -6,9 +6,12 @@ import dev.mars.peegeeq.rest.config.RestServerConfig;
 import dev.mars.peegeeq.runtime.PeeGeeQRuntime;
 import dev.mars.peegeeq.test.PostgreSQLTestConstants;
 import dev.mars.peegeeq.test.categories.TestCategories;
+import dev.mars.peegeeq.test.vertx.TestCleanup;
 import io.vertx.core.Future;
+import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.http.HttpClient;
+import io.vertx.core.http.HttpClientRequest;
 import io.vertx.core.http.HttpMethod;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
@@ -30,6 +33,8 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -67,7 +72,7 @@ public class QueueStatsStreamIntegrationTest {
     @Container
     static PostgreSQLContainer postgres = PostgreSQLTestConstants.createStandardContainer();
 
-    private PeeGeeQRestServer server;
+    private DatabaseSetupService setupService;
     private String deploymentId;
     private String setupId;
     private WebClient webClient;
@@ -76,10 +81,10 @@ public class QueueStatsStreamIntegrationTest {
     void setupServer(Vertx vertx, VertxTestContext testContext) {
         setupId = "stats-stream-test-" + System.currentTimeMillis();
 
-        DatabaseSetupService setupService = PeeGeeQRuntime.createDatabaseSetupService();
+        setupService = PeeGeeQRuntime.createDatabaseSetupService();
         RestServerConfig testConfig = new RestServerConfig(
             TEST_PORT, RestServerConfig.MonitoringConfig.defaults(), java.util.List.of("*"));
-        server = new PeeGeeQRestServer(testConfig, setupService);
+        PeeGeeQRestServer server = new PeeGeeQRestServer(testConfig, setupService);
         vertx.deployVerticle(server)
             .compose(id -> {
                 deploymentId = id;
@@ -116,7 +121,7 @@ public class QueueStatsStreamIntegrationTest {
             .timeout(60000)
             .sendJsonObject(setupRequest)
             .compose(response -> {
-                if (response.statusCode() >= 200 && response.statusCode() < 300) {
+                if (response.statusCode() == 201) {
                     return Future.succeededFuture();
                 }
                 return Future.failedFuture("Failed to create setup: " + response.statusCode()
@@ -126,174 +131,165 @@ public class QueueStatsStreamIntegrationTest {
 
     @AfterAll
     void tearDown(Vertx vertx, VertxTestContext testContext) {
-        Future<Void> undeploy = deploymentId != null
-            ? vertx.undeploy(deploymentId)
-            : Future.succeededFuture();
-        undeploy.onSuccess(v -> testContext.completeNow()).onFailure(testContext::failNow);
+        TestCleanup.run(
+            () -> {
+                if (webClient != null) {
+                    webClient.close();
+                }
+                return Future.succeededFuture();
+            },
+            () -> {
+                if (deploymentId != null) {
+                    return vertx.undeploy(deploymentId);
+                }
+                return setupService == null ? Future.succeededFuture() : setupService.close();
+            })
+            .onSuccess(v -> testContext.completeNow())
+            .onFailure(testContext::failNow);
     }
 
     @Test
     @DisplayName("stats stream - delivers /stats-shaped frames at at least the requested cadence")
     void testStreamDeliversFramesAtRequestedCadence(Vertx vertx, VertxTestContext testContext) {
-        List<JsonObject> frames = new ArrayList<>();
-        HttpClient client = vertx.createHttpClient();
-
-        openStream(client, "/api/v1/queues/" + setupId + "/" + QUEUE_NAME
-                + "/stats/stream?intervalMs=250", frame -> frames.add(frame), testContext);
-
-        // 3 s at 250 ms plus the immediate first sample is ~13 frames; >= 8 leaves slack for a
-        // loaded box while still failing hard on the halved-rate defect class this pins.
-        vertx.timer(3000).onSuccess(t -> testContext.verify(() -> {
-            logger.info("Received {} stats frames in 3 s at 250 ms", frames.size());
-            assertTrue(frames.size() >= 8,
-                "expected >= 8 stats frames in 3 s at 250 ms; got " + frames.size()
-                    + " — the stream is not honouring the requested cadence");
-
-            JsonObject first = frames.get(0);
-            // The /stats shape, by construction (QueueHandler.queueStatsJson).
-            assertEquals(QUEUE_NAME, first.getString("queueName"));
-            assertEquals(setupId, first.getString("setupId"));
-            assertEquals("native", first.getString("implementationType"));
-            assertNotNull(first.getLong("pendingMessages"), "frame must carry pendingMessages");
-            assertNotNull(first.getLong("totalMessages"), "frame must carry totalMessages");
-            assertNotNull(first.getBoolean("healthy"), "frame must carry healthy");
-            assertNotNull(first.getLong("timestamp"), "frame must carry timestamp");
-
-            client.close();
-            testContext.completeNow();
-        }));
-    }
-
-    @Test
-    @DisplayName("stats stream - frames are fresh per-tick reads: mid-stream sends appear in later frames")
-    void testFramesAreFreshReads(Vertx vertx, VertxTestContext testContext) {
-        List<JsonObject> frames = new ArrayList<>();
-        HttpClient client = vertx.createHttpClient();
-
-        openStream(client, "/api/v1/queues/" + setupId + "/" + QUEUE_NAME
-                + "/stats/stream?intervalMs=250", frame -> {
-            frames.add(frame);
-            if (frames.size() == 1) {
-                // After the first frame: enqueue 3 messages. Nothing consumes this queue, so
-                // they stay pending and MUST surface in a later frame — a cached or frozen
-                // stream never shows them.
-                sendMessages(3);
-            }
-            long baseline = frames.get(0).getLong("pendingMessages", 0L);
-            if (frames.size() > 1 && frame.getLong("pendingMessages", 0L) >= baseline + 3) {
-                testContext.verify(() -> {
-                    logger.info("Frame {} reflects the mid-stream sends (pending {} -> {})",
-                        frames.size(), baseline, frame.getLong("pendingMessages"));
-                    client.close();
-                    testContext.completeNow();
-                });
-            }
-        }, testContext);
-        // No explicit timer: if no frame ever reflects the sends, the VertxTestContext
-        // timeout bounds the test and fails it — frozen frames are exactly the defect.
-    }
-
-    @Test
-    @DisplayName("Finding 19 - a non-numeric intervalMs is refused with 400, not replaced by the default")
-    void testNonNumericIntervalAnswers400(Vertx vertx, VertxTestContext testContext) {
-        HttpClient client = vertx.createHttpClient();
-        client.request(HttpMethod.GET, TEST_PORT, "localhost",
-                "/api/v1/queues/" + setupId + "/" + QUEUE_NAME + "/stats/stream?intervalMs=fast")
-            .compose(req -> req.send())
-            // Checked when the headers arrive: an accepted stream never ends, so reading its body
-            // would wait for the test timeout instead of failing with the status.
-            .compose(resp -> resp.statusCode() == 400
-                ? resp.body()
-                : io.vertx.core.Future.<io.vertx.core.buffer.Buffer>failedFuture(new AssertionError(
-                    "a non-numeric intervalMs must be refused with 400, got " + resp.statusCode())))
-            .onComplete(result -> client.close()
-                .onFailure(closeError -> logger.warn("Failed to close the stats stream test client", closeError)))
-            .onSuccess(body -> testContext.verify(() -> {
-                assertTrue(body.toString().contains("intervalMs"), "the refusal must name the parameter: " + body);
+        List<JsonObject> frames = new CopyOnWriteArrayList<>();
+        Promise<Void> measured = Promise.promise();
+        // Measure the full three-second window, including the time to connect.
+        long timer = vertx.setTimer(3000, id -> measured.tryComplete());
+        observeStats(vertx, measured, frames::add)
+            .transform(TestCleanup.cleanup(() -> {
+                vertx.cancelTimer(timer);
+                return Future.succeededFuture();
+            }))
+            .onSuccess(v -> testContext.verify(() -> {
+                assertTrue(frames.size() >= 8, "Expected at least 8 stats frames in 3 s at 250 ms, got " + frames.size());
+                JsonObject first = frames.get(0);
+                assertEquals(QUEUE_NAME, first.getString("queueName"));
+                assertEquals(setupId, first.getString("setupId"));
+                assertEquals("native", first.getString("implementationType"));
+                assertNotNull(first.getLong("pendingMessages"), "frame must carry pendingMessages");
+                assertNotNull(first.getLong("totalMessages"), "frame must carry totalMessages");
+                assertNotNull(first.getBoolean("healthy"), "frame must carry healthy");
+                assertNotNull(first.getLong("timestamp"), "frame must carry timestamp");
                 testContext.completeNow();
             }))
             .onFailure(testContext::failNow);
     }
 
     @Test
-    @DisplayName("stats stream - unknown queue answers 404, not an empty stream")
-    void testUnknownQueueAnswers404(Vertx vertx, VertxTestContext testContext) {
-        HttpClient client = vertx.createHttpClient();
-        client.request(HttpMethod.GET, TEST_PORT, "localhost",
-                "/api/v1/queues/" + setupId + "/no_such_queue/stats/stream")
-            .compose(req -> req.send())
-            .onSuccess(resp -> testContext.verify(() -> {
-                assertEquals(404, resp.statusCode(),
-                    "an unknown queue must be a stated 404, not a silent empty stream");
-                client.close();
+    @DisplayName("stats stream - mid-stream sends appear in later frames")
+    void testFramesAreFreshReads(Vertx vertx, VertxTestContext testContext) {
+        Promise<Long> baseline = Promise.promise();
+        Promise<Void> visible = Promise.promise();
+        Promise<Void> done = Promise.promise();
+        Future<Void> sends = baseline.future().compose(initial -> sendMessages(3));
+        Future.all(sends, visible.future())
+            .onSuccess(v -> done.tryComplete())
+            .onFailure(done::tryFail);
+
+        observeStats(vertx, done, frame -> {
+            long pending = frame.getLong("pendingMessages");
+            if (!baseline.tryComplete(pending) && pending >= baseline.future().result() + 3) {
+                visible.tryComplete();
+            }
+        })
+            .onSuccess(v -> testContext.completeNow())
+            .onFailure(testContext::failNow);
+    }
+
+    @Test
+    @DisplayName("Finding 19 - a non-numeric intervalMs is refused with 400")
+    void testNonNumericIntervalAnswers400(Vertx vertx, VertxTestContext testContext) {
+        readStreamError(vertx, "/api/v1/queues/" + setupId + "/" + QUEUE_NAME + "/stats/stream?intervalMs=fast", 400)
+            .onSuccess(body -> testContext.verify(() -> {
+                assertTrue(body.contains("intervalMs"), "the refusal must name the parameter: " + body);
                 testContext.completeNow();
             }))
+            .onFailure(testContext::failNow);
+    }
+
+    @Test
+    @DisplayName("stats stream - unknown queue answers 404")
+    void testUnknownQueueAnswers404(Vertx vertx, VertxTestContext testContext) {
+        readStreamError(vertx, "/api/v1/queues/" + setupId + "/no_such_queue/stats/stream", 404)
+            .onSuccess(body -> testContext.completeNow())
             .onFailure(testContext::failNow);
     }
 
     @Test
     @DisplayName("stats stream - unknown setup answers 404")
     void testUnknownSetupAnswers404(Vertx vertx, VertxTestContext testContext) {
-        HttpClient client = vertx.createHttpClient();
-        client.request(HttpMethod.GET, TEST_PORT, "localhost",
-                "/api/v1/queues/no-such-setup/" + QUEUE_NAME + "/stats/stream")
-            .compose(req -> req.send())
-            .onSuccess(resp -> testContext.verify(() -> {
-                assertEquals(404, resp.statusCode());
-                client.close();
-                testContext.completeNow();
-            }))
+        readStreamError(vertx, "/api/v1/queues/no-such-setup/" + QUEUE_NAME + "/stats/stream", 404)
+            .onSuccess(body -> testContext.completeNow())
             .onFailure(testContext::failNow);
     }
 
-    /** Opens the SSE stream and invokes {@code onStats} for every parsed {@code stats} event. */
-    private void openStream(HttpClient client, String path, Consumer<JsonObject> onStats,
-            VertxTestContext testContext) {
-        client.request(HttpMethod.GET, TEST_PORT, "localhost", path)
-            .compose(req -> req.send())
-            .onSuccess(resp -> {
-                if (resp.statusCode() != 200) {
-                    testContext.failNow(new AssertionError(
-                        "stream request answered " + resp.statusCode()));
-                    return;
-                }
+    private Future<String> readStreamError(Vertx vertx, String path, int status) {
+        HttpClient client = vertx.createHttpClient();
+        return Future.succeededFuture()
+            .compose(v -> client.request(HttpMethod.GET, TEST_PORT, "localhost", path))
+            .compose(HttpClientRequest::send)
+            .compose(response -> {
+                // An accepted stream never ends. Check status before reading the error body.
+                assertEquals(status, response.statusCode(), path);
+                return response.body();
+            })
+            .map(body -> body.toString())
+            .timeout(10, TimeUnit.SECONDS)
+            .transform(TestCleanup.cleanup(client::close));
+    }
+
+    private Future<Void> observeStats(Vertx vertx, Promise<Void> done, Consumer<JsonObject> onStats) {
+        HttpClient client = vertx.createHttpClient();
+        return Future.succeededFuture()
+            .compose(v -> client.request(HttpMethod.GET, TEST_PORT, "localhost",
+                "/api/v1/queues/" + setupId + "/" + QUEUE_NAME + "/stats/stream?intervalMs=250"))
+            .compose(HttpClientRequest::send)
+            .compose(response -> {
+                assertEquals(200, response.statusCode());
+                assertEquals("text/event-stream", response.getHeader("Content-Type"));
                 StringBuilder buffer = new StringBuilder();
-                resp.handler(chunk -> {
+                response.exceptionHandler(done::tryFail);
+                response.endHandler(v -> done.tryFail(new AssertionError("Stats stream ended early")));
+                response.handler(chunk -> {
                     buffer.append(chunk.toString());
-                    int idx;
-                    while ((idx = buffer.indexOf("\n\n")) != -1) {
-                        String rawEvent = buffer.substring(0, idx);
-                        buffer.delete(0, idx + 2);
-                        String event = null;
-                        String data = null;
-                        for (String line : rawEvent.split("\n")) {
-                            if (line.startsWith("event: ")) {
-                                event = line.substring(7).trim();
-                            } else if (line.startsWith("data: ")) {
-                                data = line.substring(6).trim();
+                    int end;
+                    while ((end = buffer.indexOf("\n\n")) != -1 && !done.future().isComplete()) {
+                        String frame = buffer.substring(0, end);
+                        buffer.delete(0, end + 2);
+                        if (frame.startsWith("event: error\n")) {
+                            done.tryFail(new AssertionError("Stream reported an error: " + frame));
+                        } else if (frame.startsWith("event: stats\n")) {
+                            try {
+                                String data = frame.lines().filter(line -> line.startsWith("data: ")).findFirst()
+                                    .orElseThrow(() -> new AssertionError("Missing stats data: " + frame));
+                                onStats.accept(new JsonObject(data.substring(6)));
+                            } catch (RuntimeException | AssertionError failure) {
+                                logger.error("Cannot process stats frame", failure);
+                                done.tryFail(failure);
                             }
-                        }
-                        if ("stats".equals(event) && data != null) {
-                            onStats.accept(new JsonObject(data));
-                        } else if ("error".equals(event)) {
-                            testContext.failNow(new AssertionError(
-                                "stream reported an error frame: " + data));
                         }
                     }
                 });
+                return done.future();
             })
-            .onFailure(testContext::failNow);
+            .timeout(15, TimeUnit.SECONDS)
+            .transform(TestCleanup.cleanup(client::close));
     }
 
-    /** Fire-and-observe batch of sends; a failure fails the test rather than being lost. */
-    private void sendMessages(int count) {
+    private Future<Void> sendMessages(int count) {
+        List<Future<Void>> sends = new ArrayList<>();
         for (int i = 0; i < count; i++) {
-            webClient.post(TEST_PORT, "localhost",
+            sends.add(webClient.post(TEST_PORT, "localhost",
                     "/api/v1/queues/" + setupId + "/" + QUEUE_NAME + "/messages")
                 .putHeader("content-type", "application/json")
+                .timeout(10000)
                 .sendJsonObject(new JsonObject()
                     .put("payload", new JsonObject().put("probe", "g4-stream").put("seq", i)))
-                .onFailure(err -> logger.error("Mid-stream send failed", err));
+                .map(response -> {
+                    assertEquals(200, response.statusCode(), response.bodyAsString());
+                    return (Void) null;
+                }));
         }
+        return Future.join(sends).mapEmpty();
     }
 }

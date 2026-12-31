@@ -22,7 +22,9 @@ import dev.mars.peegeeq.rest.config.RestServerConfig;
 import dev.mars.peegeeq.runtime.PeeGeeQRuntime;
 import dev.mars.peegeeq.test.PostgreSQLTestConstants;
 import dev.mars.peegeeq.test.categories.TestCategories;
+import dev.mars.peegeeq.test.vertx.TestCleanup;
 import io.vertx.core.Future;
+import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.http.WebSocket;
 import io.vertx.core.http.WebSocketClient;
@@ -40,12 +42,9 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
-import java.util.function.Supplier;
+import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -86,6 +85,7 @@ class ManagementEventPublishingIntegrationTest {
     @Container
     static PostgreSQLContainer postgres = PostgreSQLTestConstants.createStandardContainer();
 
+    private DatabaseSetupService setupService;
     private String deploymentId;
     private WebClient webClient;
     private WebSocketClient wsClient;
@@ -97,7 +97,7 @@ class ManagementEventPublishingIntegrationTest {
         webClient = WebClient.create(vertx);
         wsClient = vertx.createWebSocketClient();
 
-        DatabaseSetupService setupService = PeeGeeQRuntime.createDatabaseSetupService();
+        setupService = PeeGeeQRuntime.createDatabaseSetupService();
         RestServerConfig testConfig = new RestServerConfig(
                 TEST_PORT, RestServerConfig.MonitoringConfig.defaults(), java.util.List.of("*"));
 
@@ -130,15 +130,22 @@ class ManagementEventPublishingIntegrationTest {
 
     @AfterAll
     void tearDown(Vertx vertx, VertxTestContext testContext) {
-        if (wsClient != null) wsClient.close();
-        if (webClient != null) webClient.close();
-        if (deploymentId != null) {
-            vertx.undeploy(deploymentId)
+        TestCleanup.run(
+                () -> wsClient == null ? Future.succeededFuture() : wsClient.close(),
+                () -> {
+                    if (webClient != null) {
+                        webClient.close();
+                    }
+                    return Future.succeededFuture();
+                },
+                () -> {
+                    if (deploymentId != null) {
+                        return vertx.undeploy(deploymentId);
+                    }
+                    return setupService == null ? Future.succeededFuture() : setupService.close();
+                })
                 .onSuccess(v -> testContext.completeNow())
                 .onFailure(testContext::failNow);
-        } else {
-            testContext.completeNow();
-        }
     }
 
     // ── REST mutation helpers (mirror ManagementApiIntegrationTest request shapes) ───────────────
@@ -195,43 +202,55 @@ class ManagementEventPublishingIntegrationTest {
         return status == 200 || status == 201 || status == 204;
     }
 
-    /**
-     * Connects a monitoring WebSocket, runs {@code mutation} once the welcome frame arrives, and
-     * applies {@code dataAssertions} to the {@code data} object of the first {@code management_event}
-     * frame received. Any precondition data must be created BEFORE calling this (so its own event
-     * fires while no WS is attached and cannot be mistaken for the event under test).
-     */
-    private void assertManagementEventOnMutation(
-            Vertx vertx, VertxTestContext testContext,
-            Supplier<Future<Void>> mutation, Consumer<JsonObject> dataAssertions) {
+    private record Monitor(Future<Void> welcome, Future<JsonObject> event) {}
 
-        AtomicBoolean triggered = new AtomicBoolean(false);
+    private Future<Void> withMonitor(Function<Monitor, Future<Void>> operation) {
         WebSocketConnectOptions opts = new WebSocketConnectOptions()
                 .setHost("localhost").setPort(TEST_PORT).setURI("/ws/monitoring");
 
-        wsClient.connect(opts)
-            .onSuccess(ws -> {
-                ws.exceptionHandler(testContext::failNow);
-                ws.textMessageHandler(message -> testContext.verify(() -> {
-                    JsonObject msg = new JsonObject(message);
-                    if ("welcome".equals(msg.getString("type")) && !triggered.getAndSet(true)) {
-                        mutation.get().onFailure(testContext::failNow);
-                    }
-                    if ("management_event".equals(msg.getString("type"))) {
-                        JsonObject data = msg.getJsonObject("data");
-                        assertNotNull(data, "management_event must carry a data object");
-                        dataAssertions.accept(data);
-                        ws.close();
-                        testContext.completeNow();
-                    }
-                }));
-                vertx.setTimer(25000, id -> {
-                    if (!testContext.completed()) {
-                        ws.close();
-                        testContext.failNow(new AssertionError("management_event not received within 25s"));
-                    }
-                });
-            })
+        return wsClient.connect(opts)
+            .compose(ws -> Future.succeededFuture()
+                .compose(v -> operation.apply(observe(ws)))
+                .timeout(25, TimeUnit.SECONDS)
+                .transform(TestCleanup.cleanup(ws::close)));
+    }
+
+    private Monitor observe(WebSocket ws) {
+        Promise<Void> welcome = Promise.promise();
+        Promise<JsonObject> event = Promise.promise();
+        Consumer<Throwable> fail = failure -> {
+            welcome.tryFail(failure);
+            event.tryFail(failure);
+        };
+        ws.exceptionHandler(fail::accept);
+        ws.closeHandler(v -> fail.accept(new AssertionError("Monitoring socket closed before the event")));
+        ws.textMessageHandler(message -> {
+            try {
+                JsonObject msg = new JsonObject(message);
+                if ("welcome".equals(msg.getString("type"))) {
+                    welcome.tryComplete();
+                } else if ("management_event".equals(msg.getString("type"))) {
+                    assertTrue(welcome.future().succeeded(), "Management event preceded welcome");
+                    JsonObject data = msg.getJsonObject("data");
+                    assertNotNull(data, "management_event must carry a data object");
+                    event.tryComplete(data);
+                }
+            } catch (RuntimeException | AssertionError failure) {
+                logger.error("Invalid management event", failure);
+                fail.accept(failure);
+            }
+        });
+        return new Monitor(welcome.future(), event.future());
+    }
+
+    private void assertManagementEventOnMutation(VertxTestContext testContext,
+            Function<Void, Future<Void>> mutation, Consumer<JsonObject> dataAssertions) {
+        withMonitor(monitor -> Future.all(monitor.welcome().compose(mutation), monitor.event())
+            .map(v -> {
+                dataAssertions.accept(monitor.event().result());
+                return (Void) null;
+            }))
+            .onSuccess(v -> testContext.completeNow())
             .onFailure(testContext::failNow);
     }
 
@@ -249,142 +268,100 @@ class ManagementEventPublishingIntegrationTest {
     // ── tests ───────────────────────────────────────────────────────────────────────────────────
 
     @Test @Order(1) @Timeout(value = 30, unit = TimeUnit.SECONDS)
-    void testQueueCreationEmitsEvent(Vertx vertx, VertxTestContext testContext) {
+    void testQueueCreationEmitsEvent(VertxTestContext testContext) {
         String q = "mgmt_q_create_" + System.currentTimeMillis();
-        assertManagementEventOnMutation(vertx, testContext,
-            () -> createQueue(q),
+        assertManagementEventOnMutation(testContext,
+            ignored -> createQueue(q),
             data -> assertEvent(data, "queue", "creation", q));
     }
 
     @Test @Order(2) @Timeout(value = 30, unit = TimeUnit.SECONDS)
-    void testQueueDeletionEmitsEvent(Vertx vertx, VertxTestContext testContext) {
+    void testQueueDeletionEmitsEvent(VertxTestContext testContext) {
         String q = "mgmt_q_delete_" + System.currentTimeMillis();
         createQueue(q)
-            .onSuccess(v -> assertManagementEventOnMutation(vertx, testContext,
-                () -> deleteQueue(q),
+            .onSuccess(v -> assertManagementEventOnMutation(testContext,
+                ignored -> deleteQueue(q),
                 data -> assertEvent(data, "queue", "deletion", q)))
             .onFailure(testContext::failNow);
     }
 
     @Test @Order(3) @Timeout(value = 30, unit = TimeUnit.SECONDS)
-    void testEventStoreCreationEmitsEvent(Vertx vertx, VertxTestContext testContext) {
+    void testEventStoreCreationEmitsEvent(VertxTestContext testContext) {
         String store = "mgmt_es_create_" + System.currentTimeMillis();
-        assertManagementEventOnMutation(vertx, testContext,
-            () -> createEventStore(store),
+        assertManagementEventOnMutation(testContext,
+            ignored -> createEventStore(store),
             data -> assertEvent(data, "event-store", "creation", store));
     }
 
     @Test @Order(4) @Timeout(value = 30, unit = TimeUnit.SECONDS)
-    void testEventStoreDeletionEmitsEvent(Vertx vertx, VertxTestContext testContext) {
+    void testEventStoreDeletionEmitsEvent(VertxTestContext testContext) {
         String store = "mgmt_es_delete_" + System.currentTimeMillis();
         createEventStore(store)
-            .onSuccess(v -> assertManagementEventOnMutation(vertx, testContext,
-                () -> deleteEventStore(store),
+            .onSuccess(v -> assertManagementEventOnMutation(testContext,
+                ignored -> deleteEventStore(store),
                 data -> assertEvent(data, "event-store", "deletion", store)))
             .onFailure(testContext::failNow);
     }
 
     @Test @Order(5) @Timeout(value = 30, unit = TimeUnit.SECONDS)
-    void testConsumerGroupCreationEmitsEvent(Vertx vertx, VertxTestContext testContext) {
+    void testConsumerGroupCreationEmitsEvent(VertxTestContext testContext) {
         String q = "mgmt_cg_create_q_" + System.currentTimeMillis();
         String group = "mgmt_cg_create_g_" + System.currentTimeMillis();
         createQueue(q)
-            .onSuccess(v -> assertManagementEventOnMutation(vertx, testContext,
-                () -> createConsumerGroup(group, q),
+            .onSuccess(v -> assertManagementEventOnMutation(testContext,
+                ignored -> createConsumerGroup(group, q),
                 data -> assertEvent(data, "consumer-group", "creation", group)))
             .onFailure(testContext::failNow);
     }
 
     @Test @Order(6) @Timeout(value = 30, unit = TimeUnit.SECONDS)
-    void testConsumerGroupDeletionEmitsEvent(Vertx vertx, VertxTestContext testContext) {
+    void testConsumerGroupDeletionEmitsEvent(VertxTestContext testContext) {
         String q = "mgmt_cg_delete_q_" + System.currentTimeMillis();
         String group = "mgmt_cg_delete_g_" + System.currentTimeMillis();
         createQueue(q)
             .compose(v -> createConsumerGroup(group, q))
-            .onSuccess(v -> assertManagementEventOnMutation(vertx, testContext,
-                () -> deleteConsumerGroup(group, q),
+            .onSuccess(v -> assertManagementEventOnMutation(testContext,
+                ignored -> deleteConsumerGroup(group, q),
                 data -> assertEvent(data, "consumer-group", "deletion", group)))
             .onFailure(testContext::failNow);
     }
 
     @Test @Order(7) @Timeout(value = 30, unit = TimeUnit.SECONDS)
-    void testNoManagementEventForMessagePublish(Vertx vertx, VertxTestContext testContext) {
+    void testNoManagementEventForMessagePublish(VertxTestContext testContext) {
         String queueName = "mgmt_msg_" + System.currentTimeMillis();
-        AtomicBoolean welcomeSeen = new AtomicBoolean(false);
-        AtomicBoolean managementEventReceived = new AtomicBoolean(false);
+        String control = "mgmt_control_" + System.currentTimeMillis();
 
-        WebSocketConnectOptions opts = new WebSocketConnectOptions()
-                .setHost("localhost").setPort(TEST_PORT).setURI("/ws/monitoring");
-
-        // Create the queue first (its event fires before any WS is attached), then connect and
-        // publish a MESSAGE — which must NOT emit a management_event.
+        // The first management event after the acknowledged send must be the control creation.
         createQueue(queueName)
-            .compose(v -> wsClient.connect(opts))
-            .onSuccess(ws -> {
-                ws.exceptionHandler(testContext::failNow);
-                ws.textMessageHandler(message -> testContext.verify(() -> {
-                    JsonObject msg = new JsonObject(message);
-                    if ("welcome".equals(msg.getString("type")) && !welcomeSeen.getAndSet(true)) {
-                        webClient.post(TEST_PORT, "localhost",
-                                "/api/v1/queues/" + testSetupId + "/" + queueName + "/messages")
-                            .putHeader("content-type", "application/json").timeout(10000)
-                            .sendJsonObject(new JsonObject()
-                                .put("payload", new JsonObject().put("test", true))
-                                .put("headers", new JsonObject()))
-                            .onSuccess(r -> testContext.verify(() -> assertTrue(ok(r.statusCode()),
-                                "message publish should succeed, got " + r.statusCode() + ": " + r.bodyAsString())))
-                            .onFailure(testContext::failNow);
-                    }
-                    if ("management_event".equals(msg.getString("type"))) {
-                        managementEventReceived.set(true);
-                    }
-                }));
-                vertx.setTimer(5000, id -> testContext.verify(() -> {
-                    assertFalse(managementEventReceived.get(),
-                            "management_event must NOT be emitted for message-level publish operations");
-                    ws.close();
-                    testContext.completeNow();
-                }));
-            })
+            .onSuccess(v -> assertManagementEventOnMutation(testContext,
+                ignored -> webClient.post(TEST_PORT, "localhost",
+                            "/api/v1/queues/" + testSetupId + "/" + queueName + "/messages")
+                    .putHeader("content-type", "application/json").timeout(10000)
+                    .sendJsonObject(new JsonObject()
+                        .put("payload", new JsonObject().put("test", true))
+                        .put("headers", new JsonObject()))
+                    .compose(response -> {
+                        assertEquals(200, response.statusCode(), response.bodyAsString());
+                        return createQueue(control);
+                    }),
+                data -> assertEvent(data, "queue", "creation", control)))
             .onFailure(testContext::failNow);
     }
 
     @Test @Order(8) @Timeout(value = 30, unit = TimeUnit.SECONDS)
-    void testManagementEventBroadcastToAllConnectedClients(Vertx vertx, VertxTestContext testContext) {
+    void testManagementEventBroadcastToAllConnectedClients(VertxTestContext testContext) {
         String q = "mgmt_bcast_" + System.currentTimeMillis();
-        CountDownLatch bothReceived = testContext.checkpoint().asLatch(2);
-        AtomicInteger connected = new AtomicInteger(0);
-        AtomicBoolean triggered = new AtomicBoolean(false);
-
-        WebSocketConnectOptions opts = new WebSocketConnectOptions()
-                .setHost("localhost").setPort(TEST_PORT).setURI("/ws/monitoring");
-
-        // Attach the handler in EACH connection's own onSuccess so neither welcome frame is missed
-        // (attaching after a Future.all barrier can drop the first socket's welcome). Trigger the
-        // mutation only once both sockets have welcomed; assert both receive the broadcast.
-        io.vertx.core.Handler<WebSocket> attach = ws -> {
-            ws.exceptionHandler(testContext::failNow);
-            ws.textMessageHandler(message -> testContext.verify(() -> {
-                JsonObject msg = new JsonObject(message);
-                if ("welcome".equals(msg.getString("type"))
-                        && connected.incrementAndGet() == 2 && !triggered.getAndSet(true)) {
-                    createQueue(q).onFailure(testContext::failNow);
-                }
-                if ("management_event".equals(msg.getString("type"))) {
-                    assertEquals("queue.creation.completed", msg.getJsonObject("data").getString("eventName"));
-                    bothReceived.countDown(); // each of the two sockets must receive it
-                }
-            }));
-        };
-
-        wsClient.connect(opts).onSuccess(attach).onFailure(testContext::failNow);
-        wsClient.connect(opts).onSuccess(attach).onFailure(testContext::failNow);
-
-        vertx.setTimer(25000, id -> {
-            if (!testContext.completed()) {
-                testContext.failNow(new AssertionError(
-                        "both monitoring clients did not receive the management_event within 25s"));
-            }
-        });
+        withMonitor(first -> withMonitor(second -> {
+            Future<Void> created = Future.all(first.welcome(), second.welcome())
+                .compose(v -> createQueue(q));
+            return Future.all(created, first.event(), second.event())
+                .map(v -> {
+                    assertEvent(first.event().result(), "queue", "creation", q);
+                    assertEvent(second.event().result(), "queue", "creation", q);
+                    return (Void) null;
+                });
+        }))
+            .onSuccess(v -> testContext.completeNow())
+            .onFailure(testContext::failNow);
     }
 }

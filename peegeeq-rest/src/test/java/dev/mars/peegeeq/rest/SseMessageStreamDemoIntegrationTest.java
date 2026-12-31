@@ -21,7 +21,9 @@ import dev.mars.peegeeq.rest.config.RestServerConfig;
 import dev.mars.peegeeq.runtime.PeeGeeQRuntime;
 import dev.mars.peegeeq.test.PostgreSQLTestConstants;
 import dev.mars.peegeeq.test.categories.TestCategories;
+import dev.mars.peegeeq.test.vertx.TestCleanup;
 import io.vertx.core.Future;
+import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.http.HttpClient;
 import io.vertx.core.http.HttpMethod;
@@ -44,11 +46,12 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -82,36 +85,42 @@ class SseMessageStreamDemoIntegrationTest {
     @Container
     static PostgreSQLContainer postgres = PostgreSQLTestConstants.createStandardContainer();
 
+    private DatabaseSetupService setupService;
     private WebClient client;
     private String deploymentId;
 
     @BeforeAll
     void setUp(Vertx vertx, VertxTestContext testContext) {
-        client = WebClient.create(vertx);
-        DatabaseSetupService setupService = PeeGeeQRuntime.createDatabaseSetupService();
+        setupService = PeeGeeQRuntime.createDatabaseSetupService();
         RestServerConfig testConfig = new RestServerConfig(
                 TEST_PORT, RestServerConfig.MonitoringConfig.defaults(), List.of("*"));
         vertx.deployVerticle(new PeeGeeQRestServer(testConfig, setupService))
-                .onSuccess(id -> {
+                .map(id -> {
                     deploymentId = id;
-                    logger.info("REST server deployed on port {} for SSE stream demo", TEST_PORT);
-                    testContext.completeNow();
+                    client = WebClient.create(vertx);
+                    return (Void) null;
                 })
+                .onSuccess(v -> testContext.completeNow())
                 .onFailure(testContext::failNow);
     }
 
     @AfterAll
     void tearDown(Vertx vertx, VertxTestContext testContext) {
-        if (client != null) {
-            client.close();
-        }
-        if (deploymentId != null) {
-            vertx.undeploy(deploymentId)
-                    .onSuccess(v -> testContext.completeNow())
-                    .onFailure(testContext::failNow);
-        } else {
-            testContext.completeNow();
-        }
+        TestCleanup.run(
+                () -> {
+                    if (client != null) {
+                        client.close();
+                    }
+                    return Future.succeededFuture();
+                },
+                () -> {
+                    if (deploymentId != null) {
+                        return vertx.undeploy(deploymentId);
+                    }
+                    return setupService == null ? Future.succeededFuture() : setupService.close();
+                })
+                .onSuccess(v -> testContext.completeNow())
+                .onFailure(testContext::failNow);
     }
 
     @Test
@@ -161,161 +170,126 @@ class SseMessageStreamDemoIntegrationTest {
         String queueName = "sse_g6_queue";
         String sendTs = String.valueOf(System.currentTimeMillis());
 
-        AtomicBoolean produceStarted = new AtomicBoolean(false);
-        AtomicBoolean verifyStarted = new AtomicBoolean(false);
-        AtomicBoolean completed = new AtomicBoolean(false);
-        StringBuilder sseBuffer = new StringBuilder();
-        HttpClient sseClient = vertx.createHttpClient();
+        JsonObject body = new JsonObject()
+                .put("payload", new JsonObject().put("probe", "g6"))
+                .put("headers", new JsonObject().put("x-send-ts", sendTs));
 
         createSetupWithQueue(setupId, queueName, "native")
-                .compose(v -> sseClient.request(HttpMethod.GET, TEST_PORT, "localhost",
-                        "/api/v1/queues/" + setupId + "/" + queueName + "/messages/stream"))
-                .compose(request -> {
-                    request.putHeader("Accept", "text/event-stream");
-                    return request.send();
-                })
-                .onSuccess(response -> {
-                    response.handler(buffer -> {
-                        sseBuffer.append(buffer.toString());
-                        String acc = sseBuffer.toString();
+                .compose(v -> streamMessages(vertx, setupId, queueName, 1,
+                        ready -> publishMessage(setupId, queueName, body)))
+                .onSuccess(messages -> ctx.verify(() -> {
+                    JsonObject data = messages.get(0);
+                    assertEquals("g6", data.getJsonObject("payload").getString("probe"));
+                    assertNotNull(data.getValue("enqueuedAt"), "Missing enqueue timestamp: " + data);
+                    Instant enqueuedAt = Instant.parse(data.getString("enqueuedAt"));
+                    assertTrue(enqueuedAt.toEpochMilli() > 0, "enqueuedAt must be a real instant");
 
-                        if (acc.contains("event: subscribed") && produceStarted.compareAndSet(false, true)) {
-                            JsonObject body = new JsonObject()
-                                    .put("payload", new JsonObject().put("probe", "g6"))
-                                    .put("headers", new JsonObject().put("x-send-ts", sendTs));
-                            client.post(TEST_PORT, "localhost",
-                                            "/api/v1/queues/" + setupId + "/" + queueName + "/messages")
-                                    .putHeader("content-type", "application/json")
-                                    .sendJsonObject(body)
-                                    .onFailure(ctx::failNow);
-                        }
-
-                        String frame = extractMessageFrame(acc);
-                        if (frame != null && verifyStarted.compareAndSet(false, true)) {
-                            JsonObject data = new JsonObject(frame);
-                            ctx.verify(() -> {
-                                assertNotNull(data.getValue("enqueuedAt"),
-                                        "streamed frame must carry the ENQUEUE timestamp (telemetry G6); frame was: " + data.encode());
-                                // Parseable as a real instant, not a placeholder.
-                                Instant enqueuedAt = Instant.parse(data.getString("enqueuedAt"));
-                                assertTrue(enqueuedAt.toEpochMilli() > 0, "enqueuedAt must be a real instant");
-
-                                JsonObject headers = data.getJsonObject("headers");
-                                assertNotNull(headers,
-                                        "streamed frame must carry the message headers (telemetry G6); frame was: " + data.encode());
-                                assertEquals(sendTs, headers.getString("x-send-ts"),
-                                        "the client's x-send-ts header must be echoed back on the stream");
-
-                                // Additive: the pre-existing emit-time field is untouched, so no
-                                // existing SSE consumer breaks.
-                                assertNotNull(data.getValue("timestamp"),
-                                        "the existing emit-time 'timestamp' field must remain");
-
-                                completed.set(true);
-                                sseClient.close();
-                                ctx.completeNow();
-                            });
-                        }
-                    });
-                    response.exceptionHandler(err -> {
-                        if (completed.get()) {
-                            logger.debug("SSE closed after completion (ignored): {}", err.getMessage());
-                        } else {
-                            ctx.failNow(err);
-                        }
-                    });
-                })
+                    JsonObject headers = data.getJsonObject("headers");
+                    assertNotNull(headers, "Missing client headers: " + data);
+                    assertEquals(sendTs, headers.getString("x-send-ts"),
+                            "the client's x-send-ts header must be echoed back on the stream");
+                    assertNotNull(data.getValue("timestamp"), "the existing emit-time 'timestamp' field must remain");
+                    ctx.completeNow();
+                }))
                 .onFailure(ctx::failNow);
     }
 
-    /**
-     * Returns the JSON of the first complete {@code event: message} frame in the accumulated SSE
-     * text, or null while none has fully arrived. SSE frames can be split across buffers, so a
-     * frame counts only once its data line is terminated.
-     */
-    private static String extractMessageFrame(String acc) {
-        int eventIdx = acc.indexOf("event: message");
-        if (eventIdx < 0) return null;
-        int dataIdx = acc.indexOf("data: ", eventIdx);
-        if (dataIdx < 0) return null;
-        int endIdx = acc.indexOf('\n', dataIdx);
-        if (endIdx < 0) return null; // data line not complete yet
-        return acc.substring(dataIdx + "data: ".length(), endIdx).trim();
+    private Future<List<JsonObject>> streamMessages(Vertx vertx, String setupId, String queueName, int count,
+            Function<Void, Future<Void>> produce) {
+        HttpClient sseClient = vertx.createHttpClient();
+        return Future.succeededFuture()
+                .compose(v -> sseClient.request(HttpMethod.GET, TEST_PORT, "localhost",
+                        "/api/v1/queues/" + setupId + "/" + queueName + "/messages/stream"))
+                .compose(request -> request.putHeader("Accept", "text/event-stream").send())
+                .compose(response -> {
+                    assertEquals(200, response.statusCode());
+                    assertEquals("text/event-stream", response.getHeader("Content-Type"));
+                    Promise<Void> subscribed = Promise.promise();
+                    Promise<List<String>> received = Promise.promise();
+                    // The server sends subscribed once the tail can observe new messages.
+                    Future<Void> published = subscribed.future().compose(produce);
+                    List<String> frames = new ArrayList<>();
+                    StringBuilder buffer = new StringBuilder();
+                    response.exceptionHandler(received::tryFail);
+                    response.endHandler(v -> received.tryFail(new AssertionError("Stream ended before all messages")));
+                    response.handler(chunk -> {
+                        buffer.append(chunk.toString());
+                        int end;
+                        while ((end = buffer.indexOf("\n\n")) != -1 && !received.future().isComplete()) {
+                            String frame = buffer.substring(0, end);
+                            buffer.delete(0, end + 2);
+                            if (frame.startsWith("event: subscribed\n")) {
+                                subscribed.tryComplete();
+                            } else if (frame.startsWith("event: message\n")) {
+                                frames.add(frame);
+                                if (frames.size() == count) {
+                                    received.tryComplete(List.copyOf(frames));
+                                }
+                            } else if (frame.startsWith("event: error\n")) {
+                                received.tryFail(new AssertionError(frame));
+                            }
+                        }
+                    });
+                    return Future.all(published, received.future()).map(result -> {
+                        List<String> delivered = result.resultAt(1);
+                        return delivered.stream().map(frame -> {
+                            String data = frame.lines().filter(line -> line.startsWith("data: ")).findFirst()
+                                    .orElseThrow(() -> new AssertionError("SSE event missing data: " + frame));
+                            JsonObject message = new JsonObject(data.substring(6));
+                            assertEquals("message", message.getString("type"));
+                            return message;
+                        }).toList();
+                    });
+                })
+                .timeout(25, TimeUnit.SECONDS)
+                .transform(TestCleanup.cleanup(sseClient::close));
     }
 
-    /**
-     * Produces {@link #MESSAGE_COUNT} messages and asserts they all stream back over SSE and remain
-     * browsable, for a queue of the given implementation type ({@code native} or {@code outbox}).
-     */
     private void runTenMessageStreamDemo(String implementationType, Vertx vertx, VertxTestContext ctx) {
         String setupId = "sse-demo-" + implementationType + "-" + System.currentTimeMillis();
         String queueName = "sse_demo_" + implementationType + "_queue";
         String runId = implementationType + "-" + System.currentTimeMillis();
 
-        Set<Integer> received = ConcurrentHashMap.newKeySet();
-        AtomicBoolean produceStarted = new AtomicBoolean(false);
-        AtomicBoolean verifyStarted = new AtomicBoolean(false);
-        AtomicBoolean completed = new AtomicBoolean(false);
-        StringBuilder sseBuffer = new StringBuilder();
-        HttpClient sseClient = vertx.createHttpClient();
-
-        logger.info("=== SSE stream demo START for '{}' queue (setup={}, queue={}) ===",
-                implementationType, setupId, queueName);
-
         createSetupWithQueue(setupId, queueName, implementationType)
-                .compose(v -> sseClient.request(HttpMethod.GET, TEST_PORT, "localhost",
-                        "/api/v1/queues/" + setupId + "/" + queueName + "/messages/stream"))
-                .compose(request -> {
-                    request.putHeader("Accept", "text/event-stream");
-                    return request.send();
+                .compose(v -> streamMessages(vertx, setupId, queueName, MESSAGE_COUNT,
+                        ready -> produceMessages(setupId, queueName, runId, implementationType)))
+                .compose(messages -> {
+                    Map<String, String> markersById = new HashMap<>();
+                    for (JsonObject message : messages) {
+                        String id = message.getString("messageId");
+                        assertNotNull(id);
+                        JsonObject payload = message.getJsonObject("payload");
+                        int seq = payload.getInteger("seq");
+                        assertTrue(seq >= 1 && seq <= MESSAGE_COUNT, "Unexpected sequence: " + seq);
+                        String marker = marker(runId, seq);
+                        assertEquals(marker, payload.getString("marker"));
+                        markersById.put(id, marker);
+                        logger.info("SSE-CONSUMER[{}]: received message #{} (id={}, marker={})",
+                                implementationType, seq, id, marker);
+                    }
+                    assertEquals(MESSAGE_COUNT, markersById.size(), "Expected distinct message IDs");
+                    for (int i = 1; i <= MESSAGE_COUNT; i++) {
+                        assertTrue(markersById.containsValue(marker(runId, i)), "Missing streamed message " + i);
+                    }
+                    return verifyStillBrowsable(setupId, queueName, markersById);
                 })
-                .onSuccess(response -> {
-                    logger.info("SSE-CONSUMER[{}]: stream connection established (HTTP {})",
-                            implementationType, response.statusCode());
-                    response.handler(buffer -> {
-                        sseBuffer.append(buffer.toString());
-                        String acc = sseBuffer.toString();
-
-                        // The 'subscribed' event means the tail is live (FROM_NOW watermark seeded),
-                        // so it is now safe to publish and be sure the tail will observe the messages.
-                        if (acc.contains("event: subscribed") && produceStarted.compareAndSet(false, true)) {
-                            logger.info("SSE-CONSUMER[{}]: tail subscribed — publishing {} messages",
-                                    implementationType, MESSAGE_COUNT);
-                            produceMessages(setupId, queueName, runId, implementationType).onFailure(ctx::failNow);
-                        }
-
-                        for (int i = 1; i <= MESSAGE_COUNT; i++) {
-                            if (!received.contains(i) && acc.contains(marker(runId, i))) {
-                                received.add(i);
-                                logger.info("SSE-CONSUMER[{}]: received message #{} (marker={}) [{}/{}]",
-                                        implementationType, i, marker(runId, i), received.size(), MESSAGE_COUNT);
-                            }
-                        }
-
-                        if (received.size() == MESSAGE_COUNT && verifyStarted.compareAndSet(false, true)) {
-                            logger.info("SSE-CONSUMER[{}]: all {} messages received over SSE — verifying non-destructive",
-                                    implementationType, MESSAGE_COUNT);
-                            verifyStillBrowsable(setupId, queueName, runId, implementationType, sseClient, completed, ctx);
-                        }
-                    });
-                    // After the assertions complete we intentionally close the SSE client, which trips
-                    // this handler with HttpClosedException. That post-completion close is expected
-                    // teardown, not a failure — only fail for genuine mid-stream errors.
-                    response.exceptionHandler(err -> {
-                        if (completed.get()) {
-                            logger.debug("SSE-CONSUMER[{}]: stream closed after completion (ignored): {}",
-                                    implementationType, err.getMessage());
-                        } else {
-                            ctx.failNow(err);
-                        }
-                    });
-                })
+                .onSuccess(v -> ctx.completeNow())
                 .onFailure(ctx::failNow);
+    }
+
+    private Future<Void> publishMessage(String setupId, String queueName, JsonObject body) {
+        return client.post(TEST_PORT, "localhost", "/api/v1/queues/" + setupId + "/" + queueName + "/messages")
+                .putHeader("content-type", "application/json")
+                .timeout(10000)
+                .sendJsonObject(body)
+                .map(response -> {
+                    assertEquals(200, response.statusCode(), response.bodyAsString());
+                    return (Void) null;
+                });
     }
 
     /** Publishes MESSAGE_COUNT messages sequentially via the REST API, logging each send. */
     private Future<Void> produceMessages(String setupId, String queueName, String runId, String type) {
-        String sendUrl = "/api/v1/queues/" + setupId + "/" + queueName + "/messages";
         Future<Void> chain = Future.succeededFuture();
         for (int i = 1; i <= MESSAGE_COUNT; i++) {
             final int seq = i;
@@ -324,40 +298,33 @@ class SseMessageStreamDemoIntegrationTest {
                 logger.info("PRODUCER[{}]: sending message #{} (marker={})", type, seq, marker);
                 JsonObject body = new JsonObject()
                         .put("payload", new JsonObject().put("marker", marker).put("seq", seq));
-                return client.post(TEST_PORT, "localhost", sendUrl)
-                        .putHeader("content-type", "application/json")
-                        .sendJsonObject(body)
-                        .map(resp -> {
-                            logger.info("PRODUCER[{}]: message #{} accepted (HTTP {})", type, seq, resp.statusCode());
-                            return (Void) null;
-                        });
+                return publishMessage(setupId, queueName, body);
             });
         }
         return chain;
     }
 
     /** Proves the stream was non-destructive: a browse must still return all 10 messages. */
-    private void verifyStillBrowsable(String setupId, String queueName, String runId, String type,
-            HttpClient sseClient, AtomicBoolean completed, VertxTestContext ctx) {
-        client.get(TEST_PORT, "localhost",
-                        "/api/v1/queues/" + setupId + "/" + queueName + "/messages?limit=50")
+    private Future<Void> verifyStillBrowsable(String setupId, String queueName, Map<String, String> markersById) {
+        return client.get(TEST_PORT, "localhost",
+                        "/api/v1/queues/" + setupId + "/" + queueName + "/messages?count=50")
+                .timeout(10000)
                 .send()
-                .onSuccess(resp -> ctx.verify(() -> {
-                    String body = resp.bodyAsString();
-                    for (int i = 1; i <= MESSAGE_COUNT; i++) {
-                        assertTrue(body != null && body.contains(marker(runId, i)),
-                                "browse must still show message " + i + " for '" + type
-                                        + "' — the SSE stream must NOT consume");
+                .map(response -> {
+                    assertEquals(200, response.statusCode(), response.bodyAsString());
+                    JsonArray messages = response.bodyAsJsonObject().getJsonArray("messages");
+                    assertEquals(MESSAGE_COUNT, messages.size());
+                    Map<String, String> remaining = new HashMap<>(markersById);
+                    for (int i = 0; i < messages.size(); i++) {
+                        JsonObject message = messages.getJsonObject(i);
+                        String id = message.getString("id");
+                        String marker = remaining.remove(id);
+                        assertNotNull(marker, "Unexpected or duplicate browsed message ID " + id);
+                        assertTrue(message.getString("payload").contains(marker), "Wrong payload for message " + id);
                     }
-                    logger.info("NON-DESTRUCTIVE verified[{}]: all {} messages still browsable after streaming",
-                            type, MESSAGE_COUNT);
-                    // Mark complete BEFORE closing so the guarded exceptionHandler ignores the
-                    // HttpClosedException this close triggers on the still-open SSE stream.
-                    completed.set(true);
-                    sseClient.close();
-                    ctx.completeNow();
-                }))
-                .onFailure(ctx::failNow);
+                    assertTrue(remaining.isEmpty(), "Messages lost after streaming: " + remaining);
+                    return (Void) null;
+                });
     }
 
     private Future<Void> createSetupWithQueue(String setupId, String queueName, String implementationType) {
@@ -387,12 +354,14 @@ class SseMessageStreamDemoIntegrationTest {
                 .timeout(30000)
                 .sendJsonObject(setupRequest)
                 .map(resp -> {
-                    logger.info("Setup '{}' created (HTTP {})", setupId, resp.statusCode());
+                    assertEquals(201, resp.statusCode(), resp.bodyAsString());
+                    assertEquals(setupId, resp.bodyAsJsonObject().getString("setupId"));
                     return (Void) null;
                 });
     }
 
     private static String marker(String runId, int seq) {
-        return "sse-demo-" + runId + "-" + seq;
+        // A delimiter keeps the marker for sequence 1 distinct from sequence 10 in browse text.
+        return "sse-demo-" + runId + "-" + seq + "-end";
     }
 }

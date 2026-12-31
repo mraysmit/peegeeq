@@ -22,7 +22,9 @@ import dev.mars.peegeeq.rest.config.RestServerConfig;
 import dev.mars.peegeeq.runtime.PeeGeeQRuntime;
 import dev.mars.peegeeq.test.PostgreSQLTestConstants;
 import dev.mars.peegeeq.test.categories.TestCategories;
+import dev.mars.peegeeq.test.vertx.TestCleanup;
 import io.vertx.core.Future;
+import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.http.HttpClient;
 import io.vertx.core.http.HttpClientRequest;
@@ -34,16 +36,14 @@ import io.vertx.junit5.VertxExtension;
 import io.vertx.junit5.VertxTestContext;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.extension.ExtendWith;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
 
-import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 
 /**
  * Integration tests for Phase 9: live queue message count via the queue-updates SSE.
@@ -65,11 +65,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @Tag(TestCategories.INTEGRATION)
 @ExtendWith(VertxExtension.class)
 @Testcontainers
-@TestMethodOrder(MethodOrderer.OrderAnnotation.class)
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class QueueHandlerIntegrationTest {
 
-    private static final Logger logger = LoggerFactory.getLogger(QueueHandlerIntegrationTest.class);
     private static final int TEST_PORT = 18115;
 
     @Container
@@ -77,22 +75,20 @@ class QueueHandlerIntegrationTest {
 
     private String deploymentId;
     private WebClient webClient;
-    private HttpClient httpClient;
+    private DatabaseSetupService setupService;
     private String testSetupId;
 
     @BeforeAll
     void setUpAll(Vertx vertx, VertxTestContext testContext) {
         testSetupId = "qh-sse-" + System.currentTimeMillis();
-        webClient = WebClient.create(vertx);
-        httpClient = vertx.createHttpClient();
-
-        DatabaseSetupService setupService = PeeGeeQRuntime.createDatabaseSetupService();
+        setupService = PeeGeeQRuntime.createDatabaseSetupService();
         RestServerConfig testConfig = new RestServerConfig(
                 TEST_PORT, RestServerConfig.MonitoringConfig.defaults(), java.util.List.of("*"));
 
         vertx.deployVerticle(new PeeGeeQRestServer(testConfig, setupService))
             .compose(id -> {
                 deploymentId = id;
+                webClient = WebClient.create(vertx);
                 return webClient.post(TEST_PORT, "localhost", "/api/v1/database-setup/create")
                     .putHeader("content-type", "application/json")
                     .timeout(60000)
@@ -109,7 +105,7 @@ class QueueHandlerIntegrationTest {
                             .put("encoding", "UTF8"))
                         .put("queues", new JsonArray())
                         .put("eventStores", new JsonArray()))
-                    .compose(r -> (r.statusCode() == 201 || r.statusCode() == 200)
+                    .compose(r -> r.statusCode() == 201
                         ? Future.succeededFuture()
                         : Future.failedFuture("Setup failed: " + r.statusCode() + " " + r.bodyAsString()));
             })
@@ -119,15 +115,21 @@ class QueueHandlerIntegrationTest {
 
     @AfterAll
     void tearDownAll(Vertx vertx, VertxTestContext testContext) {
-        if (httpClient != null) httpClient.close();
-        if (webClient != null) webClient.close();
-        if (deploymentId != null) {
-            vertx.undeploy(deploymentId)
-                .onSuccess(v -> testContext.completeNow())
-                .onFailure(testContext::failNow);
-        } else {
-            testContext.completeNow();
-        }
+        TestCleanup.run(
+            () -> {
+                if (webClient != null) {
+                    webClient.close();
+                }
+                return Future.succeededFuture();
+            },
+            () -> {
+                if (deploymentId != null) {
+                    return vertx.undeploy(deploymentId);
+                }
+                return setupService == null ? Future.succeededFuture() : setupService.close();
+            })
+            .onSuccess(v -> testContext.completeNow())
+            .onFailure(testContext::failNow);
     }
 
     // ── helpers (mirror SSEQueueUpdatesIntegrationTest) ─────────────────────────
@@ -137,7 +139,7 @@ class QueueHandlerIntegrationTest {
             .putHeader("content-type", "application/json")
             .timeout(10000)
             .sendJsonObject(new JsonObject().put("setupId", testSetupId).put("name", queueName).put("type", "native"))
-            .compose(r -> r.statusCode() == 201 || r.statusCode() == 200
+            .compose(r -> r.statusCode() == 201
                 ? Future.succeededFuture()
                 : Future.failedFuture("Create queue failed: " + r.statusCode() + " " + r.bodyAsString()));
     }
@@ -147,7 +149,7 @@ class QueueHandlerIntegrationTest {
             .putHeader("content-type", "application/json")
             .timeout(10000)
             .sendJsonObject(new JsonObject().put("payload", new JsonObject().put("test", true)).put("headers", new JsonObject()))
-            .compose(r -> r.statusCode() == 200 || r.statusCode() == 201
+            .compose(r -> r.statusCode() == 200
                 ? Future.succeededFuture()
                 : Future.failedFuture("Publish message failed: " + r.statusCode() + " " + r.bodyAsString()));
     }
@@ -161,75 +163,73 @@ class QueueHandlerIntegrationTest {
                 : Future.failedFuture("Purge failed: " + r.statusCode() + " " + r.bodyAsString()));
     }
 
-    private String sseUrl() {
-        return "/api/v1/sse/queues/" + testSetupId;
+    private Future<JsonObject> readQueueChange(Vertx vertx, String queueName, Function<String, Future<Void>> mutate) {
+        HttpClient client = vertx.createHttpClient();
+        return Future.succeededFuture()
+            .compose(v -> client.request(HttpMethod.GET, TEST_PORT, "localhost", "/api/v1/sse/queues/" + testSetupId))
+            .compose(HttpClientRequest::send)
+            .compose(response -> {
+                assertEquals(200, response.statusCode());
+                assertEquals("text/event-stream", response.getHeader("Content-Type"));
+                Promise<Void> connected = Promise.promise();
+                Promise<String> changed = Promise.promise();
+                Future<Void> accepted = connected.future().compose(v -> mutate.apply(queueName));
+                StringBuilder buffer = new StringBuilder();
+                response.exceptionHandler(changed::tryFail);
+                response.endHandler(v -> changed.tryFail(new AssertionError("Stream ended before queue-changed")));
+                response.handler(chunk -> {
+                    buffer.append(chunk.toString());
+                    int end;
+                    while ((end = buffer.indexOf("\n\n")) != -1) {
+                        String frame = buffer.substring(0, end);
+                        buffer.delete(0, end + 2);
+                        if (frame.startsWith("event: connected\n")) {
+                            connected.tryComplete();
+                        } else if (frame.startsWith("event: queue-changed\n")) {
+                            changed.tryComplete(frame);
+                        } else if (frame.startsWith("event: error\n")) {
+                            changed.tryFail(new AssertionError(frame));
+                        }
+                    }
+                });
+                // A queue update can arrive before the HTTP response to the mutation.
+                return Future.all(accepted, changed.future()).map(result -> {
+                    String frame = result.resultAt(1);
+                    String data = frame.lines().filter(line -> line.startsWith("data: ")).findFirst()
+                        .orElseThrow(() -> new AssertionError("SSE event missing data: " + frame));
+                    JsonObject event = new JsonObject(data.substring(6));
+                    assertEquals(testSetupId, event.getString("setupId"));
+                    assertEquals(queueName, event.getString("queueName"));
+                    return event;
+                });
+            })
+            .timeout(15, TimeUnit.SECONDS)
+            .transform(TestCleanup.cleanup(client::close));
     }
 
-    // ── tests ───────────────────────────────────────────────────────────────────
-
-    /**
-     * Publishing a message must push a {@code queue-changed} event so the queue-list live count
-     * refreshes. The queue is created before the SSE connects; the message is sent the moment the
-     * SSE {@code connected} handshake arrives.
-     */
     @Test
-    @Order(1)
     @Timeout(value = 30, unit = TimeUnit.SECONDS)
-    void testMessageSendTriggersQueueChanged(VertxTestContext testContext) {
+    void testMessageSendTriggersQueueChanged(Vertx vertx, VertxTestContext testContext) {
         String queueName = "qh_msg_send_" + System.currentTimeMillis();
-        AtomicBoolean mutationTriggered = new AtomicBoolean(false);
-
         createQueue(queueName)
-            .compose(v -> httpClient.request(HttpMethod.GET, TEST_PORT, "localhost", sseUrl()))
-            .compose(HttpClientRequest::send)
-            .onSuccess(response -> response.handler(buffer -> {
-                String data = buffer.toString();
-
-                if (data.contains("event: connected") && !mutationTriggered.getAndSet(true)) {
-                    publishMessage(queueName).onFailure(testContext::failNow);
-                }
-
-                if (data.contains("event: queue-changed") && data.contains(queueName)) {
-                    testContext.verify(() -> {
-                        assertTrue(data.contains("\"setupId\":\"" + testSetupId + "\""));
-                        assertTrue(data.contains("\"queueName\":\"" + queueName + "\""));
-                    });
-                    response.request().connection().close();
-                    testContext.completeNow();
-                }
+            .compose(v -> readQueueChange(vertx, queueName, this::publishMessage))
+            .onSuccess(event -> testContext.verify(() -> {
+                assertEquals("MESSAGE_SENT", event.getString("event"));
+                testContext.completeNow();
             }))
             .onFailure(testContext::failNow);
     }
 
-    /**
-     * Purging a queue must push a {@code queue-changed} event (event=QUEUE_PURGED).
-     */
     @Test
-    @Order(2)
     @Timeout(value = 30, unit = TimeUnit.SECONDS)
-    void testPurgeTriggersQueueChanged(VertxTestContext testContext) {
+    void testPurgeTriggersQueueChanged(Vertx vertx, VertxTestContext testContext) {
         String queueName = "qh_purge_" + System.currentTimeMillis();
-        AtomicBoolean mutationTriggered = new AtomicBoolean(false);
-
         createQueue(queueName)
             .compose(v -> publishMessage(queueName))
-            .compose(v -> httpClient.request(HttpMethod.GET, TEST_PORT, "localhost", sseUrl()))
-            .compose(HttpClientRequest::send)
-            .onSuccess(response -> response.handler(buffer -> {
-                String data = buffer.toString();
-
-                if (data.contains("event: connected") && !mutationTriggered.getAndSet(true)) {
-                    purgeQueue(queueName).onFailure(testContext::failNow);
-                }
-
-                if (data.contains("event: queue-changed") && data.contains("QUEUE_PURGED") && data.contains(queueName)) {
-                    testContext.verify(() -> {
-                        assertTrue(data.contains("\"setupId\":\"" + testSetupId + "\""));
-                        assertTrue(data.contains("\"queueName\":\"" + queueName + "\""));
-                    });
-                    response.request().connection().close();
-                    testContext.completeNow();
-                }
+            .compose(v -> readQueueChange(vertx, queueName, this::purgeQueue))
+            .onSuccess(event -> testContext.verify(() -> {
+                assertEquals("QUEUE_PURGED", event.getString("event"));
+                testContext.completeNow();
             }))
             .onFailure(testContext::failNow);
     }

@@ -22,7 +22,9 @@ import dev.mars.peegeeq.rest.config.RestServerConfig;
 import dev.mars.peegeeq.runtime.PeeGeeQRuntime;
 import dev.mars.peegeeq.test.PostgreSQLTestConstants;
 import dev.mars.peegeeq.test.categories.TestCategories;
+import dev.mars.peegeeq.test.vertx.TestCleanup;
 import io.vertx.core.Future;
+import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.http.WebSocket;
 import io.vertx.core.http.WebSocketClient;
@@ -40,10 +42,8 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 
-import java.util.ArrayList;
-import java.util.List;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -78,6 +78,7 @@ class SystemMonitoringHandlerConnectionMetricsTest {
     @Container
     static PostgreSQLContainer postgres = PostgreSQLTestConstants.createStandardContainer();
 
+    private DatabaseSetupService setupService;
     private String deploymentId;
     private WebClient webClient;
     private WebSocketClient wsClient;
@@ -89,7 +90,7 @@ class SystemMonitoringHandlerConnectionMetricsTest {
         webClient = WebClient.create(vertx);
         wsClient = vertx.createWebSocketClient();
 
-        DatabaseSetupService setupService = PeeGeeQRuntime.createDatabaseSetupService();
+        setupService = PeeGeeQRuntime.createDatabaseSetupService();
         RestServerConfig testConfig = new RestServerConfig(
                 TEST_PORT, RestServerConfig.MonitoringConfig.defaults(), java.util.List.of("*"));
 
@@ -122,113 +123,108 @@ class SystemMonitoringHandlerConnectionMetricsTest {
 
     @AfterAll
     void tearDown(Vertx vertx, VertxTestContext testContext) {
-        if (wsClient != null) wsClient.close();
-        if (webClient != null) webClient.close();
-        if (deploymentId != null) {
-            vertx.undeploy(deploymentId)
+        TestCleanup.run(
+                () -> wsClient == null ? Future.succeededFuture() : wsClient.close(),
+                () -> {
+                    if (webClient != null) {
+                        webClient.close();
+                    }
+                    return Future.succeededFuture();
+                },
+                () -> {
+                    if (deploymentId != null) {
+                        return vertx.undeploy(deploymentId);
+                    }
+                    return setupService == null ? Future.succeededFuture() : setupService.close();
+                })
                 .onSuccess(v -> testContext.completeNow())
                 .onFailure(testContext::failNow);
-        } else {
-            testContext.completeNow();
-        }
     }
 
     private static WebSocketConnectOptions monitoringOpts() {
         return new WebSocketConnectOptions().setHost("localhost").setPort(TEST_PORT).setURI("/ws/monitoring");
     }
 
+    private Future<Void> withSocket(Function<WebSocket, Future<Void>> operation) {
+        return wsClient.connect(monitoringOpts())
+            .compose(ws -> Future.succeededFuture()
+                .compose(v -> operation.apply(ws))
+                .transform(TestCleanup.cleanup(ws::close)));
+    }
+
+    private Future<JsonObject> readStats(WebSocket ws, int minimumSessions) {
+        Promise<JsonObject> stats = Promise.promise();
+        ws.exceptionHandler(stats::tryFail);
+        ws.closeHandler(v -> stats.tryFail(new AssertionError("Monitoring socket closed before system_stats")));
+        ws.textMessageHandler(message -> {
+            if (stats.future().isComplete()) {
+                return;
+            }
+            try {
+                JsonObject msg = new JsonObject(message);
+                if ("system_stats".equals(msg.getString("type"))) {
+                    JsonObject data = msg.getJsonObject("data");
+                    assertNotNull(data, "system_stats must carry data");
+                    if (data.getInteger("monitoringSessions", 0) >= minimumSessions) {
+                        stats.tryComplete(data);
+                    }
+                }
+            } catch (RuntimeException | AssertionError failure) {
+                logger.error("Invalid connection metrics", failure);
+                stats.tryFail(failure);
+            }
+        });
+        return stats.future().timeout(25, TimeUnit.SECONDS);
+    }
+
     @Test
     @Order(1)
     @Timeout(value = 30, unit = TimeUnit.SECONDS)
-    void testSystemStatsHasSplitConnectionFields(Vertx vertx, VertxTestContext testContext) {
-        wsClient.connect(monitoringOpts())
-            .onSuccess(ws -> {
-                ws.exceptionHandler(testContext::failNow);
-                ws.textMessageHandler(message -> testContext.verify(() -> {
-                    JsonObject msg = new JsonObject(message);
-                    if (!"system_stats".equals(msg.getString("type"))) {
-                        return;
-                    }
-                    JsonObject data = msg.getJsonObject("data");
-                    assertNotNull(data, "system_stats frame must carry a data object");
+    void testSystemStatsHasSplitConnectionFields(VertxTestContext testContext) {
+        withSocket(ws -> readStats(ws, 0)
+            .map(data -> {
+                assertNotNull(data, "system_stats frame must carry a data object");
 
-                    // Old meaningless composite is gone
-                    assertNull(data.getInteger("activeConnections"),
-                            "activeConnections must be absent after the Phase 11 split");
+                // Old meaningless composite is gone
+                assertNull(data.getInteger("activeConnections"),
+                        "activeConnections must be absent after the Phase 11 split");
 
-                    // Three distinct dimensions present
-                    assertNotNull(data.getInteger("monitoringSessions"), "monitoringSessions must be present");
-                    assertTrue(data.getInteger("monitoringSessions") >= 1,
-                            "monitoringSessions must be >= 1 while this observer WS is open");
-                    assertNotNull(data.getInteger("activeSubscriptions"), "activeSubscriptions must be present");
-                    assertTrue(data.getInteger("activeSubscriptions") >= 0);
+                // Three distinct dimensions present
+                assertNotNull(data.getInteger("monitoringSessions"), "monitoringSessions must be present");
+                assertTrue(data.getInteger("monitoringSessions") >= 1,
+                        "monitoringSessions must be >= 1 while this observer WS is open");
+                assertNotNull(data.getInteger("activeSubscriptions"), "activeSubscriptions must be present");
+                assertTrue(data.getInteger("activeSubscriptions") >= 0);
 
-                    JsonObject dbPool = data.getJsonObject("dbPool");
-                    assertNotNull(dbPool, "dbPool object must be present");
-                    assertNotNull(dbPool.getInteger("active"), "dbPool.active must be present");
-                    assertNotNull(dbPool.getInteger("idle"), "dbPool.idle must be present");
-                    assertNotNull(dbPool.getInteger("pending"), "dbPool.pending must be present");
-                    assertNotNull(dbPool.getInteger("total"), "dbPool.total must be present");
-                    assertTrue(dbPool.getInteger("active") >= 0 && dbPool.getInteger("idle") >= 0
-                                    && dbPool.getInteger("pending") >= 0 && dbPool.getInteger("total") >= 0,
-                            "dbPool counts must be non-negative");
-                    assertTrue(dbPool.getInteger("active") <= dbPool.getInteger("total"),
-                            "dbPool.active must not exceed dbPool.total");
-                    assertNotNull(dbPool.getJsonArray("perSetup"), "dbPool.perSetup must be present");
-
-                    ws.close();
-                    testContext.completeNow();
-                }));
-
-                vertx.setTimer(25000, id -> {
-                    if (!testContext.completed()) {
-                        ws.close();
-                        testContext.failNow(new AssertionError("system_stats frame not received within 25s"));
-                    }
-                });
-            })
+                JsonObject dbPool = data.getJsonObject("dbPool");
+                assertNotNull(dbPool, "dbPool object must be present");
+                assertNotNull(dbPool.getInteger("active"), "dbPool.active must be present");
+                assertNotNull(dbPool.getInteger("idle"), "dbPool.idle must be present");
+                assertNotNull(dbPool.getInteger("pending"), "dbPool.pending must be present");
+                assertNotNull(dbPool.getInteger("total"), "dbPool.total must be present");
+                assertTrue(dbPool.getInteger("active") >= 0 && dbPool.getInteger("idle") >= 0
+                                && dbPool.getInteger("pending") >= 0 && dbPool.getInteger("total") >= 0,
+                        "dbPool counts must be non-negative");
+                assertTrue(dbPool.getInteger("active") <= dbPool.getInteger("total"),
+                        "dbPool.active must not exceed dbPool.total");
+                assertNotNull(dbPool.getJsonArray("perSetup"), "dbPool.perSetup must be present");
+                return (Void) null;
+            }))
+            .onSuccess(v -> testContext.completeNow())
             .onFailure(testContext::failNow);
     }
 
     @Test
     @Order(2)
     @Timeout(value = 30, unit = TimeUnit.SECONDS)
-    void testMonitoringSessionsReflectsOpenConnections(Vertx vertx, VertxTestContext testContext) {
-        List<WebSocket> extras = new ArrayList<>();
-        AtomicBoolean observerDone = new AtomicBoolean(false);
-        WebSocketConnectOptions opts = monitoringOpts();
-
-        // Open 3 extra monitoring connections sequentially, then an observer that must see
-        // monitoringSessions >= 4 (the 3 extras + itself).
-        wsClient.connect(opts)
-            .compose(a -> { extras.add(a); return wsClient.connect(opts); })
-            .compose(b -> { extras.add(b); return wsClient.connect(opts); })
-            .compose(c -> { extras.add(c); return wsClient.connect(opts); })
-            .onSuccess(observer -> {
-                observer.exceptionHandler(testContext::failNow);
-                observer.textMessageHandler(message -> testContext.verify(() -> {
-                    JsonObject msg = new JsonObject(message);
-                    if (!"system_stats".equals(msg.getString("type")) || observerDone.get()) {
-                        return;
-                    }
-                    int sessions = msg.getJsonObject("data").getInteger("monitoringSessions", 0);
-                    if (sessions >= 4) { // 3 extras + observer
-                        observerDone.set(true);
-                        extras.forEach(WebSocket::close);
-                        observer.close();
-                        testContext.completeNow();
-                    }
-                }));
-
-                vertx.setTimer(25000, id -> {
-                    if (!testContext.completed()) {
-                        extras.forEach(WebSocket::close);
-                        observer.close();
-                        testContext.failNow(new AssertionError(
-                                "monitoringSessions did not reach 4 within 25s"));
-                    }
-                });
-            })
+    void testMonitoringSessionsReflectsOpenConnections(VertxTestContext testContext) {
+        // Keep all four sockets open during the observation. Each acquired socket owns its cleanup.
+        withSocket(first -> withSocket(second -> withSocket(third ->
+            withSocket(observer -> readStats(observer, 4).map(data -> {
+                assertTrue(data.getInteger("monitoringSessions") >= 4);
+                return (Void) null;
+            })))))
+            .onSuccess(v -> testContext.completeNow())
             .onFailure(testContext::failNow);
     }
 }

@@ -3,10 +3,16 @@ package dev.mars.peegeeq.rest.handlers;
 import dev.mars.peegeeq.rest.config.RestServerConfig;
 import dev.mars.peegeeq.rest.support.ControllableSetupService;
 import dev.mars.peegeeq.test.categories.TestCategories;
+import dev.mars.peegeeq.test.vertx.TestCleanup;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import io.vertx.core.Future;
+import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.http.HttpClient;
+import io.vertx.core.http.HttpClientRequest;
+import io.vertx.core.http.HttpClientResponse;
 import io.vertx.core.http.HttpMethod;
+import io.vertx.core.http.HttpServer;
 import io.vertx.ext.web.Router;
 import io.vertx.junit5.VertxExtension;
 import io.vertx.junit5.VertxTestContext;
@@ -18,7 +24,9 @@ import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -63,59 +71,69 @@ class SseMetricsCadencePinTest {
             5_000,  // cacheTtlMs
             5_000   // jitterMs — 5x the interval, so a period-added jitter CANNOT hide
         );
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
         SystemMonitoringHandler handler = new SystemMonitoringHandler(
-            ControllableSetupService.defaults(), vertx, config, new SimpleMeterRegistry());
+            ControllableSetupService.defaults(), vertx, config, registry);
 
         Router router = Router.router(vertx);
         router.get("/sse/metrics").handler(handler::handleSSEMetrics);
-
-        List<Long> metricsEventNanos = new ArrayList<>();
-
-        vertx.createHttpServer().requestHandler(router).listen(0)
-            .onSuccess(server -> {
-                int port = server.actualPort();
-                HttpClient client = vertx.createHttpClient();
-                client.request(HttpMethod.GET, port, "localhost", "/sse/metrics?interval=1")
-                    .compose(req -> req.send())
-                    .onSuccess(resp -> {
-                        StringBuilder buffer = new StringBuilder();
-                        resp.handler(chunk -> {
-                            buffer.append(chunk.toString());
-                            int idx;
-                            while ((idx = buffer.indexOf("\n\n")) != -1) {
-                                String rawEvent = buffer.substring(0, idx);
-                                buffer.delete(0, idx + 2);
-                                if (!rawEvent.contains("event: metrics")) {
-                                    continue;
-                                }
-                                metricsEventNanos.add(System.nanoTime());
-                                if (metricsEventNanos.size() < EVENTS_NEEDED) {
-                                    continue;
-                                }
-                                testContext.verify(() -> {
-                                    // Events: [0] immediate initial send, [1] first periodic
-                                    // tick (carries the phase offset — excluded), [2],[3]
-                                    // pure-period ticks. Assert the two pure-period gaps.
-                                    for (int i = 2; i < EVENTS_NEEDED; i++) {
-                                        long gapMs = (metricsEventNanos.get(i)
-                                            - metricsEventNanos.get(i - 1)) / 1_000_000L;
-                                        logger.info("periodic gap {}: {} ms", i - 1, gapMs);
-                                        assertTrue(gapMs <= MAX_PERIODIC_GAP_MS,
-                                            "Periodic gap of " + gapMs + " ms against a requested"
-                                                + " 1000 ms interval — jitter is inflating the"
-                                                + " PERIOD again (the 0.52 Hz defect). It must be"
-                                                + " an initial-delay phase offset only.");
-                                    }
-                                    client.close();
-                                    handler.close();
-                                    server.close();
-                                    testContext.completeNow();
-                                });
-                            }
-                        });
-                    })
-                    .onFailure(testContext::failNow);
-            })
+        HttpServer server = vertx.createHttpServer().requestHandler(router);
+        HttpClient client = vertx.createHttpClient();
+        Future.succeededFuture()
+            .compose(v -> server.listen(0))
+            .compose(listening -> client.request(HttpMethod.GET, listening.actualPort(), "localhost",
+                "/sse/metrics?interval=1"))
+            .compose(HttpClientRequest::send)
+            .compose(this::readMetricsTimes)
+            .timeout(25, TimeUnit.SECONDS)
+            .transform(TestCleanup.cleanup(
+                client::close,
+                () -> {
+                    handler.close();
+                    return Future.succeededFuture();
+                },
+                server::close,
+                () -> {
+                    registry.close();
+                    return Future.succeededFuture();
+                }))
+            .onSuccess(times -> testContext.verify(() -> {
+                // Exclude the initial send and first periodic tick, which includes the phase offset.
+                for (int i = 2; i < EVENTS_NEEDED; i++) {
+                    long gapMs = (times.get(i) - times.get(i - 1)) / 1_000_000L;
+                    logger.info("periodic gap {}: {} ms", i - 1, gapMs);
+                    assertTrue(gapMs <= MAX_PERIODIC_GAP_MS,
+                        "Periodic gap of " + gapMs + " ms against a requested 1000 ms interval."
+                            + " Jitter must apply only to the initial delay.");
+                }
+                testContext.completeNow();
+            }))
             .onFailure(testContext::failNow);
+    }
+
+    private Future<List<Long>> readMetricsTimes(HttpClientResponse response) {
+        assertEquals(200, response.statusCode());
+        assertEquals("text/event-stream", response.getHeader("Content-Type"));
+        Promise<List<Long>> received = Promise.promise();
+        List<Long> times = new ArrayList<>();
+        StringBuilder buffer = new StringBuilder();
+        response.exceptionHandler(received::tryFail);
+        response.endHandler(v -> received.tryFail(new AssertionError("Stream ended before four metrics events")));
+        response.handler(chunk -> {
+            buffer.append(chunk.toString());
+            int end;
+            while ((end = buffer.indexOf("\n\n")) != -1) {
+                String frame = buffer.substring(0, end);
+                buffer.delete(0, end + 2);
+                if (frame.startsWith("event: metrics\n")) {
+                    times.add(System.nanoTime());
+                    if (times.size() == EVENTS_NEEDED) {
+                        received.tryComplete(List.copyOf(times));
+                        return;
+                    }
+                }
+            }
+        });
+        return received.future();
     }
 }
