@@ -187,6 +187,7 @@ export interface EventQuery {
   causationId?: string;
   validTimeRange?: TemporalRange;
   transactionTimeRange?: TemporalRange;
+  asOfTransactionTime?: string;
   limit?: number;
   offset?: number;
   sortOrder?: EventQuerySortOrder;
@@ -194,7 +195,7 @@ export interface EventQuery {
   minVersion?: number;
   maxVersion?: number;
   /** Keyset cursor: the previous page's last event. Stable under concurrent appends.
-   *  transactionTime is sent back exactly as received (epoch-seconds decimal). */
+   *  The server accepts ISO-8601 timestamps or decimal epoch seconds. */
   afterTransactionTime?: string | number;
   afterEventId?: string;
 }
@@ -206,13 +207,10 @@ export interface BiTemporalEvent<T = unknown> {
   validTime: string; // ISO-8601 timestamp
   transactionTime: string; // ISO-8601 timestamp
   version: number;
-  previousVersionId?: string;
   headers?: Record<string, string>;
-  correlationId?: string;
-  causationId?: string;
-  aggregateId?: string;
-  isCorrection: boolean;
-  correctionReason?: string;
+  correlationId?: string | null;
+  causationId?: string | null;
+  aggregateId?: string | null;
 }
 
 export interface EventQueryResult<T = unknown> {
@@ -252,12 +250,31 @@ export interface AppendEventRequest<T = unknown> {
 }
 
 export interface CorrectionRequest<T = unknown> {
-  originalEventId: string;
   correctedPayload: T;
   correctionReason: string;
-  validTime?: string; // ISO-8601 timestamp
+  eventType?: string;
+  validTime?: string;
+  headers?: Record<string, string>;
   correlationId?: string;
-  causationId?: string;
+}
+
+interface EventWriteResponse {
+  setupId: string;
+  eventStoreName: string;
+  message: string;
+  version: number;
+  transactionTime: string;
+}
+
+export interface EventStoredResponse extends EventWriteResponse {
+  eventId: string;
+  eventType: string;
+}
+
+export interface CorrectionAppendedResponse extends EventWriteResponse {
+  originalEventId: string;
+  correctionEventId: string;
+  correctionReason: string;
 }
 
 // ============================================================================
@@ -386,37 +403,83 @@ export interface SubscriptionOptionsInfo {
 // Queue Statistics Types
 // ============================================================================
 
+export interface QueueDetails {
+  name: string;
+  setup: string;
+  implementationType: string;
+  status: 'active' | 'paused' | 'error';
+  messages: number;
+  consumers: number;
+  messageRate: number;
+  consumerRate: number;
+  statistics: {
+    totalMessages: number;
+    activeConsumers: number;
+    messagesPerSecond: number;
+    avgProcessingTimeMs: number;
+  };
+  config: Omit<QueueConfigDto, 'name' | 'queueName' | 'implementationType' | 'deadLetterQueueName'> & {
+    deadLetterQueueName: string | null;
+  };
+  durability: string;
+  autoDelete: boolean;
+  createdAt: number;
+  lastActivity: string;
+}
+
 export interface QueueStats {
   queueName: string;
   setupId: string;
-  messageCount: number;
-  consumerCount: number;
+  implementationType: string;
+  healthy: boolean;
+  totalMessages: number;
+  pendingMessages: number;
+  processedMessages: number;
+  inFlightMessages: number;
+  deadLetteredMessages: number;
   messagesPerSecond: number;
   avgProcessingTimeMs: number;
-  pendingMessages: number;
-  deadLetterCount: number;
+  successRatePercent: number;
+  timestamp: number;
+  processingTimeP50Ms?: number;
+  processingTimeP95Ms?: number;
+  processingTimeP99Ms?: number;
+  processingTimeSampleCount?: number;
+  deliveryLatencyP50Ms?: number;
+  deliveryLatencyP95Ms?: number;
+  deliveryLatencyP99Ms?: number;
+  deliveryLatencySampleCount?: number;
+  firstMessageAt?: string;
+  lastMessageAt?: string;
 }
 
 export interface QueueConsumerInfo {
-  consumerId: string;
-  queueName: string;
-  groupName?: string;
-  connectedAt: string; // ISO-8601 timestamp
-  messagesProcessed: number;
-  status: 'ACTIVE' | 'IDLE' | 'DISCONNECTED';
+  groupName: string;
+  topic: string;
+  status: 'active' | 'paused' | 'cancelled' | 'dead' | 'stopped' | 'unknown';
+  subscribedAt: string | null;
+  lastActiveAt: string | null;
+  lastHeartbeatAt: string | null;
+  heartbeatIntervalSeconds: number;
+  heartbeatTimeoutSeconds: number;
+  backfillStatus: string;
+  backfillProcessedMessages: number | null;
+  backfillTotalMessages: number | null;
 }
 
 export interface QueueBindingInfo {
   bindingId: string;
-  queueName: string;
-  exchangeName?: string;
   routingKey?: string;
-  createdAt: string; // ISO-8601 timestamp
+  exchange?: string;
+  createdAt: number;
 }
 
 export interface PurgeQueueResult {
   queueName: string;
-  messagesDeleted: number;
+  setupId: string;
+  purgedCount: number;
+  message: string;
+  timestamp: number;
 }
 
 export interface SetupStatusInfo {

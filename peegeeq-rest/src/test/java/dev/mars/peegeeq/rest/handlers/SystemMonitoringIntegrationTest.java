@@ -1,15 +1,19 @@
 package dev.mars.peegeeq.rest.handlers;
 
+import dev.mars.peegeeq.api.setup.DatabaseSetupService;
 import dev.mars.peegeeq.rest.PeeGeeQRestServer;
 import dev.mars.peegeeq.rest.config.RestServerConfig;
 import dev.mars.peegeeq.runtime.PeeGeeQRuntime;
 import dev.mars.peegeeq.test.PostgreSQLTestConstants;
 import dev.mars.peegeeq.test.categories.TestCategories;
-
+import dev.mars.peegeeq.test.vertx.TestCleanup;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
-
+import io.vertx.core.http.HttpClient;
+import io.vertx.core.http.HttpClientRequest;
+import io.vertx.core.http.HttpMethod;
+import io.vertx.core.http.WebSocket;
 import io.vertx.core.http.WebSocketClient;
 import io.vertx.core.http.WebSocketConnectOptions;
 import io.vertx.core.json.JsonObject;
@@ -24,10 +28,10 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
-import dev.mars.peegeeq.test.vertx.TestCleanup;
 
 /**
  * Integration tests for System Monitoring Handler.
@@ -51,7 +55,7 @@ public class SystemMonitoringIntegrationTest {
     @Container
     static PostgreSQLContainer postgres = PostgreSQLTestConstants.createStandardContainer();
 
-    private PeeGeeQRestServer server;
+    private DatabaseSetupService setupService;
     private String deploymentId;
     private WebClient webClient;
     private WebSocketClient wsClient;
@@ -75,40 +79,45 @@ public class SystemMonitoringIntegrationTest {
         RestServerConfig testConfig = new RestServerConfig(REST_PORT, monitoringConfig, java.util.List.of("*"));
 
         // Create service and server
-        dev.mars.peegeeq.api.setup.DatabaseSetupService setupService = PeeGeeQRuntime.createDatabaseSetupService();
-        server = new PeeGeeQRestServer(testConfig, setupService);
+        setupService = PeeGeeQRuntime.createDatabaseSetupService();
+        PeeGeeQRestServer server = new PeeGeeQRestServer(testConfig, setupService);
 
         vertx.deployVerticle(server)
-                .onSuccess(id -> {
+                .map(id -> {
                     deploymentId = id;
                     webClient = WebClient.create(vertx);
                     wsClient = vertx.createWebSocketClient();
                     logger.info("Server deployed with ID: {}", id);
-                    testContext.completeNow();
+                    return (Void) null;
                 })
+                .onSuccess(v -> testContext.completeNow())
                 .onFailure(testContext::failNow);
     }
 
     @AfterAll
     void tearDown(Vertx vertx, VertxTestContext testContext) {
-        if (wsClient != null) {
-            wsClient.close();
-        }
-        if (postgres != null) {
-            postgres.stop();
-        }
-        if (deploymentId != null) {
-            vertx.undeploy(deploymentId)
-                    .onSuccess(v -> testContext.completeNow()).onFailure(testContext::failNow);
-        } else {
-            testContext.completeNow();
-        }
+        TestCleanup.run(
+                () -> wsClient == null ? Future.succeededFuture() : wsClient.close(),
+                () -> {
+                    if (webClient != null) {
+                        webClient.close();
+                    }
+                    return Future.succeededFuture();
+                },
+                () -> {
+                    if (deploymentId != null) {
+                        return vertx.undeploy(deploymentId);
+                    }
+                    return setupService == null ? Future.succeededFuture() : setupService.close();
+                })
+                .onSuccess(v -> testContext.completeNow())
+                .onFailure(testContext::failNow);
     }
 
     @Test
     @Order(1)
     @DisplayName("Metrics Endpoint - Should return Prometheus formatted metrics")
-    void testMetricsEndpoint(Vertx vertx, VertxTestContext testContext) {
+    void testMetricsEndpoint(VertxTestContext testContext) {
         // 1. Perform a precursor HTTP request to record HTTP metrics
         webClient.get(REST_PORT, "localhost", "/health")
                 .send()
@@ -124,30 +133,7 @@ public class SystemMonitoringIntegrationTest {
 
                     return wsClient.connect(wsOptions);
                 })
-                .compose(ws -> {
-                    Promise<Void> firstStats = Promise.promise();
-                    long timeoutTimerId = vertx.setTimer(5000, id -> {
-                        ws.close();
-                        firstStats.tryFail(new AssertionError("No system_stats message received within 5 s"));
-                    });
-
-                    ws.textMessageHandler(message -> {
-                        if (firstStats.future().isComplete()) {
-                            return;
-                        }
-                        JsonObject payload = new JsonObject(message);
-                        if ("system_stats".equals(payload.getString("type"))) {
-                            ws.close();
-                            firstStats.tryComplete();
-                        }
-                    });
-                    ws.exceptionHandler(firstStats::tryFail);
-
-                    return firstStats.future().transform(TestCleanup.cleanup(() -> {
-                        vertx.cancelTimer(timeoutTimerId);
-                        return Future.succeededFuture();
-                    }));
-                })
+                .compose(ws -> readStats(ws, 1))
                 .compose(v -> {
                     // 3. Now scrape metrics
                     return webClient.get(REST_PORT, "localhost", "/metrics").send();
@@ -179,7 +165,7 @@ public class SystemMonitoringIntegrationTest {
     @Test
     @Order(2)
     @DisplayName("WebSocket Monitoring - Should stream system stats")
-    void testWebSocketMonitoring(Vertx vertx, VertxTestContext testContext) {
+    void testWebSocketMonitoring(VertxTestContext testContext) {
         // Use WebSocketClient
         WebSocketConnectOptions options = new WebSocketConnectOptions()
                 .setPort(REST_PORT)
@@ -187,64 +173,77 @@ public class SystemMonitoringIntegrationTest {
                 .setURI("/ws/monitoring");
 
         wsClient.connect(options)
-                .onSuccess(ws -> {
-                    AtomicInteger messageCount = new AtomicInteger(0);
-
-                    ws.handler(buffer -> {
-                        try {
-                            JsonObject message = new JsonObject(buffer.toString());
-                            String type = message.getString("type");
-
-                            logger.info("Received WS message: {}", type);
-
-                            if ("welcome".equals(type)) {
-                                assertNotNull(message.getString("connectionId"));
-                            } else if ("system_stats".equals(type)) {
-                                JsonObject data = message.getJsonObject("data");
-                                assertNotNull(data);
-                                assertTrue(data.containsKey("uptime"));
-                                assertTrue(data.containsKey("memoryUsed"));
-
-                                if (messageCount.incrementAndGet() >= 2) {
-                                    ws.close();
-                                    testContext.completeNow();
-                                }
-                            }
-                        } catch (Exception e) {
-                            testContext.failNow(e);
-                        }
-                    });
-                })
+                .compose(ws -> readStats(ws, 2))
+                .onSuccess(v -> testContext.completeNow())
                 .onFailure(testContext::failNow);
+    }
+
+    private Future<Void> readStats(WebSocket ws, int required) {
+        Promise<Void> received = Promise.promise();
+        AtomicInteger messageCount = new AtomicInteger();
+        ws.exceptionHandler(received::tryFail);
+        ws.closeHandler(v -> received.tryFail(new AssertionError("WebSocket closed before system_stats")));
+        ws.textMessageHandler(message -> {
+            if (received.future().isComplete()) {
+                return;
+            }
+            try {
+                JsonObject payload = new JsonObject(message);
+                String type = payload.getString("type");
+                if ("welcome".equals(type)) {
+                    assertNotNull(payload.getString("connectionId"));
+                } else if ("system_stats".equals(type)) {
+                    JsonObject data = payload.getJsonObject("data");
+                    assertNotNull(data);
+                    assertTrue(data.containsKey("uptime"));
+                    assertTrue(data.containsKey("memoryUsed"));
+                    if (messageCount.incrementAndGet() >= required) {
+                        received.tryComplete();
+                    }
+                }
+            } catch (RuntimeException | AssertionError failure) {
+                logger.error("Invalid monitoring message", failure);
+                received.tryFail(failure);
+            }
+        });
+        return received.future()
+                .timeout(5, TimeUnit.SECONDS)
+                .transform(TestCleanup.cleanup(ws::close));
     }
 
     @Test
     @Order(3)
     @DisplayName("SSE Metrics - Should stream metrics events")
     void testSSEMetrics(Vertx vertx, VertxTestContext testContext) {
-        // Use standard HttpClient for SSE streaming verification
-        vertx.createHttpClient()
-                .request(io.vertx.core.http.HttpMethod.GET, REST_PORT, "localhost", "/sse/metrics?interval=1")
-                .compose(req -> req.send())
-                .onSuccess(resp -> {
-                    if (resp.statusCode() != 200) {
-                        testContext.failNow("Status not 200: " + resp.statusCode());
-                        return;
-                    }
+        HttpClient client = vertx.createHttpClient();
+        Future.succeededFuture()
+                .compose(v -> client.request(HttpMethod.GET, REST_PORT, "localhost", "/sse/metrics?interval=1"))
+                .compose(HttpClientRequest::send)
+                .compose(response -> {
+                    assertEquals(200, response.statusCode());
+                    assertTrue(response.getHeader("Content-Type").contains("text/event-stream"));
 
-                    String contentType = resp.getHeader("Content-Type");
-                    if (contentType == null || !contentType.contains("text/event-stream")) {
-                        testContext.failNow("Invalid Content-Type: " + contentType);
-                        return;
-                    }
-
-                    resp.handler(buffer -> {
-                        String data = buffer.toString();
-                        if (data.contains("event: metrics")) {
-                            testContext.completeNow();
+                    Promise<Void> metrics = Promise.promise();
+                    StringBuilder buffer = new StringBuilder();
+                    response.exceptionHandler(metrics::tryFail);
+                    response.endHandler(v -> metrics.tryFail(new AssertionError("Stream ended before metrics")));
+                    response.handler(chunk -> {
+                        buffer.append(chunk.toString());
+                        int end;
+                        while ((end = buffer.indexOf("\n\n")) != -1) {
+                            String raw = buffer.substring(0, end);
+                            buffer.delete(0, end + 2);
+                            if (raw.startsWith("event: metrics\n")) {
+                                metrics.tryComplete();
+                                return;
+                            }
                         }
                     });
+                    return metrics.future();
                 })
+                .timeout(5, TimeUnit.SECONDS)
+                .transform(TestCleanup.cleanup(client::close))
+                .onSuccess(v -> testContext.completeNow())
                 .onFailure(testContext::failNow);
     }
 }

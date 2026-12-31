@@ -6,7 +6,13 @@ import dev.mars.peegeeq.rest.PeeGeeQRestServer;
 import dev.mars.peegeeq.runtime.PeeGeeQRuntime;
 import dev.mars.peegeeq.test.PostgreSQLTestConstants;
 import dev.mars.peegeeq.test.categories.TestCategories;
+import dev.mars.peegeeq.test.vertx.TestCleanup;
+import io.vertx.core.Future;
+import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
+import io.vertx.core.http.HttpClient;
+import io.vertx.core.http.HttpClientRequest;
+import io.vertx.core.http.HttpMethod;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import io.vertx.ext.web.client.WebClient;
@@ -21,6 +27,7 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.time.Instant;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -46,7 +53,7 @@ public class EventStoreIntegrationTest {
     @Container
     static PostgreSQLContainer postgres = PostgreSQLTestConstants.createStandardContainer();
 
-    private PeeGeeQRestServer restServer;
+    private DatabaseSetupService setupService;
     private WebClient webClient;
     private String testSetupId;
     private String deploymentId;
@@ -59,25 +66,23 @@ public class EventStoreIntegrationTest {
         logger.info("Test Setup ID: {}", testSetupId);
 
         // Create the setup service using PeeGeeQRuntime - handles all wiring internally
-        DatabaseSetupService setupService = PeeGeeQRuntime.createDatabaseSetupService();
+        setupService = PeeGeeQRuntime.createDatabaseSetupService();
 
         // Deploy REST server first
         RestServerConfig testConfig = new RestServerConfig(TEST_PORT, RestServerConfig.MonitoringConfig.defaults(), java.util.List.of("*"));
-        restServer = new PeeGeeQRestServer(testConfig, setupService);
+        PeeGeeQRestServer restServer = new PeeGeeQRestServer(testConfig, setupService);
         vertx.deployVerticle(restServer)
-                .onSuccess(id -> {
+                .compose(id -> {
                     deploymentId = id;
                     logger.info("REST server deployed with ID: {}", deploymentId);
-
                     webClient = WebClient.create(vertx);
-
-                    // Now create database setup via REST API
-                    createDatabaseSetupViaRestApi(testContext);
+                    return createDatabaseSetupViaRestApi();
                 })
+                .onSuccess(v -> testContext.completeNow())
                 .onFailure(testContext::failNow);
     }
 
-    private void createDatabaseSetupViaRestApi(VertxTestContext testContext) {
+    private Future<Void> createDatabaseSetupViaRestApi() {
         JsonObject setupRequest = new JsonObject()
                 .put("setupId", testSetupId)
                 .put("databaseConfig", new JsonObject()
@@ -105,60 +110,42 @@ public class EventStoreIntegrationTest {
 
         logger.info("Creating database setup via REST API: {}", testSetupId);
 
-        webClient.post(TEST_PORT, "localhost", "/api/v1/database-setup/create")
+        return webClient.post(TEST_PORT, "localhost", "/api/v1/database-setup/create")
                 .putHeader("content-type", "application/json")
                 .timeout(60000)
                 .sendJsonObject(setupRequest)
-                .onSuccess(response -> {
-                    logger.info("Setup creation response status: {}", response.statusCode());
-                    logger.info("Setup creation response body: {}", response.bodyAsString());
-
-                    if (response.statusCode() == 201 || response.statusCode() == 200) {
-                        JsonObject body = response.bodyAsJsonObject();
-                        logger.info("Setup created successfully: {}", body.getString("setupId"));
-                        logger.info("=== EVENTSTORE TEST SETUP COMPLETE ===");
-                        testContext.completeNow();
-                    } else {
-                        testContext.failNow(new Exception("Failed to create setup: " + response.bodyAsString()));
-                    }
-                })
-                .onFailure(testContext::failNow);
+                .map(response -> {
+                    assertEquals(201, response.statusCode(), response.bodyAsString());
+                    assertEquals(testSetupId, response.bodyAsJsonObject().getString("setupId"));
+                    return (Void) null;
+                });
     }
 
     @AfterAll
     void tearDownAll(Vertx vertx, VertxTestContext testContext) {
-        logger.info("=== EVENTSTORE TEST CLEANUP STARTED ===");
-
-        if (webClient != null) {
-            webClient.close();
-        }
-
-        // Destroy setup via REST API BEFORE undeploying the server
-        if (testSetupId != null && deploymentId != null) {
-            WebClient client = WebClient.create(vertx);
-            client.delete(TEST_PORT, "localhost", "/api/v1/database-setup/" + testSetupId)
-                    .timeout(30000)
-                    .send()
-                    .map(response -> {
-                        assertEquals(204, response.statusCode(), response.bodyAsString());
-                        return (Void) null;
-                    })
-                    .transform(dev.mars.peegeeq.test.vertx.TestCleanup.cleanup(() -> {
-                        client.close();
+        TestCleanup.run(
+                () -> webClient == null ? Future.succeededFuture() :
+                        webClient.delete(TEST_PORT, "localhost", "/api/v1/database-setup/" + testSetupId)
+                                .timeout(30000)
+                                .send()
+                                .map(response -> {
+                                    assertEquals(204, response.statusCode(), response.bodyAsString());
+                                    return (Void) null;
+                                }),
+                () -> {
+                    if (webClient != null) {
+                        webClient.close();
+                    }
+                    return Future.succeededFuture();
+                },
+                () -> {
+                    if (deploymentId != null) {
                         return vertx.undeploy(deploymentId);
-                    }))
-                    .onSuccess(v -> {
-                        logger.info("=== EVENTSTORE TEST CLEANUP COMPLETE ===");
-                        testContext.completeNow();
-                    })
-                    .onFailure(testContext::failNow);
-        } else if (deploymentId != null) {
-            vertx.undeploy(deploymentId)
-                    .onSuccess(v -> testContext.completeNow())
-                    .onFailure(testContext::failNow);
-        } else {
-            testContext.completeNow();
-        }
+                    }
+                    return setupService == null ? Future.succeededFuture() : setupService.close();
+                })
+                .onSuccess(v -> testContext.completeNow())
+                .onFailure(testContext::failNow);
     }
 
     @Test
@@ -545,71 +532,78 @@ public class EventStoreIntegrationTest {
 
     @Test
     void testGetAllVersionsOfEvent(VertxTestContext testContext) {
-        logger.info("=== TEST METHOD STARTED: testGetAllVersionsOfEvent ===");
-        logger.info("=== TEST: GET ALL VERSIONS OF EVENT ===");
-
-        // First, store an initial event
-        JsonObject eventRequest = new JsonObject()
+        String base = "/api/v1/eventstores/" + testSetupId + "/test_events/events/";
+        String aggregateId = "product-" + System.nanoTime();
+        JsonObject original = new JsonObject()
                 .put("eventType", "ProductPriceChanged")
-                .put("eventData", new JsonObject()
-                        .put("productId", "PROD-001")
-                        .put("price", 100.0))
-                .put("correlationId", "test-versions-1")
-                .put("validFrom", Instant.now().toString());
+                .put("aggregateId", aggregateId)
+                .put("eventData", new JsonObject().put("price", 100));
+        JsonObject correction = new JsonObject()
+                .put("eventData", new JsonObject().put("price", 95))
+                .put("correctionReason", "Discount omitted")
+                .put("metadata", new JsonObject().put("ticket", "pricing-21"));
 
-        webClient.post(TEST_PORT, "localhost", "/api/v1/eventstores/" + testSetupId + "/test_events/events")
-                .putHeader("content-type", "application/json")
-                .timeout(10000)
-                .sendJsonObject(eventRequest)
-                .compose(storeResponse -> {
-                    testContext.verify(() -> {
-                        assertEquals(201, storeResponse.statusCode(), "Initial event should be stored (201 Created)");
-                    });
-
-                    String eventId = storeResponse.bodyAsJsonObject().getString("eventId");
-                    logger.info("Event stored with ID: {}", eventId);
-
-                    // Store a correction (new version of the same event)
-                    JsonObject correctionRequest = new JsonObject()
-                            .put("eventType", "ProductPriceChanged")
-                            .put("eventData", new JsonObject()
-                                    .put("productId", "PROD-001")
-                                    .put("price", 95.0)) // Corrected price
-                            .put("correlationId", "test-versions-1")
-                            .put("validFrom", Instant.now().toString());
-
-                    return webClient.post(TEST_PORT, "localhost", "/api/v1/eventstores/" + testSetupId + "/test_events/events")
-                            .putHeader("content-type", "application/json")
-                            .timeout(10000)
-                            .sendJsonObject(correctionRequest)
-                            .compose(correctionResponse -> {
-                                testContext.verify(() -> {
-                                    assertEquals(201, correctionResponse.statusCode(), "Correction should be stored (201 Created)");
-                                });
-
-                                // Now get all versions
-                                return webClient.get(TEST_PORT, "localhost", 
-                                        "/api/v1/eventstores/" + testSetupId + "/test_events/events/" + eventId + "/versions")
-                                        .timeout(10000)
-                                        .send();
+        storeEvent(original)
+                .compose(stored -> {
+                    assertEquals(201, stored.statusCode(), stored.bodyAsString());
+                    String eventId = stored.bodyAsJsonObject().getString("eventId");
+                    return webClient.post(TEST_PORT, "localhost", base + eventId + "/corrections")
+                            .timeout(10000).sendJsonObject(correction)
+                            .compose(corrected -> {
+                                assertEquals(201, corrected.statusCode(), corrected.bodyAsString());
+                                assertEquals(eventId, corrected.bodyAsJsonObject().getString("originalEventId"));
+                                return webClient.get(TEST_PORT, "localhost", base + eventId + "/versions")
+                                        .timeout(10000).send();
                             });
                 })
-                .onComplete(testContext.succeeding(response -> testContext.verify(() -> {
-                    logger.info("Get versions response: {} - {}", response.statusCode(), response.bodyAsString());
-
-                    assertEquals(200, response.statusCode(), "Should retrieve event versions");
-
-                    JsonObject responseBody = response.bodyAsJsonObject();
-                    assertNotNull(responseBody, "Response body should not be null");
-                    assertTrue(responseBody.containsKey("versions"), "Response should contain versions");
-                    
-                    JsonArray versions = responseBody.getJsonArray("versions");
-                    assertTrue(versions.size() >= 1, "Should have at least one version");
-
-                    logger.info("Retrieved {} version(s) of the event", versions.size());
-                    logger.info("=== TEST METHOD COMPLETED: testGetAllVersionsOfEvent ===");
+                .onSuccess(response -> testContext.verify(() -> {
+                    assertEquals(200, response.statusCode(), response.bodyAsString());
+                    JsonArray versions = response.bodyAsJsonObject().getJsonArray("versions");
+                    assertEquals(2, versions.size(), versions.encode());
+                    JsonObject first = versions.getJsonObject(0);
+                    JsonObject second = versions.getJsonObject(1);
+                    assertEquals(original.getJsonObject("eventData"), first.getJsonObject("eventData"));
+                    assertEquals(correction.getJsonObject("eventData"), second.getJsonObject("eventData"));
+                    assertEquals(2, second.getInteger("version"));
+                    assertEquals(correction.getJsonObject("metadata"), second.getJsonObject("metadata"));
+                    assertEquals(aggregateId, second.getString("aggregateId"));
                     testContext.completeNow();
-                })));
+                }))
+                .onFailure(testContext::failNow);
+    }
+
+    @Test
+    void testAppendCorrectionRejectsCausationId(VertxTestContext testContext) {
+        String base = "/api/v1/eventstores/" + testSetupId + "/test_events/events/";
+        JsonObject original = new JsonObject()
+                .put("eventType", "InventoryCount")
+                .put("eventData", new JsonObject().put("count", 5));
+        JsonObject correction = new JsonObject()
+                .put("eventData", new JsonObject().put("count", 6))
+                .put("correctionReason", "Recount")
+                .put("causationId", "unrelated-event");
+
+        storeEvent(original)
+                .compose(stored -> {
+                    assertEquals(201, stored.statusCode(), stored.bodyAsString());
+                    String eventId = stored.bodyAsJsonObject().getString("eventId");
+                    return webClient.post(TEST_PORT, "localhost", base + eventId + "/corrections")
+                            .timeout(10000).sendJsonObject(correction)
+                            .compose(rejected -> {
+                                assertEquals(400, rejected.statusCode(), rejected.bodyAsString());
+                                assertTrue(rejected.bodyAsJsonObject().getString("error").contains("causationId"));
+                                return webClient.get(TEST_PORT, "localhost", base + eventId + "/versions")
+                                        .timeout(10000).send();
+                            });
+                })
+                .onSuccess(response -> testContext.verify(() -> {
+                    assertEquals(200, response.statusCode(), response.bodyAsString());
+                    JsonArray versions = response.bodyAsJsonObject().getJsonArray("versions");
+                    assertEquals(1, versions.size(), versions.encode());
+                    assertEquals(original.getJsonObject("eventData"), versions.getJsonObject(0).getJsonObject("eventData"));
+                    testContext.completeNow();
+                }))
+                .onFailure(testContext::failNow);
     }
 
     @Test
@@ -1526,222 +1520,89 @@ public class EventStoreIntegrationTest {
 
     // ==================== SSE Streaming Tests ====================
 
-    /**
-     * Tests that the SSE streaming endpoint returns proper SSE headers and connection event.
-     * This test verifies:
-     * 1. SSE headers are set correctly (Content-Type: text/event-stream)
-     * 2. Initial connection event is sent
-     * 3. Connection can be established successfully
-     */
     @Test
     @Order(20)
     void testEventStoreSSEStreamConnection(Vertx vertx, VertxTestContext testContext) {
-        logger.info("=== TEST METHOD STARTED: testEventStoreSSEStreamConnection ===");
-        logger.info("Testing SSE stream connection for event store");
-
-        // Use raw HTTP client for SSE since WebClient doesn't handle streaming well
-        vertx.createHttpClient()
-                .request(io.vertx.core.http.HttpMethod.GET, TEST_PORT, "localhost",
-                        "/api/v1/eventstores/" + testSetupId + "/test_events/events/stream")
-                .onSuccess(request -> {
-                    request.send()
-                            .onComplete(testContext.succeeding(response -> testContext.verify(() -> {
-                                logger.info("SSE response status: {}", response.statusCode());
-                                logger.info("SSE Content-Type: {}", response.getHeader("Content-Type"));
-
-                                assertEquals(200, response.statusCode(), "SSE endpoint should return 200");
-                                assertEquals("text/event-stream", response.getHeader("Content-Type"),
-                                        "Content-Type should be text/event-stream");
-                                assertEquals("no-cache", response.getHeader("Cache-Control"),
-                                        "Cache-Control should be no-cache");
-
-                                // Read the first chunk of data (connection event)
-                                StringBuilder receivedData = new StringBuilder();
-                                response.handler(buffer -> {
-                                    String data = buffer.toString();
-                                    logger.info("Received SSE data: {}", data);
-                                    receivedData.append(data);
-
-                                    // Check if we received the connection event
-                                    if (receivedData.toString().contains("event: connection")) {
-                                        logger.info("SSE connection event received");
-
-                                        // Verify connection event format
-                                        assertTrue(receivedData.toString().contains("\"type\":\"connection\""),
-                                                "Connection event should have type=connection");
-                                        assertTrue(receivedData.toString().contains("\"setupId\":\"" + testSetupId + "\""),
-                                                "Connection event should contain setupId");
-                                        assertTrue(receivedData.toString().contains("\"eventStoreName\":\"test_events\""),
-                                                "Connection event should contain eventStoreName");
-
-                                        // Close the connection and complete the test
-                                        response.request().connection().close()
-                                                .onSuccess(v -> testContext.completeNow())
-                                                .onFailure(testContext::failNow);
-                                    }
-                                });
-
-                                // Set a timeout in case no data is received
-                                vertx.setTimer(5000, timerId -> {
-                                    if (!testContext.completed()) {
-                                        testContext.failNow(new AssertionError(
-                                                "Timeout waiting for SSE connection event. Received: " + receivedData));
-                                    }
-                                });
-                            })));
-                })
+        readStreamEvent(vertx, "test_events/events/stream", "connection", 5)
+                .onSuccess(event -> testContext.verify(() -> {
+                    assertEquals(testSetupId, event.getString("setupId"));
+                    assertEquals("test_events", event.getString("eventStoreName"));
+                    testContext.completeNow();
+                }))
                 .onFailure(testContext::failNow);
     }
 
-    /**
-     * Tests SSE streaming with event type filter query parameter.
-     * Note: Event types must contain only alphanumeric characters and underscores (no dots).
-     */
     @Test
     @Order(21)
     void testEventStoreSSEStreamWithEventTypeFilter(Vertx vertx, VertxTestContext testContext) {
-        logger.info("=== TEST METHOD STARTED: testEventStoreSSEStreamWithEventTypeFilter ===");
-        logger.info("Testing SSE stream with eventType filter");
-
-        String eventTypeFilter = "order_created";
-
-        vertx.createHttpClient()
-                .request(io.vertx.core.http.HttpMethod.GET, TEST_PORT, "localhost",
-                        "/api/v1/eventstores/" + testSetupId + "/test_events/events/stream?eventType=" + eventTypeFilter)
-                .onSuccess(request -> {
-                    request.send()
-                            .onComplete(testContext.succeeding(response -> testContext.verify(() -> {
-                                assertEquals(200, response.statusCode(), "SSE endpoint should return 200");
-
-                                StringBuilder receivedData = new StringBuilder();
-                                response.handler(buffer -> {
-                                    String data = buffer.toString();
-                                    logger.info("Received SSE data with filter: {}", data);
-                                    receivedData.append(data);
-
-                                    // Check if we received the connection event with filter info
-                                    if (receivedData.toString().contains("event: connection")) {
-                                        logger.info("SSE connection event received with filter");
-
-                                        // Verify filter is included in connection event
-                                        assertTrue(receivedData.toString().contains("\"eventTypeFilter\":\"" + eventTypeFilter + "\""),
-                                                "Connection event should contain eventTypeFilter");
-
-                                        response.request().connection().close()
-                                                .onSuccess(v -> testContext.completeNow())
-                                                .onFailure(testContext::failNow);
-                                    }
-                                });
-
-                                vertx.setTimer(5000, timerId -> {
-                                    if (!testContext.completed()) {
-                                        testContext.failNow(new AssertionError(
-                                                "Timeout waiting for SSE connection event. Received: " + receivedData));
-                                    }
-                                });
-                            })));
-                })
+        readStreamEvent(vertx, "test_events/events/stream?eventType=order_created", "connection", 5)
+                .onSuccess(event -> testContext.verify(() -> {
+                    assertEquals("order_created", event.getString("eventTypeFilter"));
+                    testContext.completeNow();
+                }))
                 .onFailure(testContext::failNow);
     }
 
-    /**
-     * Tests SSE streaming with aggregate ID filter query parameter.
-     */
     @Test
     @Order(22)
     void testEventStoreSSEStreamWithAggregateIdFilter(Vertx vertx, VertxTestContext testContext) {
-        logger.info("=== TEST METHOD STARTED: testEventStoreSSEStreamWithAggregateIdFilter ===");
-        logger.info("Testing SSE stream with aggregateId filter");
-
-        String aggregateIdFilter = "ORDER-12345";
-
-        vertx.createHttpClient()
-                .request(io.vertx.core.http.HttpMethod.GET, TEST_PORT, "localhost",
-                        "/api/v1/eventstores/" + testSetupId + "/test_events/events/stream?aggregateId=" + aggregateIdFilter)
-                .onSuccess(request -> {
-                    request.send()
-                            .onComplete(testContext.succeeding(response -> testContext.verify(() -> {
-                                assertEquals(200, response.statusCode(), "SSE endpoint should return 200");
-
-                                StringBuilder receivedData = new StringBuilder();
-                                response.handler(buffer -> {
-                                    String data = buffer.toString();
-                                    logger.info("Received SSE data with aggregateId filter: {}", data);
-                                    receivedData.append(data);
-
-                                    if (receivedData.toString().contains("event: connection")) {
-                                        logger.info("SSE connection event received with aggregateId filter");
-
-                                        assertTrue(receivedData.toString().contains("\"aggregateIdFilter\":\"" + aggregateIdFilter + "\""),
-                                                "Connection event should contain aggregateIdFilter");
-
-                                        response.request().connection().close()
-                                                .onSuccess(v -> testContext.completeNow())
-                                                .onFailure(testContext::failNow);
-                                    }
-                                });
-
-                                vertx.setTimer(5000, timerId -> {
-                                    if (!testContext.completed()) {
-                                        testContext.failNow(new AssertionError(
-                                                "Timeout waiting for SSE connection event. Received: " + receivedData));
-                                    }
-                                });
-                            })));
-                })
+        readStreamEvent(vertx, "test_events/events/stream?aggregateId=ORDER-12345", "connection", 5)
+                .onSuccess(event -> testContext.verify(() -> {
+                    assertEquals("ORDER-12345", event.getString("aggregateIdFilter"));
+                    testContext.completeNow();
+                }))
                 .onFailure(testContext::failNow);
     }
 
-    /**
-     * Tests SSE streaming for non-existent event store returns error.
-     */
     @Test
     @Order(23)
     void testEventStoreSSEStreamNonExistentStore(Vertx vertx, VertxTestContext testContext) {
-        logger.info("=== TEST METHOD STARTED: testEventStoreSSEStreamNonExistentStore ===");
-        logger.info("Testing SSE stream for non-existent event store");
-
-        vertx.createHttpClient()
-                .request(io.vertx.core.http.HttpMethod.GET, TEST_PORT, "localhost",
-                        "/api/v1/eventstores/" + testSetupId + "/nonexistent_store/events/stream")
-                .onSuccess(request -> {
-                    request.send()
-                            .onComplete(testContext.succeeding(response -> testContext.verify(() -> {
-                                // SSE endpoint returns 200 but sends error event
-                                assertEquals(200, response.statusCode(), "SSE endpoint should return 200");
-
-                                StringBuilder receivedData = new StringBuilder();
-                                response.handler(buffer -> {
-                                    String data = buffer.toString();
-                                    logger.info("Received SSE data for non-existent store: {}", data);
-                                    receivedData.append(data);
-
-                                    // Should receive error event for non-existent store
-                                    if (receivedData.toString().contains("event: error") ||
-                                            receivedData.toString().contains("\"type\":\"error\"")) {
-                                        logger.info("SSE error event received for non-existent store");
-
-                                        assertTrue(receivedData.toString().contains("not found") ||
-                                                        receivedData.toString().contains("Event store not found"),
-                                                "Error should indicate store not found");
-
-                                        response.request().connection().close()
-                                                .onSuccess(v -> testContext.completeNow())
-                                                .onFailure(testContext::failNow);
-                                    }
-                                });
-
-                                vertx.setTimer(8000, timerId -> {
-                                    if (!testContext.completed()) {
-                                        response.request().connection().close()
-                                                .onSuccess(v -> testContext.failNow(new AssertionError(
-                                                        "Missing SSE error event: " + receivedData)))
-                                                .onFailure(testContext::failNow);
-                                    }
-                                });
-                            })));
-                })
+        readStreamEvent(vertx, "nonexistent_store/events/stream", "error", 8)
+                .onSuccess(event -> testContext.verify(() -> {
+                    assertTrue(event.getString("error").contains("not found"), event::encode);
+                    testContext.completeNow();
+                }))
                 .onFailure(testContext::failNow);
+    }
+
+    private Future<JsonObject> readStreamEvent(Vertx vertx, String path, String expected, int timeoutSeconds) {
+        HttpClient client = vertx.createHttpClient();
+        return Future.succeededFuture()
+                .compose(v -> client.request(HttpMethod.GET, TEST_PORT, "localhost",
+                        "/api/v1/eventstores/" + testSetupId + "/" + path))
+                .compose(HttpClientRequest::send)
+                .compose(response -> {
+                    assertEquals(200, response.statusCode());
+                    assertEquals("text/event-stream", response.getHeader("Content-Type"));
+                    assertEquals("no-cache", response.getHeader("Cache-Control"));
+
+                    Promise<String> frame = Promise.promise();
+                    StringBuilder buffer = new StringBuilder();
+                    response.exceptionHandler(frame::tryFail);
+                    response.endHandler(v -> frame.tryFail(new AssertionError("Stream ended before " + expected)));
+                    response.handler(chunk -> {
+                        buffer.append(chunk.toString());
+                        int end;
+                        while ((end = buffer.indexOf("\n\n")) != -1) {
+                            String raw = buffer.substring(0, end);
+                            buffer.delete(0, end + 2);
+                            if (raw.startsWith("event: " + expected + "\n")) {
+                                frame.tryComplete(raw);
+                                return;
+                            }
+                        }
+                    });
+                    return frame.future();
+                })
+                .map(raw -> {
+                    String data = raw.lines().filter(line -> line.startsWith("data: ")).findFirst()
+                            .orElseThrow(() -> new AssertionError("SSE event missing data: " + raw));
+                    JsonObject event = new JsonObject(data.substring(6));
+                    assertEquals(expected, event.getString("type"));
+                    return event;
+                })
+                .timeout(timeoutSeconds, TimeUnit.SECONDS)
+                .transform(TestCleanup.cleanup(client::close));
     }
 
     // ==================== Dead Letter Queue REST API Tests ====================

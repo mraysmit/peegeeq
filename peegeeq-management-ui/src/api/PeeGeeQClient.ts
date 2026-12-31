@@ -32,6 +32,8 @@ import type {
     EventQueryResult,
     AppendEventRequest,
     CorrectionRequest,
+    CorrectionAppendedResponse,
+    EventStoredResponse,
     ApiError,
     ConsumerGroupInfo,
     ConsumerGroupMemberInfo,
@@ -43,6 +45,7 @@ import type {
     SendMessageResult,
     SubscriptionOptionsRequest,
     SubscriptionOptionsInfo,
+    QueueDetails,
     QueueStats,
     QueueConsumerInfo,
     QueueBindingInfo,
@@ -87,7 +90,7 @@ export class PeeGeeQApiError extends Error {
         public readonly apiError: ApiError,
         public readonly response?: Response
     ) {
-        super(apiError.message || `API Error: ${statusCode}`);
+        super(apiError.message || apiError.error || `API Error: ${statusCode}`);
         this.name = 'PeeGeeQApiError';
     }
 }
@@ -105,6 +108,51 @@ export class PeeGeeQNetworkError extends Error {
 // ============================================================================
 // Main Client Class
 // ============================================================================
+
+interface EventRecord<T> {
+    eventId: string;
+    eventType: string;
+    eventData: T;
+    metadata?: Record<string, string>;
+    validTime: string | number;
+    transactionTime: string | number;
+    version: number;
+    correlationId?: string | null;
+    causationId?: string | null;
+    aggregateId?: string | null;
+}
+
+// Preserve PostgreSQL microseconds when the cursor is copied from the last event on a page.
+function eventInstant(value: string | number): string {
+    if (typeof value === 'string') return value;
+    if (!Number.isFinite(value)) throw new TypeError('Invalid event timestamp');
+    const micros = Math.round(value * 1_000_000);
+    const millis = Math.floor(micros / 1000);
+    const remainder = micros - millis * 1000;
+    const iso = new Date(millis).toISOString();
+    return remainder === 0 ? iso : iso.slice(0, -1) + String(remainder).padStart(3, '0') + 'Z';
+}
+
+function readEvent<T>(event: EventRecord<T>): BiTemporalEvent<T> {
+    if (event?.eventData == null) throw new TypeError('Missing eventData in event response');
+    return {
+        eventId: event.eventId,
+        eventType: event.eventType,
+        payload: event.eventData,
+        headers: event.metadata,
+        validTime: eventInstant(event.validTime),
+        transactionTime: eventInstant(event.transactionTime),
+        version: event.version,
+        correlationId: event.correlationId,
+        causationId: event.causationId,
+        aggregateId: event.aggregateId,
+    };
+}
+
+function readList<T>(items: T[], field: string): T[] {
+    if (!Array.isArray(items)) throw new TypeError(`Expected an array in ${field}`);
+    return items;
+}
 
 export class PeeGeeQClient {
     private readonly config: Required<PeeGeeQClientConfig>;
@@ -354,8 +402,13 @@ export class PeeGeeQClient {
         setupId: string,
         storeName: string,
         event: AppendEventRequest<T>
-    ): Promise<BiTemporalEvent<T>> {
-        return this.request<BiTemporalEvent<T>>('POST', EVENT_STORE_ENDPOINTS.APPEND(setupId, storeName), event);
+    ): Promise<EventStoredResponse> {
+        const { headers, ...request } = event;
+        const result = await this.request<EventStoredResponse>(
+            'POST', EVENT_STORE_ENDPOINTS.APPEND(setupId, storeName), { ...request, metadata: headers }
+        );
+        if (!result?.eventId) throw new TypeError('Missing eventId in stored event response');
+        return result;
     }
 
     async queryEvents<T>(setupId: string, storeName: string, query: EventQuery): Promise<EventQueryResult<T>> {
@@ -364,6 +417,7 @@ export class PeeGeeQClient {
             aggregateId: query.aggregateId,
             correlationId: query.correlationId,
             causationId: query.causationId,
+            asOfTransactionTime: query.asOfTransactionTime,
             limit: query.limit,
             offset: query.offset,
             sortOrder: query.sortOrder,
@@ -384,18 +438,24 @@ export class PeeGeeQClient {
             params.transactionTimeTo = query.transactionTimeRange.end;
         }
 
-        return this.request<EventQueryResult<T>>('GET', EVENT_STORE_ENDPOINTS.QUERY(setupId, storeName), undefined, params);
+        const page = await this.request<Omit<EventQueryResult<T>, 'events'> & { events: EventRecord<T>[] }>(
+            'GET', EVENT_STORE_ENDPOINTS.QUERY(setupId, storeName), undefined, params
+        );
+        return { ...page, events: readList(page?.events, 'events').map(readEvent<T>) };
     }
 
     async getEvent<T>(setupId: string, storeName: string, eventId: string): Promise<BiTemporalEvent<T>> {
-        return this.request<BiTemporalEvent<T>>('GET', EVENT_STORE_ENDPOINTS.GET_EVENT(setupId, storeName, eventId));
+        const result = await this.request<{ event: EventRecord<T> }>(
+            'GET', EVENT_STORE_ENDPOINTS.GET_EVENT(setupId, storeName, eventId)
+        );
+        return readEvent(result?.event);
     }
 
     async getEventVersions<T>(setupId: string, storeName: string, eventId: string): Promise<BiTemporalEvent<T>[]> {
-        const result = await this.request<{ versions: BiTemporalEvent<T>[] }>(
+        const result = await this.request<{ versions: EventRecord<T>[] }>(
             'GET', EVENT_STORE_ENDPOINTS.VERSIONS(setupId, storeName, eventId)
         );
-        return result.versions;
+        return readList(result?.versions, 'versions').map(readEvent<T>);
     }
 
     async correctEvent<T>(
@@ -403,12 +463,19 @@ export class PeeGeeQClient {
         storeName: string,
         eventId: string,
         correction: CorrectionRequest<T>
-    ): Promise<BiTemporalEvent<T>> {
-        return this.request<BiTemporalEvent<T>>(
-            'POST',
-            EVENT_STORE_ENDPOINTS.CORRECT(setupId, storeName, eventId),
-            correction
+    ): Promise<CorrectionAppendedResponse> {
+        const result = await this.request<CorrectionAppendedResponse>(
+            'POST', EVENT_STORE_ENDPOINTS.CORRECT(setupId, storeName, eventId), {
+                eventData: correction.correctedPayload,
+                correctionReason: correction.correctionReason,
+                eventType: correction.eventType,
+                validFrom: correction.validTime,
+                metadata: correction.headers,
+                correlationId: correction.correlationId,
+            }
         );
+        if (!result?.correctionEventId) throw new TypeError('Missing correctionEventId in correction response');
+        return result;
     }
 
     async getUniqueAggregates(
@@ -482,8 +549,8 @@ export class PeeGeeQClient {
     // Queue Management Operations
     // --------------------------------------------------------------------------
 
-    async getQueueDetails(setupId: string, queueName: string): Promise<QueueStats> {
-        return this.request<QueueStats>('GET', QUEUE_ENDPOINTS.GET(setupId, queueName));
+    async getQueueDetails(setupId: string, queueName: string): Promise<QueueDetails> {
+        return this.request<QueueDetails>('GET', QUEUE_ENDPOINTS.GET(setupId, queueName));
     }
 
     async getQueueStats(setupId: string, queueName: string): Promise<QueueStats> {
@@ -491,11 +558,17 @@ export class PeeGeeQClient {
     }
 
     async getQueueConsumers(setupId: string, queueName: string): Promise<QueueConsumerInfo[]> {
-        return this.request<QueueConsumerInfo[]>('GET', QUEUE_ENDPOINTS.CONSUMERS(setupId, queueName));
+        const result = await this.request<{ consumers: QueueConsumerInfo[] }>(
+            'GET', QUEUE_ENDPOINTS.CONSUMERS(setupId, queueName)
+        );
+        return readList(result?.consumers, 'consumers');
     }
 
     async getQueueBindings(setupId: string, queueName: string): Promise<QueueBindingInfo[]> {
-        return this.request<QueueBindingInfo[]>('GET', QUEUE_ENDPOINTS.BINDINGS(setupId, queueName));
+        const result = await this.request<{ bindings: QueueBindingInfo[] }>(
+            'GET', QUEUE_ENDPOINTS.BINDINGS(setupId, queueName)
+        );
+        return readList(result?.bindings, 'bindings');
     }
 
     async purgeQueue(setupId: string, queueName: string): Promise<PurgeQueueResult> {
@@ -563,7 +636,7 @@ export class PeeGeeQClient {
         const url = getVersionedApiUrl(EVENT_STORE_ENDPOINTS.STREAM(setupId, storeName), this.config.baseUrl);
         const eventSource = new EventSource(url);
 
-        eventSource.onmessage = (event) => {
+        eventSource.addEventListener('event', (event: MessageEvent<string>) => {
             try {
                 const data = JSON.parse(event.data) as BiTemporalEvent<T>;
                 onEvent(data);
@@ -571,7 +644,7 @@ export class PeeGeeQClient {
                 if (!onError) throw error;
                 onError(error instanceof Error ? error : new Error(String(error)));
             }
-        };
+        });
 
         eventSource.onerror = () => {
             onError?.(new Error('SSE connection error'));

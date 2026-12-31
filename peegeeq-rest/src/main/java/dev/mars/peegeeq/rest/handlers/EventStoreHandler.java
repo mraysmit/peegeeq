@@ -154,7 +154,7 @@ public class EventStoreHandler {
                         .put("transactionTime", storedEvent.getTransactionTime().toString()))
                 .onSuccess(response -> {
                     logger.info("Event stored successfully in event store {} for setup {}", eventStoreName, setupId);
-                    ctx.response().setStatusCode(201).putHeader("content-type", "application/json").end(response.encode());
+                    sendResponse(ctx, 201, response);
                 })
                 .onFailure(throwable -> {
                     if (throwable instanceof ResponseException re) {
@@ -270,7 +270,7 @@ public class EventStoreHandler {
                 })
                 .onSuccess(response -> {
                     logger.info("Retrieved events from event store {}", eventStoreName);
-                    ctx.response().setStatusCode(200).putHeader("content-type", "application/json").end(response.encode());
+                    sendResponse(ctx, 200, response);
                 })
                 .onFailure(throwable -> {
                     if (throwable instanceof ResponseException re) {
@@ -332,7 +332,7 @@ public class EventStoreHandler {
                 })
                 .onSuccess(response -> {
                     logger.info("Retrieved event {} from event store {}", eventId, eventStoreName);
-                    ctx.response().setStatusCode(200).putHeader("content-type", "application/json").end(response.encode());
+                    sendResponse(ctx, 200, response);
                 })
                 .onFailure(throwable -> {
                     if (throwable instanceof ResponseException re) {
@@ -543,7 +543,7 @@ public class EventStoreHandler {
                 })
                 .onSuccess(response -> {
                     logger.info("Retrieved statistics for event store {}", eventStoreName);
-                    ctx.response().setStatusCode(200).putHeader("content-type", "application/json").end(response.encode());
+                    sendResponse(ctx, 200, response);
                 })
                 .onFailure(throwable -> {
                     if (throwable instanceof ResponseException re) {
@@ -566,7 +566,8 @@ public class EventStoreHandler {
         ctx.response()
                 .setStatusCode(statusCode)
                 .putHeader("content-type", "application/json")
-                .end(body.encode());
+                .end(body.encode())
+                .onFailure(failure -> logger.warn("Failed to send HTTP response", failure));
     }
 
     private void sendError(RoutingContext ctx, int statusCode, String message) {
@@ -574,10 +575,7 @@ public class EventStoreHandler {
                 .put("error", message)
                 .put("timestamp", System.currentTimeMillis());
         
-        ctx.response()
-                .setStatusCode(statusCode)
-                .putHeader("content-type", "application/json")
-                .end(error.encode());
+        sendResponse(ctx, statusCode, error);
     }
     
     /**
@@ -891,10 +889,7 @@ public class EventStoreHandler {
                                     .put("versions", versions)
                                     .put("timestamp", System.currentTimeMillis());
 
-                                ctx.response()
-                                        .setStatusCode(200)
-                                        .putHeader("content-type", "application/json")
-                                        .end(response.encode());
+                                sendResponse(ctx, 200, response);
 
                                 logger.info("Retrieved {} versions of event {} from event store {}", versions.size(), eventId, eventStoreName);
                             })
@@ -984,10 +979,7 @@ public class EventStoreHandler {
                                     .put("event", eventResponse)
                                     .put("timestamp", System.currentTimeMillis());
 
-                                ctx.response()
-                                        .setStatusCode(200)
-                                        .putHeader("content-type", "application/json")
-                                        .end(response.encode());
+                                sendResponse(ctx, 200, response);
 
                                 logger.info("Retrieved event {} as of transaction time {} from event store {}", 
                                           eventId, transactionTimeParam, eventStoreName);
@@ -1019,7 +1011,8 @@ public class EventStoreHandler {
     /**
      * Appends a correction to an existing event.
      * This is a core bi-temporal feature that allows correcting historical events
-     * while preserving the complete audit trail.
+     * while preserving the complete audit trail. The correction inherits the original
+     * aggregate ID. The correction operation does not support a causation ID.
      *
      * POST /api/v1/eventstores/:setupId/:eventStoreName/events/:eventId/corrections
      *
@@ -1030,7 +1023,6 @@ public class EventStoreHandler {
      *   "validFrom": "2025-07-01T10:00:00Z",   // Optional: corrected valid time (defaults to now)
      *   "correctionReason": "Price was incorrect", // Required: reason for the correction
      *   "correlationId": "corr-123",           // Optional: for distributed tracing
-     *   "causationId": "order-456",            // Optional: aggregate ID
      *   "metadata": { ... }                    // Optional: additional headers
      * }
      */
@@ -1044,6 +1036,10 @@ public class EventStoreHandler {
             CorrectionRequest correctionRequest = objectMapper.readValue(body, CorrectionRequest.class);
 
             // Validate required fields
+            if (correctionRequest.getCausationId() != null) {
+                sendError(ctx, 400, "causationId is not supported for corrections");
+                return;
+            }
             if (correctionRequest.getEventData() == null) {
                 sendError(ctx, 400, "eventData is required");
                 return;
@@ -1097,29 +1093,16 @@ public class EventStoreHandler {
                                         ))
                                     : Map.of();
 
-                                // Append the correction
-                                if (correctionRequest.getCorrelationId() != null || correctionRequest.getCausationId() != null) {
-                                    // Use full metadata version
-                                    return eventStore.appendCorrection(
-                                        originalEventId,
-                                        eventType,
-                                        correctionRequest.getEventData(),
-                                        validTime,
-                                        headers,
-                                        correctionRequest.getCorrelationId(),
-                                        correctionRequest.getCausationId(),
-                                        correctionRequest.getCorrectionReason()
-                                    );
-                                } else {
-                                    // Use simple version
-                                    return eventStore.appendCorrection(
-                                        originalEventId,
-                                        eventType,
-                                        correctionRequest.getEventData(),
-                                        validTime,
-                                        correctionRequest.getCorrectionReason()
-                                    );
-                                }
+                                return eventStore.appendCorrection(
+                                    originalEventId,
+                                    eventType,
+                                    correctionRequest.getEventData(),
+                                    validTime,
+                                    headers,
+                                    correctionRequest.getCorrelationId(),
+                                    originalEvent.getAggregateId(),
+                                    correctionRequest.getCorrectionReason()
+                                );
                             })
                             .onSuccess(correctionEvent -> {
                                 JsonObject response = new JsonObject()
@@ -1132,10 +1115,7 @@ public class EventStoreHandler {
                                         .put("transactionTime", correctionEvent.getTransactionTime().toString())
                                         .put("correctionReason", correctionRequest.getCorrectionReason());
 
-                                ctx.response()
-                                        .setStatusCode(201)
-                                        .putHeader("content-type", "application/json")
-                                        .end(response.encode());
+                                sendResponse(ctx, 201, response);
 
                                 logger.info("Correction appended successfully to event {} in event store {} for setup {} with new ID {} (version {})",
                                         originalEventId, eventStoreName, setupId, correctionEvent.getEventId(), correctionEvent.getVersion());

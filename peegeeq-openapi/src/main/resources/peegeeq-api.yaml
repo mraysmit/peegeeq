@@ -517,7 +517,7 @@ paths:
             schema:
               $ref: '#/components/schemas/SendBatchRequest'
       responses:
-        '201':
+        '200':
           description: Messages sent
           content:
             application/json:
@@ -1165,7 +1165,49 @@ paths:
           description: Filter by causation ID
           schema:
             type: string
+        - name: aggregateId
+          in: query
+          schema: { type: string }
+        - name: validTimeFrom
+          in: query
+          description: Inclusive lower bound. Takes precedence over fromTime.
+          schema: { type: string, format: date-time }
+        - name: validTimeTo
+          in: query
+          description: Inclusive upper bound. Takes precedence over toTime.
+          schema: { type: string, format: date-time }
+        - name: transactionTimeFrom
+          in: query
+          schema: { type: string, format: date-time }
+        - name: transactionTimeTo
+          in: query
+          schema: { type: string, format: date-time }
+        - name: sortOrder
+          in: query
+          schema:
+            type: string
+            default: TRANSACTION_TIME_ASC
+            enum: [TRANSACTION_TIME_ASC, TRANSACTION_TIME_DESC, VALID_TIME_ASC, VALID_TIME_DESC, VERSION_ASC, VERSION_DESC]
+        - name: includeCorrections
+          in: query
+          schema: { type: boolean, default: true }
+        - name: minVersion
+          in: query
+          schema: { type: integer, format: int64 }
+        - name: maxVersion
+          in: query
+          schema: { type: integer, format: int64 }
+        - name: afterTransactionTime
+          in: query
+          description: ISO-8601 timestamp or decimal epoch seconds. Supply with afterEventId in transaction time order.
+          schema: { type: string }
+        - name: afterEventId
+          in: query
+          description: Last event on the previous page. Supply with afterTransactionTime.
+          schema: { type: string }
       responses:
+        '400':
+          description: Invalid filters or incomplete cursor
         '200':
           description: Events retrieved
           content:
@@ -1279,7 +1321,7 @@ paths:
             schema:
               $ref: '#/components/schemas/AppendCorrectionRequest'
       responses:
-        '200':
+        '201':
           description: Correction appended
           content:
             application/json:
@@ -1337,15 +1379,13 @@ paths:
           description: Filter by event type
           schema:
             type: string
-        - name: fromTime
+        - name: aggregateId
           in: query
-          description: Start streaming from this timestamp
-          schema:
-            type: string
-            format: date-time
+          description: Filter by aggregate ID
+          schema: { type: string }
       responses:
         '200':
-          description: Event stream
+          description: Named event frames carry payload and headers. Connection, subscription and heartbeat frames are separate.
           content:
             text/event-stream:
               schema:
@@ -3079,114 +3119,103 @@ components:
     QueueDetailsResponse:
       type: object
       properties:
-        setupId:
-          type: string
-        queueName:
-          type: string
+        name: { type: string }
+        setup: { type: string }
+        implementationType: { type: string }
+        status: { type: string, enum: [active, paused, error] }
+        messages: { type: integer, format: int64 }
+        consumers: { type: integer }
+        messageRate: { type: number, format: double }
+        consumerRate: { type: number, format: double }
         config:
-          $ref: '#/components/schemas/QueueConfig'
-        stats:
-          $ref: '#/components/schemas/QueueStats'
-        consumerCount:
-          type: integer
-        timestamp:
-          type: integer
-          format: int64
-
-    QueueStats:
-      type: object
-      properties:
-        totalMessages:
-          type: integer
-          format: int64
-        pendingMessages:
-          type: integer
-          format: int64
-        processingMessages:
-          type: integer
-          format: int64
-        completedMessages:
-          type: integer
-          format: int64
-        failedMessages:
-          type: integer
-          format: int64
-        deadLetterMessages:
-          type: integer
-          format: int64
-        avgProcessingTimeMs:
-          type: number
-          format: double
-        messagesPerSecond:
-          type: number
-          format: double
+          type: object
+          properties:
+            visibilityTimeoutSeconds: { type: integer, format: int64 }
+            maxRetries: { type: integer }
+            deadLetterEnabled: { type: boolean }
+            batchSize: { type: integer }
+            pollingIntervalSeconds: { type: integer, format: int64 }
+            fifoEnabled: { type: boolean }
+            deadLetterQueueName: { type: string, nullable: true }
+        statistics:
+          type: object
+          properties:
+            totalMessages: { type: integer, format: int64 }
+            activeConsumers: { type: integer }
+            messagesPerSecond: { type: number, format: double }
+            avgProcessingTimeMs: { type: number, format: double }
+        durability: { type: string }
+        autoDelete: { type: boolean }
+        createdAt: { type: integer, format: int64 }
+        lastActivity: { type: string, format: date-time }
 
     QueueStatsResponse:
       type: object
       properties:
-        setupId:
-          type: string
-        queueName:
-          type: string
-        stats:
-          $ref: '#/components/schemas/QueueStats'
-        timestamp:
-          type: integer
-          format: int64
+        setupId: { type: string }
+        queueName: { type: string }
+        implementationType: { type: string }
+        healthy: { type: boolean }
+        totalMessages: { type: integer, format: int64 }
+        pendingMessages: { type: integer, format: int64 }
+        processedMessages: { type: integer, format: int64 }
+        inFlightMessages: { type: integer, format: int64 }
+        deadLetteredMessages: { type: integer, format: int64 }
+        messagesPerSecond: { type: number, format: double }
+        avgProcessingTimeMs: { type: number, format: double }
+        successRatePercent: { type: number, format: double }
+        processingTimeP50Ms: { type: number, format: double }
+        processingTimeP95Ms: { type: number, format: double }
+        processingTimeP99Ms: { type: number, format: double }
+        processingTimeSampleCount: { type: integer, format: int64 }
+        deliveryLatencyP50Ms: { type: number, format: double }
+        deliveryLatencyP95Ms: { type: number, format: double }
+        deliveryLatencyP99Ms: { type: number, format: double }
+        deliveryLatencySampleCount: { type: integer, format: int64 }
+        firstMessageAt: { type: string, format: date-time }
+        lastMessageAt: { type: string, format: date-time }
+        timestamp: { type: integer, format: int64 }
 
     ConsumerListResponse:
       type: object
+      required: [consumers, consumerCount]
       properties:
-        setupId:
-          type: string
-        queueName:
-          type: string
+        message: { type: string }
+        setupId: { type: string }
+        queueName: { type: string }
         consumers:
           type: array
-          items:
-            $ref: '#/components/schemas/ConsumerInfo'
-        count:
-          type: integer
-        timestamp:
-          type: integer
-          format: int64
+          items: { $ref: '#/components/schemas/ConsumerInfo' }
+        consumerCount: { type: integer }
+        timestamp: { type: integer, format: int64 }
 
     ConsumerInfo:
       type: object
       properties:
-        consumerId:
-          type: string
-        groupName:
-          type: string
-        status:
-          type: string
-          enum: [ACTIVE, IDLE, PROCESSING]
-        lastHeartbeat:
-          type: integer
-          format: int64
-        messagesProcessed:
-          type: integer
-          format: int64
-        joinedAt:
-          type: integer
-          format: int64
+        groupName: { type: string }
+        topic: { type: string }
+        status: { type: string, enum: [active, paused, dead, cancelled, stopped, unknown] }
+        subscribedAt: { type: string, format: date-time, nullable: true }
+        lastActiveAt: { type: string, format: date-time, nullable: true }
+        lastHeartbeatAt: { type: string, format: date-time, nullable: true }
+        heartbeatIntervalSeconds: { type: integer }
+        heartbeatTimeoutSeconds: { type: integer }
+        backfillStatus: { type: string }
+        backfillProcessedMessages: { type: integer, format: int64, nullable: true }
+        backfillTotalMessages: { type: integer, format: int64, nullable: true }
 
     BindingListResponse:
       type: object
+      required: [bindings, bindingCount]
       properties:
-        setupId:
-          type: string
-        queueName:
-          type: string
+        message: { type: string }
+        setupId: { type: string }
+        queueName: { type: string }
         bindings:
           type: array
-          items:
-            $ref: '#/components/schemas/BindingInfo'
-        count:
-          type: integer
-        timestamp:
-          type: integer
-          format: int64
+          items: { $ref: '#/components/schemas/BindingInfo' }
+        bindingCount: { type: integer }
+        timestamp: { type: integer, format: int64 }
 
     BindingInfo:
       type: object
@@ -3210,7 +3239,7 @@ components:
           type: string
         queueName:
           type: string
-        messagesRemoved:
+        purgedCount:
           type: integer
           format: int64
         timestamp:
@@ -3269,41 +3298,32 @@ components:
 
     SendBatchRequest:
       type: object
-      required:
-        - messages
+      required: [messages]
       properties:
         messages:
           type: array
-          items:
-            $ref: '#/components/schemas/SendMessageRequest'
-          maxItems: 100
+          items: { $ref: '#/components/schemas/SendMessageRequest' }
+          minItems: 1
+        maxBatchSize: { type: integer, default: 100 }
+        failOnError: { type: boolean, default: true }
 
     BatchSentResponse:
       type: object
       properties:
-        successful:
-          type: integer
-        failed:
-          type: integer
-        results:
+        message: { type: string }
+        setupId: { type: string }
+        queueName: { type: string }
+        totalMessages: { type: integer }
+        successfulMessages: { type: integer, format: int64 }
+        failedMessages: { type: integer, format: int64 }
+        messageIds: { type: array, items: { type: string } }
+        failures:
           type: array
           items:
-            $ref: '#/components/schemas/BatchMessageResult'
-        timestamp:
-          type: integer
-          format: int64
-
-    BatchMessageResult:
-      type: object
-      properties:
-        index:
-          type: integer
-        messageId:
-          type: string
-        success:
-          type: boolean
-        error:
-          type: string
+            type: object
+            properties:
+              index: { type: integer }
+              error: { type: string }
 
     MessagesResponse:
       type: object
@@ -3363,60 +3383,54 @@ components:
     ConsumerGroupListResponse:
       type: object
       properties:
-        setupId:
-          type: string
-        queueName:
-          type: string
+        message: { type: string }
+        setupId: { type: string }
+        queueName: { type: string }
         groups:
           type: array
-          items:
-            $ref: '#/components/schemas/ConsumerGroupSummary'
-        count:
-          type: integer
-        timestamp:
-          type: integer
-          format: int64
+          items: { $ref: '#/components/schemas/ConsumerGroupSummary' }
+        groupCount: { type: integer }
+        timestamp: { type: integer, format: int64 }
 
     ConsumerGroupSummary:
       type: object
       properties:
-        groupName:
-          type: string
-        consumerCount:
-          type: integer
-        loadBalancingStrategy:
-          type: string
-        status:
-          type: string
-          enum: [ACTIVE, REBALANCING, EMPTY]
+        groupName: { type: string }
+        groupId: { type: string }
+        setupId: { type: string }
+        queueName: { type: string }
+        topic: { type: string }
+        memberCount: { type: integer }
+        consumerIds: { type: array, items: { type: string } }
+        isActive: { type: boolean }
+        maxMembers: { type: integer }
+        loadBalancingStrategy: { type: string }
+        sessionTimeout: { type: integer, format: int64 }
+        createdAt: { type: integer, format: int64 }
+        lastActivity: { type: integer, format: int64 }
+        stats:
+          type: object
+          properties:
+            messagesProcessed: { type: integer, format: int64 }
+            messagesFiltered: { type: integer, format: int64 }
+            messagesFailed: { type: integer, format: int64 }
+            averageProcessingTimeMs: { type: number, format: double }
 
     ConsumerGroupDetailsResponse:
-      type: object
-      properties:
-        groupName:
-          type: string
-        queueName:
-          type: string
-        loadBalancingStrategy:
-          type: string
-        maxConsumers:
-          type: integer
-        sessionTimeoutSeconds:
-          type: integer
-        heartbeatIntervalSeconds:
-          type: integer
-        consumers:
-          type: array
-          items:
-            $ref: '#/components/schemas/ConsumerInfo'
-        status:
-          type: string
-        createdAt:
-          type: integer
-          format: int64
-        timestamp:
-          type: integer
-          format: int64
+      allOf:
+        - $ref: '#/components/schemas/ConsumerGroupSummary'
+        - type: object
+          properties:
+            message: { type: string }
+            members:
+              type: array
+              items:
+                type: object
+                properties:
+                  consumerId: { type: string }
+                  groupName: { type: string }
+                  topic: { type: string }
+            timestamp: { type: integer, format: int64 }
 
     ConsumerGroupDeletedResponse:
       type: object
@@ -3553,185 +3567,153 @@ components:
     # --------------------------------------------------------------------------
     StoreEventRequest:
       type: object
-      required:
-        - eventType
-        - payload
+      required: [eventType, payload]
       properties:
-        eventType:
-          type: string
-          description: Event type identifier
+        eventType: { type: string, minLength: 1 }
         payload:
-          type: object
-          description: Event payload
+          description: Non-null event data. The server also accepts eventData in place of payload.
         validTime:
           type: string
           format: date-time
-          description: When the event is valid (defaults to now)
-        correlationId:
-          type: string
-        causationId:
-          type: string
-        metadata:
-          type: object
-          additionalProperties: true
+          description: Defaults to now. The server also accepts validFrom for the same instant.
+        aggregateId: { type: string }
+        correlationId: { type: string }
+        causationId: { type: string }
+        metadata: { type: object, additionalProperties: true }
 
     EventStoredResponse:
       type: object
+      required: [eventId, eventType, version, transactionTime, setupId, eventStoreName, message]
       properties:
-        eventId:
-          type: string
-        eventType:
-          type: string
-        version:
-          type: integer
-        validTime:
-          type: string
-          format: date-time
-        transactionTime:
-          type: string
-          format: date-time
-        timestamp:
-          type: integer
-          format: int64
+        message: { type: string }
+        setupId: { type: string }
+        eventStoreName: { type: string }
+        eventId: { type: string }
+        eventType: { type: string }
+        version: { type: integer, format: int64 }
+        transactionTime: { type: string, format: date-time }
 
     EventQueryResponse:
       type: object
+      required: [events, eventCount, totalCount, limit, offset, hasMore]
       properties:
+        message: { type: string }
+        setupId: { type: string }
+        eventStoreName: { type: string }
         events:
           type: array
-          items:
-            $ref: '#/components/schemas/EventRecord'
-        total:
-          type: integer
-          format: int64
-        limit:
-          type: integer
-        offset:
-          type: integer
-        timestamp:
-          type: integer
-          format: int64
+          items: { $ref: '#/components/schemas/EventRecord' }
+        eventCount: { type: integer }
+        totalCount: { type: integer, format: int64 }
+        limit: { type: integer }
+        offset: { type: integer }
+        hasMore: { type: boolean }
+        filters: { type: object, additionalProperties: true }
+        timestamp: { type: integer, format: int64 }
 
     EventRecord:
       type: object
+      required: [eventId, eventType, eventData, version, validTime, transactionTime, metadata]
       properties:
-        eventId:
-          type: string
-        eventType:
-          type: string
-        payload:
-          type: object
-        version:
-          type: integer
+        eventId: { type: string }
+        eventType: { type: string }
+        eventData:
+          description: Stored event payload
+        version: { type: integer }
+        # The generated Java and TypeScript clients cannot decode a primitive oneOf.
+        validFrom:
+          description: ISO-8601 instant or decimal seconds since the Unix epoch.
         validTime:
+          description: ISO-8601 instant or decimal seconds since the Unix epoch.
+        validTo:
           type: string
-          format: date-time
+          nullable: true
+          description: Reserved. Events have a single valid time.
         transactionTime:
-          type: string
-          format: date-time
-        correlationId:
-          type: string
-        causationId:
-          type: string
-        metadata:
-          type: object
-          additionalProperties: true
+          description: ISO-8601 instant or decimal seconds since the Unix epoch. Preserve precision for afterTransactionTime.
+        aggregateId: { type: string, nullable: true }
+        correlationId: { type: string, nullable: true }
+        causationId: { type: string, nullable: true }
+        metadata: { type: object, additionalProperties: { type: string } }
 
     EventResponse:
       type: object
+      required: [event]
       properties:
-        event:
-          $ref: '#/components/schemas/EventRecord'
-        timestamp:
-          type: integer
-          format: int64
+        message: { type: string }
+        setupId: { type: string }
+        eventStoreName: { type: string }
+        eventId: { type: string }
+        event: { $ref: '#/components/schemas/EventRecord' }
+        timestamp: { type: integer, format: int64 }
 
     EventVersionsResponse:
       type: object
+      required: [versions]
       properties:
-        eventId:
-          type: string
+        message: { type: string }
+        setupId: { type: string }
+        eventStoreName: { type: string }
+        eventId: { type: string }
         versions:
           type: array
-          items:
-            $ref: '#/components/schemas/EventRecord'
-        count:
-          type: integer
-        timestamp:
-          type: integer
-          format: int64
+          items: { $ref: '#/components/schemas/EventRecord' }
+        timestamp: { type: integer, format: int64 }
 
     EventAsOfResponse:
       type: object
+      required: [event, transactionTime]
       properties:
-        event:
-          $ref: '#/components/schemas/EventRecord'
-        asOfTransactionTime:
-          type: string
-          format: date-time
-        timestamp:
-          type: integer
-          format: int64
+        message: { type: string }
+        setupId: { type: string }
+        eventStoreName: { type: string }
+        eventId: { type: string }
+        event: { $ref: '#/components/schemas/EventRecord' }
+        transactionTime: { type: string, format: date-time }
+        timestamp: { type: integer, format: int64 }
 
     AppendCorrectionRequest:
       type: object
-      required:
-        - payload
+      additionalProperties: false
+      required: [eventData, correctionReason]
+      description: The correction inherits the original aggregate ID. Corrections do not support causationId.
       properties:
-        payload:
-          type: object
-          description: Corrected event payload
-        validTime:
-          type: string
-          format: date-time
-          description: Valid time for the correction
-        reason:
-          type: string
-          description: Reason for the correction
-        metadata:
-          type: object
-          additionalProperties: true
+        eventData:
+          description: Corrected non-null event payload
+        correctionReason: { type: string, minLength: 1 }
+        eventType: { type: string, description: Defaults to the original event type. }
+        validFrom: { type: string, format: date-time, description: Defaults to now. }
+        correlationId: { type: string }
+        metadata: { type: object, additionalProperties: true }
 
     CorrectionAppendedResponse:
       type: object
+      required: [originalEventId, correctionEventId, correctionReason, version, transactionTime, setupId, eventStoreName, message]
       properties:
-        eventId:
-          type: string
-        newVersion:
-          type: integer
-        transactionTime:
-          type: string
-          format: date-time
-        timestamp:
-          type: integer
-          format: int64
+        message: { type: string }
+        setupId: { type: string }
+        eventStoreName: { type: string }
+        originalEventId: { type: string }
+        correctionEventId: { type: string }
+        correctionReason: { type: string }
+        version: { type: integer, format: int64 }
+        transactionTime: { type: string, format: date-time }
 
     EventStoreStatsResponse:
       type: object
+      required: [stats]
       properties:
-        setupId:
-          type: string
-        eventStoreName:
-          type: string
-        totalEvents:
-          type: integer
-          format: int64
-        totalVersions:
-          type: integer
-          format: int64
-        eventTypes:
-          type: array
-          items:
-            type: string
-        oldestEvent:
-          type: string
-          format: date-time
-        newestEvent:
-          type: string
-          format: date-time
-        timestamp:
-          type: integer
-          format: int64
+        message: { type: string }
+        setupId: { type: string }
+        eventStoreName: { type: string }
+        stats:
+          type: object
+          properties:
+            eventStoreName: { type: string }
+            totalEvents: { type: integer, format: int64 }
+            totalCorrections: { type: integer, format: int64 }
+            eventCountsByType: { type: object, additionalProperties: { type: integer, format: int64 } }
+        timestamp: { type: integer, format: int64 }
 
     # --------------------------------------------------------------------------
     # Health Schemas
@@ -3739,54 +3721,29 @@ components:
     SetupHealthResponse:
       type: object
       properties:
-        setupId:
-          type: string
-        status:
-          type: string
-          enum: [UP, DOWN, DEGRADED]
-        healthy:
-          type: boolean
+        status: { type: string, enum: [UP, DOWN] }
+        healthy: { type: boolean }
+        componentCount: { type: integer, format: int64 }
+        healthyCount: { type: integer, format: int64 }
+        degradedCount: { type: integer, format: int64 }
+        unhealthyCount: { type: integer, format: int64 }
         components:
           type: object
-          additionalProperties:
-            $ref: '#/components/schemas/ComponentHealth'
-        timestamp:
-          type: integer
-          format: int64
-
-    ComponentHealth:
-      type: object
-      properties:
-        name:
-          type: string
-        status:
-          type: string
-          enum: [UP, DOWN, DEGRADED]
-        details:
-          type: object
-          additionalProperties: true
+          additionalProperties: { $ref: '#/components/schemas/ComponentHealthResponse' }
+        timestamp: { type: string, format: date-time }
 
     ComponentHealthListResponse:
-      type: object
-      properties:
-        setupId:
-          type: string
-        components:
-          type: array
-          items:
-            $ref: '#/components/schemas/ComponentHealth'
-        timestamp:
-          type: integer
-          format: int64
+      type: array
+      items: { $ref: '#/components/schemas/ComponentHealthResponse' }
 
     ComponentHealthResponse:
       type: object
       properties:
-        component:
-          $ref: '#/components/schemas/ComponentHealth'
-        timestamp:
-          type: integer
-          format: int64
+        component: { type: string }
+        state: { type: string, enum: [HEALTHY, DEGRADED, UNHEALTHY] }
+        message: { type: string }
+        details: { type: object, additionalProperties: { type: string } }
+        timestamp: { type: string, format: date-time }
 
     BasicHealthResponse:
       type: object
