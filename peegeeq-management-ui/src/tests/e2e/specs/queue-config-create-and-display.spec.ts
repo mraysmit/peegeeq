@@ -86,7 +86,7 @@ test.describe('Queue Config – Create and Display', () => {
 
         const modal = page.locator('.ant-modal')
         await expect(modal.getByRole('spinbutton', { name: /max retries/i })).toHaveValue('3')
-        await expect(modal.getByRole('spinbutton', { name: /visibility timeout/i })).toHaveValue('300')
+        await expect(modal.getByRole('spinbutton', { name: /visibility timeout/i })).toHaveValue('30')
         await expect(modal.getByRole('spinbutton', { name: /batch size/i })).toHaveValue('10')
         await expect(modal.getByRole('spinbutton', { name: /polling interval/i })).toHaveValue('5')
 
@@ -111,8 +111,8 @@ test.describe('Queue Config – Create and Display', () => {
 
         // Setup
         await page.getByTestId('refresh-setups-btn').click()
-        await page.waitForTimeout(500)
         const setupSelect = modal.getByTestId('queue-setup-select')
+        await expect(setupSelect).toBeEnabled()
         await selectAntOption(setupSelect, SETUP_ID)
 
         // Type  (native is already selected — no change needed)
@@ -206,8 +206,8 @@ test.describe('Queue Config – Create and Display', () => {
         expect(cfg.visibilityTimeoutSeconds).toBe(CFG.visibilityTimeoutSeconds)
         expect(cfg.batchSize).toBe(CFG.batchSize)
         expect(cfg.pollingIntervalSeconds).toBe(CFG.pollingIntervalSeconds)
-        expect(typeof cfg.fifoEnabled).toBe('boolean')
-        expect(typeof cfg.deadLetterEnabled).toBe('boolean')
+        expect(cfg.fifoEnabled).toBe(CFG.fifoEnabled)
+        expect(cfg.deadLetterEnabled).toBe(CFG.deadLetterEnabled)
         // deadLetterQueueName was left blank → null or absent
         expect(cfg.deadLetterQueueName == null || cfg.deadLetterQueueName === '').toBe(true)
     })
@@ -216,6 +216,6 @@ test.describe('Queue Config – Create and Display', () => {
 
     test('99 cleanup: delete the test queue', async ({ page }) => {
         const resp = await page.request.delete(`/api/v1/queues/${SETUP_ID}/${queueName}`)
-        expect([200, 204, 404]).toContain(resp.status())
+        expect(resp.status()).toBe(200)
     })
 })
