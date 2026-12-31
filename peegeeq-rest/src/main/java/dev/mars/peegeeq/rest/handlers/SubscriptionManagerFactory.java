@@ -19,17 +19,10 @@ package dev.mars.peegeeq.rest.handlers;
 import dev.mars.peegeeq.api.setup.DatabaseSetupService;
 import dev.mars.peegeeq.api.subscription.SubscriptionService;
 import io.vertx.ext.web.handler.HttpException;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Factory for creating and caching SubscriptionService instances per setup.
- *
- * Each database setup has its own connection manager and therefore needs its own
- * SubscriptionService instance. This factory creates them on-demand and caches them.
+ * Resolves the current subscription service. The database manager owns the service
+ * and its pool for the lifetime of one attached setup.
  *
  * @author Mark Andrew Ray-Smith Cityline Ltd
  * @since 2025-12-05
@@ -37,10 +30,7 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public class SubscriptionManagerFactory {
 
-    private static final Logger logger = LoggerFactory.getLogger(SubscriptionManagerFactory.class);
-
     private final DatabaseSetupService setupService;
-    private final Map<String, SubscriptionService> managers = new ConcurrentHashMap<>();
 
     public SubscriptionManagerFactory(DatabaseSetupService setupService) {
         this.setupService = setupService;
@@ -54,28 +44,10 @@ public class SubscriptionManagerFactory {
      * @throws HttpException 404 if setup not found or not ready
      */
     public SubscriptionService getManager(String setupId) {
-        logger.info("SubscriptionManagerFactory.getManager called with setupId: {}", setupId);
-        return managers.computeIfAbsent(setupId, id -> {
-            logger.info("Creating new SubscriptionService for setup: {}", id);
-            // Get the subscription service from the setup service
-            SubscriptionService subscriptionService = setupService.getSubscriptionServiceForSetup(setupId);
-            if (subscriptionService == null) {
-                logger.warn("Setup not found in cache! setupId={}", setupId);
-                throw new HttpException(404, "Setup not found or not ready: " + setupId);
-            }
-
-            logger.info("Created SubscriptionService for setup: {}", setupId);
-            return subscriptionService;
-        });
-    }
-
-    /**
-     * Removes the cached SubscriptionService for a setup (e.g., when setup is destroyed).
-     */
-    public void removeManager(String setupId) {
-        SubscriptionService removed = managers.remove(setupId);
-        if (removed != null) {
-            logger.info("Removed SubscriptionService for setup: {}", setupId);
+        SubscriptionService service = setupService.getSubscriptionServiceForSetup(setupId);
+        if (service == null) {
+            throw new HttpException(404, "Setup not found or not ready: " + setupId);
         }
+        return service;
     }
 }

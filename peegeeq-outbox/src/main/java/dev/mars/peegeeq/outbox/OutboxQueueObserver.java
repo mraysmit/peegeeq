@@ -43,8 +43,8 @@ import java.util.concurrent.atomic.AtomicLong;
  * <p>Start position is FROM_NOW: the watermark is seeded to {@code MAX(id)} at start, so only
  * messages arriving after subscription are observed (history is {@code browse}).
  *
- * <p>All state (watermark, drain flags) is touched only on the Vert.x context that owns the
- * periodic timer, and a context runs its handlers one at a time, so no locking is needed.
+ * <p>The periodic timer owns the drain flags and watermark. Browser close can arrive on a
+ * different context, so timer registration and cancellation share the same monitor.
  *
  * @param <T> the message payload type
  * @author Mark Andrew Ray-Smith Cityline Ltd
@@ -94,7 +94,7 @@ final class OutboxQueueObserver<T> {
      * periodic poll. The returned Future resolves once the watermark is seeded and the timer is
      * scheduled; a seed-query failure propagates to the caller (never a silent hang).
      */
-    Future<Void> start() {
+    synchronized Future<Void> start() {
         if (active) {
             return Future.succeededFuture();
         }
@@ -102,13 +102,15 @@ final class OutboxQueueObserver<T> {
             return Future.failedFuture(new IllegalStateException(
                     "No Vert.x instance available for outbox tail observer on topic: " + topic));
         }
-        this.shutdown = false;
         return readMaxId().map(seededHighWater -> {
-            // Runs on the seed-query's completion context; the periodic timer is bound to it too,
-            // so every drain runs on this one context and the watermark/flags need no locking.
-            this.highWaterId = seededHighWater;
-            this.active = true;
-            this.pollTimerId = vertx.setPeriodic(DEFAULT_POLL_INTERVAL_MS, id -> drain());
+            synchronized (this) {
+                if (shutdown) {
+                    throw new IllegalStateException("Browser closed during tail startup");
+                }
+                this.highWaterId = seededHighWater;
+                this.pollTimerId = vertx.setPeriodic(DEFAULT_POLL_INTERVAL_MS, id -> drain());
+                this.active = true;
+            }
             logger.info("tail: observing topic {} via {} ms poll (non-destructive), seeded highWater={}",
                     topic, DEFAULT_POLL_INTERVAL_MS, seededHighWater);
             return (Void) null;
@@ -120,7 +122,7 @@ final class OutboxQueueObserver<T> {
     }
 
     /** Stops the tail: cancels the poll timer. Idempotent. No connection to release (uses the pool). */
-    Future<Void> stop() {
+    synchronized Future<Void> stop() {
         this.shutdown = true;
         this.active = false;
         long timer = this.pollTimerId;

@@ -169,6 +169,15 @@ public interface ConsumerGroup<T> {
      * @return true if the group is active, false otherwise
      */
     boolean isActive();
+
+    /**
+     * Returns true when the group has entered its terminal state, even if cleanup failed.
+     * Callers must still observe the result of {@link #close()}. A group that permits a
+     * retry after failed cleanup keeps the default result.
+     */
+    default boolean isClosed() {
+        return false;
+    }
     
     /**
      * Gets statistics for this consumer group.

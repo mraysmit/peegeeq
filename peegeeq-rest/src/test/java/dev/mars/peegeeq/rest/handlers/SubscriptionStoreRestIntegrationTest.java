@@ -470,6 +470,51 @@ public class SubscriptionStoreRestIntegrationTest {
         checkCloseRetry("close_null", testContext);
     }
 
+    @Test
+    @ExpectedErrorLog(logger = "io.vertx.ext.web.handler.LoggerHandler", message = "127.0.0.1 - - [",
+        messageMatch = ExpectedErrorLog.MessageMatch.PREFIX, throwable = ExpectedErrorLog.ThrowablePolicy.NONE)
+    void unreadableCloseStateStillAllowsRetry(VertxTestContext testContext) {
+        checkCloseRetry("close_state_unknown", testContext);
+    }
+
+    @Test
+    @ExpectedErrorLog(logger = "io.vertx.ext.web.handler.LoggerHandler", message = "127.0.0.1 - - [",
+        messageMatch = ExpectedErrorLog.MessageMatch.PREFIX, throwable = ExpectedErrorLog.ThrowablePolicy.NONE)
+    void terminalCloseFailureIsReportedAndReleasesTheName(VertxTestContext testContext) {
+        String path = "/api/v1/queues/" + setupId + "/" + UNDECLARED_STORE_QUEUE + "/consumer-groups";
+        String groupName = "close_terminal";
+        var request = new JsonObject().put("groupName", groupName);
+        webClient.post(TEST_PORT, "localhost", path).sendJsonObject(request)
+            .compose(response -> assertStatus(response, 201))
+            .compose(v -> webClient.delete(TEST_PORT, "localhost", path + "/" + groupName).send())
+            .compose(response -> assertStatus(response, 503))
+            .compose(v -> webClient.get(TEST_PORT, "localhost", path + "/" + groupName).send())
+            .compose(response -> assertStatus(response, 404))
+            .compose(v -> webClient.post(TEST_PORT, "localhost", path).sendJsonObject(request))
+            .compose(response -> assertStatus(response, 201))
+            .onSuccess(v -> testContext.completeNow())
+            .onFailure(testContext::failNow);
+    }
+
+    @Test
+    @ExpectedErrorLog(logger = "io.vertx.ext.web.handler.LoggerHandler", message = "127.0.0.1 - - [",
+        messageMatch = ExpectedErrorLog.MessageMatch.PREFIX, throwable = ExpectedErrorLog.ThrowablePolicy.NONE,
+        minOccurrences = 2, maxOccurrences = 2)
+    void unavailableStatisticsFailBothReads(VertxTestContext testContext) {
+        String path = "/api/v1/queues/" + setupId + "/" + UNDECLARED_STORE_QUEUE + "/consumer-groups";
+        String group = uniqueGroup("unavailable_stats");
+        webClient.post(TEST_PORT, "localhost", path).sendJsonObject(new JsonObject().put("groupName", group))
+            .compose(response -> assertStatus(response, 201))
+            .compose(v -> webClient.get(TEST_PORT, "localhost", path + "/" + group).send())
+            .compose(response -> assertStatus(response, 503))
+            .compose(v -> webClient.get(TEST_PORT, "localhost", path).send())
+            .compose(response -> assertStatus(response, 503))
+            .transform(TestCleanup.cleanup(() -> webClient.delete(TEST_PORT, "localhost", path + "/" + group).send()
+                .compose(response -> assertStatus(response, 200))))
+            .onSuccess(v -> testContext.completeNow())
+            .onFailure(testContext::failNow);
+    }
+
     private void checkCloseRetry(String groupName, VertxTestContext testContext) {
         String path = "/api/v1/queues/" + setupId + "/" + UNDECLARED_STORE_QUEUE + "/consumer-groups";
         webClient.post(TEST_PORT, "localhost", path)
@@ -828,10 +873,24 @@ public class SubscriptionStoreRestIntegrationTest {
         private boolean closeAttempted;
 
         @Override
+        public boolean isClosed() {
+            if (closeAttempted && "close_state_unknown".equals(groupName)) {
+                throw new IllegalStateException("Close state unavailable");
+            }
+            return closeAttempted && "close_terminal".equals(groupName);
+        }
+
+        @Override
         public Future<Void> close() {
+            if ("close_terminal".equals(groupName)) {
+                closeAttempted = true;
+                return Future.failedFuture("Terminal close failure");
+            }
             if (!closeAttempted) {
                 closeAttempted = true;
-                if ("close_failed".equals(groupName)) return Future.failedFuture("Close rejected");
+                if ("close_failed".equals(groupName) || "close_state_unknown".equals(groupName)) {
+                    return Future.failedFuture("Close rejected");
+                }
                 if ("close_thrown".equals(groupName)) throw new IllegalStateException("Close rejected");
                 if ("close_null".equals(groupName)) return null;
             }

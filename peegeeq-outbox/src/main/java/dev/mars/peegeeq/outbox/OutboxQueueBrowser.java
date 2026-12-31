@@ -55,7 +55,8 @@ public class OutboxQueueBrowser<T> implements QueueBrowser<T> {
     private final String schema;
     // Used only by tail() to schedule the poll; null for direct-construction callers (tail unavailable).
     private final Vertx vertx;
-    private volatile boolean closed = false;
+    private final java.util.function.Consumer<QueueBrowser<?>> onClosed;
+    private volatile Future<Void> closeFuture;
     // The live tail observer (one per browser); null until tail() is called, stopped in close().
     private volatile OutboxQueueObserver<T> observer;
 
@@ -69,6 +70,12 @@ public class OutboxQueueBrowser<T> implements QueueBrowser<T> {
 
     public OutboxQueueBrowser(String topic, Class<T> payloadType, Pool pool, ObjectMapper objectMapper,
             String schema, Vertx vertx) {
+        this(topic, payloadType, pool, objectMapper, schema, vertx, null);
+    }
+
+    OutboxQueueBrowser(String topic, Class<T> payloadType, Pool pool, ObjectMapper objectMapper,
+            String schema, Vertx vertx, java.util.function.Consumer<QueueBrowser<?>> onClosed) {
+        this.onClosed = onClosed;
         this.topic = topic;
         this.payloadType = payloadType;
         this.pool = pool;
@@ -80,7 +87,7 @@ public class OutboxQueueBrowser<T> implements QueueBrowser<T> {
 
     @Override
     public Future<List<Message<T>>> browse(int limit, int offset) {
-        if (closed) {
+        if (closeFuture != null) {
             return Future.failedFuture(new IllegalStateException("Browser is closed"));
         }
 
@@ -108,8 +115,8 @@ public class OutboxQueueBrowser<T> implements QueueBrowser<T> {
     }
 
     @Override
-    public Future<Void> tail(MessageHandler<T> onMessage) {
-        if (closed) {
+    public synchronized Future<Void> tail(MessageHandler<T> onMessage) {
+        if (closeFuture != null) {
             return Future.failedFuture(new IllegalStateException("Browser is closed"));
         }
         if (onMessage == null) {
@@ -138,13 +145,22 @@ public class OutboxQueueBrowser<T> implements QueueBrowser<T> {
 
     @Override
     public void close() {
-        closed = true;
-        OutboxQueueObserver<T> obs = this.observer;
-        this.observer = null;
-        if (obs != null) {
-            obs.stop().onFailure(err ->
-                    logger.warn("Failed to stop tail observer for topic {}: {}", topic, err.getMessage()));
+        closeAsync().onFailure(err -> logger.error("Failed to close browser for topic {}", topic, err));
+    }
+
+    synchronized Future<Void> closeAsync() {
+        if (closeFuture != null) {
+            return closeFuture;
         }
-        logger.debug("Closed browser for topic: {}", topic);
+        OutboxQueueObserver<T> current = observer;
+        observer = null;
+        closeFuture = Future.succeededFuture()
+                .compose(v -> current == null ? Future.<Void>succeededFuture() : current.stop())
+                .andThen(result -> {
+                    if (onClosed != null) {
+                        onClosed.accept(this);
+                    }
+                });
+        return closeFuture;
     }
 }

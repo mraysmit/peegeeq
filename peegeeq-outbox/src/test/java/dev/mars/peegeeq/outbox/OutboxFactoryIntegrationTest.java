@@ -18,6 +18,8 @@ package dev.mars.peegeeq.outbox;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.mars.peegeeq.api.database.DatabaseService;
+import dev.mars.peegeeq.api.messaging.QueueBrowser;
+import io.vertx.core.Future;
 import dev.mars.peegeeq.db.PeeGeeQManager;
 import dev.mars.peegeeq.db.config.PeeGeeQConfiguration;
 import dev.mars.peegeeq.db.provider.PgDatabaseService;
@@ -359,7 +361,7 @@ class OutboxFactoryIntegrationTest {
                 .onSuccess(browser -> testContext.verify(() -> {
                     assertNotNull(browser);
                     assertInstanceOf(OutboxQueueBrowser.class, browser);
-                    try { browser.close(); } catch (Exception ignored) { }
+                    browser.close();
                     testContext.completeNow();
                 }))
                 .onFailure(testContext::failNow);
@@ -407,9 +409,8 @@ class OutboxFactoryIntegrationTest {
     @Test
     void testCreateBrowser_AfterClose_FailsFuture(VertxTestContext testContext) throws Exception {
         OutboxFactory factory = new OutboxFactory(databaseService);
-        factory.close();
-
-        factory.<String>createBrowser("test-topic", String.class)
+        factory.close()
+                .compose(v -> factory.<String>createBrowser("test-topic", String.class))
                 .onSuccess(b -> testContext.failNow("Expected failure but got browser: " + b))
                 .onFailure(err -> testContext.verify(() -> {
                     assertInstanceOf(IllegalStateException.class, err);
@@ -426,15 +427,51 @@ class OutboxFactoryIntegrationTest {
                 factory.<String>createBrowser("topic-a", String.class),
                 factory.<String>createBrowser("topic-b", String.class)
         ).onSuccess(cf -> testContext.verify(() -> {
-            Object b1 = cf.resultAt(0);
-            Object b2 = cf.resultAt(1);
+            QueueBrowser<?> b1 = cf.resultAt(0);
+            QueueBrowser<?> b2 = cf.resultAt(1);
             assertNotNull(b1);
             assertNotNull(b2);
             assertNotSame(b1, b2);
-            try { ((AutoCloseable) b1).close(); } catch (Exception ignored) { }
-            try { ((AutoCloseable) b2).close(); } catch (Exception ignored) { }
+            assertEquals(2, factory.trackedBrowserCount());
+            b1.close();
+            b1.close();
+            assertEquals(1, factory.trackedBrowserCount());
+            b2.close();
+            assertEquals(0, factory.trackedBrowserCount());
             testContext.completeNow();
         })).onFailure(testContext::failNow);
+    }
+
+    @Test
+    void factoryClosesOpenBrowser(VertxTestContext testContext) {
+        OutboxFactory factory = new OutboxFactory(databaseService);
+        factory.createBrowser("open-browser", String.class)
+                .compose(browser -> factory.close().compose(v -> browser.browse(1).transform(result -> {
+                    assertInstanceOf(IllegalStateException.class, result.cause());
+                    assertEquals(0, factory.trackedBrowserCount());
+                    return Future.<Void>succeededFuture();
+                })))
+                .onSuccess(v -> testContext.completeNow())
+                .onFailure(testContext::failNow);
+    }
+
+    @Test
+    void closingBrowserDuringSeedPreventsLatePolling(VertxTestContext testContext) {
+        OutboxFactory factory = new OutboxFactory(databaseService);
+        factory.createBrowser("pending-tail", String.class)
+                .compose(browser -> databaseService.getPool().withTransaction(connection ->
+                        connection.query("LOCK TABLE outbox IN ACCESS EXCLUSIVE MODE").execute().map(locked -> {
+                            Future<Void> starting = browser.tail(message -> Future.succeededFuture());
+                            browser.close();
+                            return starting;
+                        })))
+                .compose(starting -> starting.transform(result -> {
+                    assertInstanceOf(IllegalStateException.class, result.cause());
+                    assertEquals(0, factory.trackedBrowserCount());
+                    return Future.<Void>succeededFuture();
+                }))
+                .onSuccess(v -> testContext.completeNow())
+                .onFailure(testContext::failNow);
     }
 
     // ============================================================
@@ -476,9 +513,8 @@ class OutboxFactoryIntegrationTest {
     @Test
     void testIsHealthy_AfterClose_ReturnsFalse(VertxTestContext testContext) throws Exception {
         OutboxFactory factory = new OutboxFactory(databaseService);
-        factory.close();
-
-        factory.isHealthy()
+        factory.close()
+                .compose(v -> factory.isHealthy())
                 .onSuccess(healthy -> testContext.verify(() -> {
                     assertFalse(healthy);
                     testContext.completeNow();
@@ -494,10 +530,8 @@ class OutboxFactoryIntegrationTest {
     void testClose_SuccessfullyClosesFactory(VertxTestContext testContext) throws Exception {
         OutboxFactory factory = new OutboxFactory(databaseService);
 
-        factory.close();
-
-        // Verify factory is closed by checking isHealthy
-        factory.isHealthy()
+        factory.close()
+                .compose(v -> factory.isHealthy())
                 .onSuccess(healthy -> testContext.verify(() -> {
                     assertFalse(healthy);
                     testContext.completeNow();
@@ -509,10 +543,9 @@ class OutboxFactoryIntegrationTest {
     void testClose_IdempotentClose(VertxTestContext testContext) throws Exception {
         OutboxFactory factory = new OutboxFactory(databaseService);
 
-        factory.close();
-        factory.close(); // Second close should not throw
-
-        factory.isHealthy()
+        factory.close()
+                .compose(v -> factory.close())
+                .compose(v -> factory.isHealthy())
                 .onSuccess(healthy -> testContext.verify(() -> {
                     assertFalse(healthy);
                     testContext.completeNow();
@@ -521,36 +554,39 @@ class OutboxFactoryIntegrationTest {
     }
 
     @Test
-    void testClose_AfterClose_CannotCreateProducer() throws Exception {
+    void testClose_AfterClose_CannotCreateProducer(VertxTestContext testContext) {
         OutboxFactory factory = new OutboxFactory(databaseService);
-        factory.close();
-
-        IllegalStateException exception = assertThrows(IllegalStateException.class,
-            () -> factory.createProducer("topic", String.class));
-
-        assertTrue(exception.getMessage().contains("Queue factory is closed"));
+        factory.close()
+                .onSuccess(v -> testContext.verify(() -> {
+                    assertThrows(IllegalStateException.class,
+                            () -> factory.createProducer("topic", String.class));
+                    testContext.completeNow();
+                }))
+                .onFailure(testContext::failNow);
     }
 
     @Test
-    void testClose_AfterClose_CannotCreateConsumer() throws Exception {
+    void testClose_AfterClose_CannotCreateConsumer(VertxTestContext testContext) {
         OutboxFactory factory = new OutboxFactory(databaseService);
-        factory.close();
-
-        IllegalStateException exception = assertThrows(IllegalStateException.class,
-            () -> factory.createConsumer("topic", String.class));
-
-        assertTrue(exception.getMessage().contains("Queue factory is closed"));
+        factory.close()
+                .onSuccess(v -> testContext.verify(() -> {
+                    assertThrows(IllegalStateException.class,
+                            () -> factory.createConsumer("topic", String.class));
+                    testContext.completeNow();
+                }))
+                .onFailure(testContext::failNow);
     }
 
     @Test
-    void testClose_AfterClose_CannotCreateConsumerGroup() throws Exception {
+    void testClose_AfterClose_CannotCreateConsumerGroup(VertxTestContext testContext) {
         OutboxFactory factory = new OutboxFactory(databaseService);
-        factory.close();
-
-        IllegalStateException exception = assertThrows(IllegalStateException.class,
-            () -> factory.createConsumerGroup("group", "topic", String.class));
-
-        assertTrue(exception.getMessage().contains("Queue factory is closed"));
+        factory.close()
+                .onSuccess(v -> testContext.verify(() -> {
+                    assertThrows(IllegalStateException.class,
+                            () -> factory.createConsumerGroup("group", "topic", String.class));
+                    testContext.completeNow();
+                }))
+                .onFailure(testContext::failNow);
     }
 
     @Test
@@ -665,9 +701,8 @@ class OutboxFactoryIntegrationTest {
         factory.createConsumer("topic2", String.class);
         factory.createConsumerGroup("group", "topic3", String.class);
 
-        factory.close();
-
-        factory.isHealthy()
+        factory.close()
+                .compose(v -> factory.isHealthy())
                 .onSuccess(healthy -> testContext.verify(() -> {
                     assertFalse(healthy);
                     testContext.completeNow();

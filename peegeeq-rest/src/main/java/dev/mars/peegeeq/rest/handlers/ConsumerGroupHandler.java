@@ -212,43 +212,43 @@ public class ConsumerGroupHandler {
         JsonArray groups = new JsonArray();
         String queuePrefix = setupId + ":" + queueName + ":";
 
-        consumerGroups.entrySet().stream()
-            .filter(entry -> entry.getKey().startsWith(queuePrefix))
-            .forEach(entry -> {
-                String groupKey = entry.getKey();
-                ConsumerGroup<Object> realGroup = entry.getValue();
+        for (var entry : consumerGroups.entrySet()) {
+            String groupKey = entry.getKey();
+            if (!groupKey.startsWith(queuePrefix)) continue;
+            ConsumerGroup<Object> realGroup = entry.getValue();
 
-                ConsumerGroupStats stats = null;
-                try {
-                    stats = realGroup.getStats();
-                } catch (Exception e) {
-                    logger.debug("Could not get stats for consumer group {}: {}", groupKey, e.getMessage());
-                }
+            ConsumerGroupStats stats;
+            try {
+                stats = realGroup.getStats();
+            } catch (RuntimeException failure) {
+                reportStatsFailure(ctx, groupKey, failure);
+                return;
+            }
 
-                JsonObject groupInfo = new JsonObject()
-                    .put("groupName", realGroup.getGroupName())
-                    .put("groupId", groupKey)
-                    .put("setupId", setupId)
-                    .put("queueName", queueName)
-                    .put("topic", realGroup.getTopic())
-                    .put("memberCount", realGroup.getActiveConsumerCount())
-                    .put("consumerIds", new JsonArray(realGroup.getConsumerIds().stream().toList()))
-                    .put("isActive", realGroup.isActive())
-                    .put("maxMembers", realGroup.getMaxMembers())
-                    .put("loadBalancingStrategy", realGroup.getLoadBalancingStrategy().name())
-                    .put("sessionTimeout", realGroup.getSessionTimeout())
-                    .put("createdAt", stats != null && stats.getCreatedAt() != null ? stats.getCreatedAt().toEpochMilli() : 0L)
-                    .put("lastActivity", stats != null && stats.getLastActiveAt() != null ? stats.getLastActiveAt().toEpochMilli() : 0L);
+            JsonObject groupInfo = new JsonObject()
+                .put("groupName", realGroup.getGroupName())
+                .put("groupId", groupKey)
+                .put("setupId", setupId)
+                .put("queueName", queueName)
+                .put("topic", realGroup.getTopic())
+                .put("memberCount", realGroup.getActiveConsumerCount())
+                .put("consumerIds", new JsonArray(realGroup.getConsumerIds().stream().toList()))
+                .put("isActive", realGroup.isActive())
+                .put("maxMembers", realGroup.getMaxMembers())
+                .put("loadBalancingStrategy", realGroup.getLoadBalancingStrategy().name())
+                .put("sessionTimeout", realGroup.getSessionTimeout())
+                .put("createdAt", stats != null && stats.getCreatedAt() != null ? stats.getCreatedAt().toEpochMilli() : 0L)
+                .put("lastActivity", stats != null && stats.getLastActiveAt() != null ? stats.getLastActiveAt().toEpochMilli() : 0L);
 
-                if (stats != null) {
-                    groupInfo.put("stats", new JsonObject()
-                        .put("messagesProcessed", stats.getTotalMessagesProcessed())
-                        .put("messagesFiltered", stats.getTotalMessagesFiltered())
-                        .put("messagesFailed", stats.getTotalMessagesFailed()));
-                }
+            if (stats != null) {
+                groupInfo.put("stats", new JsonObject()
+                    .put("messagesProcessed", stats.getTotalMessagesProcessed())
+                    .put("messagesFiltered", stats.getTotalMessagesFiltered())
+                    .put("messagesFailed", stats.getTotalMessagesFailed()));
+            }
 
-                groups.add(groupInfo);
-            });
+            groups.add(groupInfo);
+        }
 
         JsonObject response = new JsonObject()
             .put("message", "Consumer groups retrieved successfully")
@@ -296,11 +296,12 @@ public class ConsumerGroupHandler {
             members.add(memberInfo);
         }
 
-        ConsumerGroupStats stats = null;
+        ConsumerGroupStats stats;
         try {
             stats = realGroup.getStats();
-        } catch (Exception e) {
-            logger.debug("Could not get stats for consumer group {}: {}", groupKey, e.getMessage());
+        } catch (RuntimeException failure) {
+            reportStatsFailure(ctx, groupKey, failure);
+            return;
         }
 
         JsonObject response = new JsonObject()
@@ -516,9 +517,25 @@ public class ConsumerGroupHandler {
         }
         Future.succeededFuture()
             .compose(v -> Objects.requireNonNull(realGroup.close(), "Missing group close future"))
-            .onSuccess(v -> {
-                consumerGroups.remove(groupKey, realGroup);
+            .transform(closed -> {
+                // A terminal group cannot run cleanup again. Preserve the failed response even
+                // when a new group can now be created under the same name.
+                try {
+                    if (closed.succeeded() || realGroup.isClosed()) {
+                        consumerGroups.remove(groupKey, realGroup);
+                    }
+                } catch (RuntimeException stateFailure) {
+                    logger.warn("Could not check the close state of {}", groupKey, stateFailure);
+                    if (closed.succeeded()) return Future.<Void>failedFuture(stateFailure);
+                    if (closed.cause() != stateFailure) closed.cause().addSuppressed(stateFailure);
+                }
+                return closed.succeeded() ? Future.<Void>succeededFuture() : Future.<Void>failedFuture(closed.cause());
+            })
+            .eventually(() -> {
                 closingGroups.remove(groupKey);
+                return Future.succeededFuture();
+            })
+            .onSuccess(v -> {
                 logger.info("Consumer group {} closed successfully", groupName);
                 JsonObject response = new JsonObject()
                     .put("message", "Consumer group deleted successfully")
@@ -532,7 +549,6 @@ public class ConsumerGroupHandler {
                 logger.info("Consumer group deleted: {}", groupName);
             })
             .onFailure(err -> {
-                closingGroups.remove(groupKey);
                 logger.warn("Failed to close consumer group {}", groupName, err);
                 sendError(ctx, 503, "Failed to close consumer group");
             });
@@ -547,6 +563,11 @@ public class ConsumerGroupHandler {
     
     private static void reportWriteFailure(Throwable failure) {
         logger.warn("Failed to send consumer group response", failure);
+    }
+
+    private void reportStatsFailure(RoutingContext ctx, String key, Throwable failure) {
+        logger.warn("Could not get statistics for consumer group {}", key, failure);
+        sendError(ctx, 503, "Consumer group statistics unavailable");
     }
 
     /**
@@ -578,14 +599,10 @@ public class ConsumerGroupHandler {
         long totalMessagesFailed = 0;
 
         for (ConsumerGroup<Object> group : consumerGroups.values()) {
-            try {
-                ConsumerGroupStats stats = group.getStats();
-                if (stats != null) {
-                    totalMessagesProcessed += stats.getTotalMessagesProcessed();
-                    totalMessagesFailed += stats.getTotalMessagesFailed();
-                }
-            } catch (Exception e) {
-                logger.debug("Could not get stats for consumer group: {}", e.getMessage());
+            ConsumerGroupStats stats = group.getStats();
+            if (stats != null) {
+                totalMessagesProcessed += stats.getTotalMessagesProcessed();
+                totalMessagesFailed += stats.getTotalMessagesFailed();
             }
         }
 

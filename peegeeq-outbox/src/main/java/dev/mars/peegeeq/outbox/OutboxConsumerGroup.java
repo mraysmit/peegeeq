@@ -93,6 +93,7 @@ public class OutboxConsumerGroup<T> implements dev.mars.peegeeq.api.messaging.Co
     private volatile MessageConsumer<T> underlyingConsumer;
     private volatile boolean startedWithSubscription;
     private Future<Void> closeFuture;
+    private Future<Void> stopFuture;
 
     // Partitioned consumption (OFFSET_WATERMARK mode) mirrors PgNativeConsumerGroup
     private final PgConnectionManager connectionManager;
@@ -264,7 +265,7 @@ public class OutboxConsumerGroup<T> implements dev.mars.peegeeq.api.messaging.Co
     // -- Package-private accessors for testing and member construction --
 
     State getState() {
-        return state.get();
+        return state.getAcquire();
     }
 
     Vertx getVertx() {
@@ -292,7 +293,7 @@ public class OutboxConsumerGroup<T> implements dev.mars.peegeeq.api.messaging.Co
         Objects.requireNonNull(consumerId, "consumerId");
         Objects.requireNonNull(handler, "handler");
 
-        State current = state.get();
+        State current = state.getAcquire();
         if (current == State.CLOSED) {
             throw new IllegalStateException("Consumer group is closed");
         }
@@ -307,7 +308,7 @@ public class OutboxConsumerGroup<T> implements dev.mars.peegeeq.api.messaging.Co
         }
         
         // If the group is already active, start the new member
-        if (state.get() == State.ACTIVE) {
+        if (state.getAcquire() == State.ACTIVE) {
             member.start();
         }
         
@@ -340,9 +341,9 @@ public class OutboxConsumerGroup<T> implements dev.mars.peegeeq.api.messaging.Co
     }
     
     @Override
-    public Future<Void> start() {
+    public synchronized Future<Void> start() {
         if (!state.compareAndSet(State.NEW, State.STARTING)) {
-            State current = state.get();
+            State current = state.getAcquire();
             if (current == State.CLOSED) {
                 return Future.failedFuture(new IllegalStateException("Consumer group is closed"));
             }
@@ -354,40 +355,7 @@ public class OutboxConsumerGroup<T> implements dev.mars.peegeeq.api.messaging.Co
         }
 
         logger.info("Starting outbox consumer group '{}' for topic '{}'", groupName, topic);
-
-        // Create the underlying consumer that will receive all messages
-        OutboxConsumer<T> outboxConsumer;
-        try {
-            if (clientFactory != null) {
-                outboxConsumer = new OutboxConsumer<>(clientFactory, objectMapper, topic, payloadType, metrics, configuration, clientId);
-            } else if (databaseService != null) {
-                outboxConsumer = new OutboxConsumer<>(databaseService, objectMapper, topic, payloadType, metrics, configuration, clientId);
-            } else {
-                state.set(State.NEW);
-                return Future.failedFuture(new IllegalStateException("Both clientFactory and databaseService are null"));
-            }
-        } catch (Exception e) {
-            state.set(State.NEW);
-            return Future.failedFuture(e);
-        }
-        underlyingConsumer = outboxConsumer;
-
-        // Set the consumer group name for tracking
-        outboxConsumer.setConsumerGroupName(groupName);
-
-        // Subscribe to messages and distribute them to group members
-        return underlyingConsumer.subscribe(this::distributeMessage)
-                .onSuccess(v -> {
-                    // Start all existing members
-                    members.values().forEach(OutboxConsumerGroupMember::start);
-                    state.set(State.ACTIVE);
-                    logger.info("Outbox consumer group '{}' started with {} members", groupName, members.size());
-                })
-                .onFailure(err -> {
-                    state.set(State.NEW);
-                    logger.error("Failed to subscribe consumer group '{}' for topic '{}': {}",
-                            groupName, topic, err.getMessage(), err);
-                });
+        return startInternal(false);
     }
     
     @Override
@@ -397,7 +365,7 @@ public class OutboxConsumerGroup<T> implements dev.mars.peegeeq.api.messaging.Co
         }
 
         if (!state.compareAndSet(State.NEW, State.STARTING)) {
-            State current = state.get();
+            State current = state.getAcquire();
             if (current == State.ACTIVE || current == State.STARTING) {
                 return Future.failedFuture(
                         new IllegalStateException("Consumer group is already active or starting"));
@@ -511,19 +479,25 @@ public class OutboxConsumerGroup<T> implements dev.mars.peegeeq.api.messaging.Co
      * Internal start logic assumes state is already STARTING.
      * Transitions to ACTIVE on success.
      */
-    private Future<Void> startInternal(boolean enforceSubscriptionBounds) {
+    private synchronized Future<Void> startInternal(boolean enforceSubscriptionBounds) {
+        if (isClosed()) {
+            return Future.failedFuture(new IllegalStateException("Consumer group closed during startup"));
+        }
         MessageConsumer<T> consumer;
         try {
-            consumer = referenceCountingConsumerFactory.apply(enforceSubscriptionBounds);
+            consumer = Objects.requireNonNull(referenceCountingConsumerFactory.apply(enforceSubscriptionBounds),
+                    "Missing outbox consumer");
         } catch (Exception error) {
             state.compareAndSet(State.STARTING, State.NEW);
+            logger.warn("Failed to create consumer for outbox group '{}'", groupName, error);
             return Future.failedFuture(error);
         }
         underlyingConsumer = consumer;
 
         Future<Void> subscription;
         try {
-            subscription = consumer.subscribe(this::distributeMessage);
+            subscription = Objects.requireNonNull(consumer.subscribe(this::distributeMessage),
+                    "Missing subscription future");
         } catch (Exception error) {
             subscription = Future.failedFuture(error);
         }
@@ -538,8 +512,14 @@ public class OutboxConsumerGroup<T> implements dev.mars.peegeeq.api.messaging.Co
                     logger.info("Outbox consumer group '{}' started with {} members", groupName, members.size());
                     return Future.<Void>succeededFuture();
                 })
-                .onFailure(err -> logger.error("Failed to subscribe consumer group '{}' for topic '{}': {}",
-                        groupName, topic, err.getMessage(), err))
+                .onFailure(err -> {
+                    if (isClosed()) {
+                        logger.debug("Subscription ended during close for outbox group '{}'", groupName, err);
+                    } else {
+                        logger.error("Failed to subscribe consumer group '{}' for topic '{}': {}",
+                                groupName, topic, err.getMessage(), err);
+                    }
+                })
                 .transform(result -> {
                     if (result.succeeded()) {
                         return Future.<Void>succeededFuture();
@@ -562,28 +542,12 @@ public class OutboxConsumerGroup<T> implements dev.mars.peegeeq.api.messaging.Co
                 });
     }
 
-    private Future<Void> closeFailedStartupConsumer(MessageConsumer<T> consumer) {
+    private synchronized Future<Void> closeFailedStartupConsumer(MessageConsumer<T> consumer) {
         if (underlyingConsumer != consumer) {
             return Future.succeededFuture();
         }
-        underlyingConsumer = null;
-
-        try {
-            consumer.unsubscribe();
-        } catch (Exception error) {
-            return Future.failedFuture(error);
-        }
-
-        if (consumer instanceof OutboxConsumer<?> outboxConsumer) {
-            return outboxConsumer.closeAsync();
-        }
-
-        try {
-            consumer.close();
-            return Future.succeededFuture();
-        } catch (Exception error) {
-            return Future.failedFuture(error);
-        }
+        return closeUnderlyingConsumerAsync("Error closing outbox consumer for group '{}' after startup failure: {}",
+                groupName);
     }
 
     private MessageConsumer<T> createReferenceCountingConsumer(boolean enforceSubscriptionBounds) {
@@ -603,18 +567,25 @@ public class OutboxConsumerGroup<T> implements dev.mars.peegeeq.api.messaging.Co
     }
     
     @Override
-    public Future<Void> stop() {
+    public synchronized Future<Void> stop() {
+        if (state.getAcquire() == State.STOPPING && stopFuture != null) {
+            return stopFuture;
+        }
         if (!state.compareAndSet(State.ACTIVE, State.STOPPING)) {
             // Not active nothing to stop
             return Future.succeededFuture();
         }
-        return stopInternal()
+        stopFuture = stopInternal()
                 .onFailure(err -> logger.warn("Error stopping outbox consumer group '{}': {}",
                         groupName, err.getMessage()));
+        return stopFuture;
     }
 
     @Override
-    public Future<Void> stopGracefully() {
+    public synchronized Future<Void> stopGracefully() {
+        if (state.getAcquire() == State.STOPPING && stopFuture != null) {
+            return stopFuture;
+        }
         if (!state.compareAndSet(State.ACTIVE, State.STOPPING)) {
             // Not active nothing to stop
             return Future.succeededFuture();
@@ -623,15 +594,17 @@ public class OutboxConsumerGroup<T> implements dev.mars.peegeeq.api.messaging.Co
         if (startedWithSubscription && databaseService != null) {
             logger.info("Gracefully stopping outbox consumer group '{}': stopping subscription for topic '{}'",
                     groupName, topic);
-            return databaseService.getSubscriptionService()
+            stopFuture = databaseService.getSubscriptionService()
                     .stopGroup(topic, groupName)
                     .onFailure(err ->
                         logger.warn("Failed to stop subscription for group '{}' on topic '{}': {}",
                                 groupName, topic, err.getMessage()))
                     .compose(v -> stopInternal(), this::stopAfterSubscriptionStopFailure);
+            return stopFuture;
         }
 
-        return stopInternal();
+        stopFuture = stopInternal();
+        return stopFuture;
     }
 
     private Future<Void> stopAfterSubscriptionStopFailure(Throwable subscriptionStopFailure) {
@@ -666,12 +639,12 @@ public class OutboxConsumerGroup<T> implements dev.mars.peegeeq.api.messaging.Co
                 .transform(consumerClosed -> stopPartitionedEngineAsync()
                         .transform(engineStopped -> firstFailure(consumerClosed, engineStopped)))
                 .eventually(() -> {
-                    state.set(State.NEW);
+                    state.compareAndSet(State.STOPPING, State.NEW);
                     logger.info("Outbox consumer group '{}' stopped", groupName);
                     return Future.succeededFuture();
                 });
         } catch (Exception e) {
-            state.set(State.NEW);
+            state.compareAndSet(State.STOPPING, State.NEW);
             return Future.failedFuture(e);
         }
     }
@@ -683,21 +656,9 @@ public class OutboxConsumerGroup<T> implements dev.mars.peegeeq.api.messaging.Co
         }
         underlyingConsumer = null;
 
-        consumer.unsubscribe();
-
-        if (consumer instanceof OutboxConsumer<?> outboxConsumer) {
-            return outboxConsumer.closeAsync()
-                    .onFailure(err -> logger.error(logMessage, logGroupName, err.getMessage(), err));
-        }
-
-        try {
-            consumer.close();
-        } catch (Exception err) {
-            logger.error(logMessage, logGroupName, err.getMessage(), err);
-            return Future.failedFuture(err);
-        }
-
-        return Future.succeededFuture();
+        return Future.succeededFuture()
+                .compose(v -> Objects.requireNonNull(consumer.closeAsync(), "Missing consumer close future"))
+                .onFailure(err -> logger.error(logMessage, logGroupName, err.getMessage(), err));
     }
 
     /**
@@ -732,7 +693,12 @@ public class OutboxConsumerGroup<T> implements dev.mars.peegeeq.api.messaging.Co
     
     @Override
     public boolean isActive() {
-        return state.get() == State.ACTIVE;
+        return state.getAcquire() == State.ACTIVE;
+    }
+
+    @Override
+    public boolean isClosed() {
+        return state.getAcquire() == State.CLOSED;
     }
     
     @Override
@@ -765,7 +731,7 @@ public class OutboxConsumerGroup<T> implements dev.mars.peegeeq.api.messaging.Co
         
         return new ConsumerGroupStats(
             groupName, topic, getActiveConsumerCount(), members.size(),
-            totalProcessed, totalFailed, totalMessagesFiltered.get(),
+            totalProcessed, totalFailed, totalMessagesFiltered.getAcquire(),
             avgProcessingTime, messagesPerSecond, createdAt, lastActiveAt, memberStats
         );
     }
@@ -774,7 +740,7 @@ public class OutboxConsumerGroup<T> implements dev.mars.peegeeq.api.messaging.Co
     public ConsumerGroupMember<T> setMessageHandler(MessageHandler<T> handler) {
         Objects.requireNonNull(handler, "handler");
         
-        State current = state.get();
+        State current = state.getAcquire();
         if (current == State.CLOSED) {
             throw new IllegalStateException("Consumer group is closed");
         }
@@ -795,7 +761,7 @@ public class OutboxConsumerGroup<T> implements dev.mars.peegeeq.api.messaging.Co
         }
 
         // If the group is already active, start the new member
-        if (state.get() == State.ACTIVE) {
+        if (state.getAcquire() == State.ACTIVE) {
             member.start();
         }
         
@@ -826,9 +792,9 @@ public class OutboxConsumerGroup<T> implements dev.mars.peegeeq.api.messaging.Co
 
         Future<Void> consumerClose = Future.succeededFuture();
 
-        // If we were active, stop first
-        if (prev == State.ACTIVE || prev == State.STARTING || prev == State.STOPPING) {
-            // Stop the underlying consumer directly (no state transition since we're going to CLOSED)
+        if (prev == State.STOPPING && stopFuture != null) {
+            consumerClose = stopFuture;
+        } else if (prev == State.ACTIVE || prev == State.STARTING) {
             members.values().forEach(OutboxConsumerGroupMember::stop);
             consumerClose = closeUnderlyingConsumerAsync(
                     "Error closing outbox consumer during close for group '{}': {}", groupName);

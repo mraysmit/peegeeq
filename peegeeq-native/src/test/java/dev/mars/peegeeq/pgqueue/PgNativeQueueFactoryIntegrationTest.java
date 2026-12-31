@@ -128,7 +128,7 @@ class PgNativeQueueFactoryIntegrationTest {
                 .onSuccess(browser -> testContext.verify(() -> {
                     assertNotNull(browser);
                     assertInstanceOf(PgNativeQueueBrowser.class, browser);
-                    try { browser.close(); } catch (Exception e) { logger.warn("Browser close failed: {}", e.getMessage(), e); }
+                    browser.close();
                     testContext.completeNow();
                 }))
                 .onFailure(testContext::failNow);
@@ -161,7 +161,7 @@ class PgNativeQueueFactoryIntegrationTest {
         factory.<String>createBrowser("native-empty-topic", String.class)
                 .compose(browser -> browser.browse(10, 0)
                         .transform(TestCleanup.cleanup(() -> {
-                            try { browser.close(); } catch (Exception e) { logger.warn("Browser close failed: {}", e.getMessage(), e); }
+                            browser.close();
                             return Future.succeededFuture();
                         })))
                 .onSuccess(messages -> testContext.verify(() -> {
@@ -182,9 +182,25 @@ class PgNativeQueueFactoryIntegrationTest {
             assertNotNull(b1);
             assertNotNull(b2);
             assertNotSame(b1, b2);
-            try { b1.close(); } catch (Exception e) { logger.warn("Browser close failed: {}", e.getMessage(), e); }
-            try { b2.close(); } catch (Exception e) { logger.warn("Browser close failed: {}", e.getMessage(), e); }
+            assertEquals(2, factory.trackedBrowserCount());
+            b1.close();
+            b1.close();
+            assertEquals(1, factory.trackedBrowserCount());
+            b2.close();
+            assertEquals(0, factory.trackedBrowserCount());
             testContext.completeNow();
         })).onFailure(testContext::failNow);
+    }
+
+    @Test
+    void factoryClosesOpenBrowser(VertxTestContext testContext) {
+        factory.createBrowser("open-browser", String.class)
+                .compose(browser -> factory.close().compose(v -> browser.browse(1).transform(result -> {
+                    assertInstanceOf(IllegalStateException.class, result.cause());
+                    assertEquals(0, factory.trackedBrowserCount());
+                    return Future.<Void>succeededFuture();
+                })))
+                .onSuccess(v -> testContext.completeNow())
+                .onFailure(testContext::failNow);
     }
 }

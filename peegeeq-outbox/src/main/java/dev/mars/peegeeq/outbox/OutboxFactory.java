@@ -332,12 +332,15 @@ public class OutboxFactory implements QueueFactory {
             String schema = configuration.getDatabaseConfig().getSchema();
             // Pass Vertx so the browser's tail() (live non-destructive poll-observe) can schedule
             // its periodic poll — same Vertx source OutboxConsumer uses.
-            OutboxQueueBrowser<T> browser = new OutboxQueueBrowser<>(
-                    topic, payloadType, pool, objectMapper, schema, databaseService.getVertx());
             synchronized (this) {
+                // The factory can close while the pool request is pending.
+                checkNotClosed();
+                OutboxQueueBrowser<T> browser = new OutboxQueueBrowser<>(
+                        topic, payloadType, pool, objectMapper, schema, databaseService.getVertx(),
+                        createdResources::remove);
                 createdResources.add(browser);
+                return io.vertx.core.Future.succeededFuture(browser);
             }
-            return io.vertx.core.Future.succeededFuture(browser);
         });
     }
 
@@ -353,7 +356,7 @@ public class OutboxFactory implements QueueFactory {
 
     @Override
     public io.vertx.core.Future<Boolean> isHealthy() {
-        if (closed.get()) {
+        if (closed.getAcquire()) {
             return io.vertx.core.Future.succeededFuture(false);
         }
 
@@ -374,7 +377,7 @@ public class OutboxFactory implements QueueFactory {
 
     @Override
     public io.vertx.core.Future<QueueStats> getStats(String topic) {
-        if (closed.get()) {
+        if (closed.getAcquire()) {
             return io.vertx.core.Future.failedFuture(new IllegalStateException("Factory is closed"));
         }
         logger.debug("Getting stats async for topic: {}", topic);
@@ -453,7 +456,7 @@ public class OutboxFactory implements QueueFactory {
 
     @Override
     public io.vertx.core.Future<Long> countMessages(String topic) {
-        if (closed.get()) {
+        if (closed.getAcquire()) {
             return io.vertx.core.Future.failedFuture(new IllegalStateException("Factory is closed"));
         }
 
@@ -474,7 +477,7 @@ public class OutboxFactory implements QueueFactory {
 
     @Override
     public io.vertx.core.Future<Integer> purgeMessages(String topic) {
-        if (closed.get()) {
+        if (closed.getAcquire()) {
             return io.vertx.core.Future.failedFuture(new IllegalStateException("Factory is closed"));
         }
 
@@ -503,8 +506,7 @@ public class OutboxFactory implements QueueFactory {
     }
 
     /**
-     * Closes all tracked resources asynchronously. Consumers and consumer groups
-     * use their async close path; producers and browsers use sync close (lightweight).
+     * Awaits shutdown of all tracked consumers, consumer groups and browsers.
      * Idempotent safe to call from both the close hook and explicit close().
      */
     private synchronized io.vertx.core.Future<Void> closeTrackedResourcesAsync() {
@@ -525,6 +527,9 @@ public class OutboxFactory implements QueueFactory {
             if (resource instanceof OutboxConsumer<?> consumer) {
                 asyncCloses.add(consumer.closeAsync()
                         .onFailure(e -> logger.error("Error closing outbox consumer", e)));
+            } else if (resource instanceof OutboxQueueBrowser<?> browser) {
+                asyncCloses.add(browser.closeAsync()
+                        .onFailure(e -> logger.error("Error closing outbox browser", e)));
             } else {
                 try {
                     resource.close();
@@ -572,9 +577,13 @@ public class OutboxFactory implements QueueFactory {
     }
 
     private void checkNotClosed() {
-        if (closed.get()) {
+        if (closed.getAcquire()) {
             throw new IllegalStateException("Queue factory is closed");
         }
+    }
+
+    long trackedBrowserCount() {
+        return createdResources.stream().filter(OutboxQueueBrowser.class::isInstance).count();
     }
 
     /**

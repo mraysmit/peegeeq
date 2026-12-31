@@ -250,7 +250,7 @@ public class PgNativeQueueFactory implements dev.mars.peegeeq.api.messaging.Queu
     }
 
     @Override
-    public <T> Future<dev.mars.peegeeq.api.messaging.QueueBrowser<T>> createBrowser(String topic, Class<T> payloadType) {
+    public synchronized <T> Future<dev.mars.peegeeq.api.messaging.QueueBrowser<T>> createBrowser(String topic, Class<T> payloadType) {
         try {
             checkNotClosed();
             TopicNameValidator.validate(topic);
@@ -268,7 +268,8 @@ public class PgNativeQueueFactory implements dev.mars.peegeeq.api.messaging.Queu
         }
 
         String schema = configuration.getDatabaseConfig().getSchema();
-        return Future.succeededFuture(registerResource(new PgNativeQueueBrowser<>(topic, payloadType, pool, objectMapper, schema, poolAdapter)));
+        return Future.succeededFuture(registerResource(new PgNativeQueueBrowser<>(
+                topic, payloadType, pool, objectMapper, schema, poolAdapter, managedResources::remove)));
     }
 
     @Override
@@ -435,6 +436,10 @@ public class PgNativeQueueFactory implements dev.mars.peegeeq.api.messaging.Queu
         return resource;
     }
 
+    long trackedBrowserCount() {
+        return managedResources.stream().filter(PgNativeQueueBrowser.class::isInstance).count();
+    }
+
     private <T> ConsumerGroup<T> registerConsumerGroup(ConsumerGroup<T> group) {
         managedConsumerGroups.add(group);
         return group;
@@ -490,6 +495,8 @@ public class PgNativeQueueFactory implements dev.mars.peegeeq.api.messaging.Queu
                 Future<Void> resourceClose;
                 if (resource instanceof PgNativeQueueConsumer<?> nativeConsumer) {
                     resourceClose = nativeConsumer.closeAsync();
+                } else if (resource instanceof PgNativeQueueBrowser<?> browser) {
+                    resourceClose = browser.closeAsync();
                 } else {
                     resource.close();
                     resourceClose = Future.succeededFuture();

@@ -644,6 +644,11 @@ public class PgNativeConsumerGroup<T> implements dev.mars.peegeeq.api.messaging.
     public boolean isActive() {
         return state.getAcquire() == State.ACTIVE;
     }
+
+    @Override
+    public boolean isClosed() {
+        return state.getAcquire() == State.CLOSED;
+    }
     
     @Override
     public ConsumerGroupStats getStats() {

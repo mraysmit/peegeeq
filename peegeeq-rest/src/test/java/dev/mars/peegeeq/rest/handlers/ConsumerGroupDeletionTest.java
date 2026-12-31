@@ -14,6 +14,7 @@ import dev.mars.peegeeq.test.logging.ExpectedErrorLog;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.ext.web.client.WebClient;
+import io.vertx.ext.web.handler.HttpException;
 import io.vertx.junit5.VertxExtension;
 import io.vertx.junit5.VertxTestContext;
 import org.junit.jupiter.api.*;
@@ -65,6 +66,21 @@ class ConsumerGroupDeletionTest {
         messageMatch = ExpectedErrorLog.MessageMatch.PREFIX, throwable = ExpectedErrorLog.ThrowablePolicy.NONE)
     void failureReturnsUnavailable(String mode, VertxTestContext testContext) {
         checkDelete(mode, 503, testContext);
+    }
+
+    @Test
+    void subscriptionLookupFollowsTheCurrentSetupLifetime() {
+        var original = new FailingSubscriptionService();
+        var replacement = new FailingSubscriptionService();
+        var setup = ControllableSetupService.defaults().withSubscriptionServiceForSetup(id -> original);
+        var factory = new SubscriptionManagerFactory(setup);
+        assertSame(original, factory.getManager("orders"));
+        setup.withSubscriptionServiceForSetup(id -> null);
+        assertEquals(404, assertThrows(HttpException.class, () -> factory.getManager("orders")).getStatusCode());
+        setup.withSubscriptionServiceForSetup(id -> { throw new IllegalStateException("Unavailable"); });
+        assertThrows(IllegalStateException.class, () -> factory.getManager("orders"));
+        setup.withSubscriptionServiceForSetup(id -> replacement);
+        assertSame(replacement, factory.getManager("orders"));
     }
 
     @Test
