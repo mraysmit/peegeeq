@@ -9,9 +9,6 @@ import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.junit5.VertxExtension;
 import io.vertx.junit5.VertxTestContext;
-import io.vertx.pgclient.PgBuilder;
-import io.vertx.pgclient.PgConnectOptions;
-import io.vertx.sqlclient.Pool;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
@@ -32,7 +29,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @Execution(ExecutionMode.SAME_THREAD)
 class ConsumerGroupRetryJobShutdownCoreTest {
 
-    private Pool noOpPool;
     private ControlledRetryService retryService;
     private ConsumerGroupRetryJob job;
     private Vertx vertx;
@@ -40,20 +36,9 @@ class ConsumerGroupRetryJobShutdownCoreTest {
     @BeforeEach
     void setUp(Vertx vertx) {
         this.vertx = vertx;
-        PgConnectOptions noOpOptions = new PgConnectOptions()
-                .setHost("127.0.0.1")
-                .setPort(1)
-                .setDatabase("unused")
-                .setUser("unused")
-            .setPassword("unused");
-
-        noOpPool = PgBuilder.pool()
-                .using(vertx)
-                .connectingTo(noOpOptions)
-                .build();
-
         PgConnectionManager connectionManager = new PgConnectionManager(vertx);
-        DeadLetterQueueManager dlqManager = new DeadLetterQueueManager(noOpPool, new ObjectMapper());
+        DeadLetterQueueManager dlqManager = new DeadLetterQueueManager(
+                connectionManager, "test-retry-job-shutdown", new ObjectMapper());
 
         retryService = new ControlledRetryService(connectionManager, dlqManager);
         job = new ConsumerGroupRetryJob(vertx, retryService, 60_000L);
@@ -63,10 +48,7 @@ class ConsumerGroupRetryJobShutdownCoreTest {
     void tearDown(VertxTestContext testContext) {
         Future<Void> chain = Future.succeededFuture();
         if (job != null) {
-            chain = chain.compose(v -> job.stop().transform(ar -> Future.succeededFuture()));
-        }
-        if (noOpPool != null) {
-            chain = chain.compose(v -> noOpPool.close().transform(ar -> Future.succeededFuture()));
+            chain = job.stop();
         }
 
         chain.onSuccess(v -> testContext.completeNow())
@@ -172,7 +154,7 @@ class ConsumerGroupRetryJobShutdownCoreTest {
         }
 
         int invocationCount() {
-            return invocationCount.get();
+            return invocationCount.getAcquire();
         }
 
         @Override

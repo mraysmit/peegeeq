@@ -133,11 +133,24 @@ class PgRejoinIntegrationTest {
     // ---------------------------------------------------------------- re-join end to end
 
     @Test void rewindConfiguresStreamingBeforeStandbyStartup(VertxTestContext context) {
+        checkStreamingBeforeStartup(false, context);
+    }
+
+    @Test void rebuildConfiguresStreamingBeforeStandbyStartup(VertxTestContext context) {
+        checkStreamingBeforeStartup(true, context);
+    }
+
+    private void checkStreamingBeforeStartup(boolean rebuild, VertxTestContext context) {
         var source = endpoint(NEW_WRITER, WRITER);
         var control = NODES.control(runner, WRITER);
         checked(NODES.node(WRITER).sql(runner, "alter system set work_mem = '7777'"))
+            .compose(ignored -> checked(NODES.node(WRITER).sql(runner,
+                "alter system set primary_conninfo = 'host=obsolete'")))
+            .compose(ignored -> checked(NODES.node(WRITER).sql(runner,
+                "alter system set primary_slot_name = 'obsolete'")))
             .compose(ignored -> diverge())
-            .compose(ignored -> control.rewind(source, WRITER, BUDGET))
+            .compose(ignored -> rebuild ? control.rebuild(source, WRITER, BUDGET)
+                : control.rewind(source, WRITER, BUDGET))
             .compose(ignored -> settingBeforeStart("primary_conninfo", source.connectionInfo(WRITER)))
             .compose(ignored -> settingBeforeStart("primary_slot_name", PgNodeConfig.slotName(WRITER)))
             .compose(ignored -> settingBeforeStart("work_mem", "7777"))
@@ -159,8 +172,20 @@ class PgRejoinIntegrationTest {
     @ParameterizedTest
     @ValueSource(strings = {"throw", "reject", "nullFuture", "nullResult", "exit"})
     void failedRecoverySettingsKeepTheNodeStopped(String mode, VertxTestContext context) {
+        checkFailedRecoverySettings(mode, false, context);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"throw", "reject", "nullFuture", "nullResult", "exit"})
+    void failedRecoverySettingsPreventBackupInstallation(String mode, VertxTestContext context) {
+        checkFailedRecoverySettings(mode, true, context);
+    }
+
+    private void checkFailedRecoverySettings(String mode, boolean rebuild, VertxTestContext context) {
+        AtomicInteger writes = new AtomicInteger();
         PgCommandRunner failing = (command, timeout) -> {
             if (!command.contains("peegeeq-recovery")) return runner.run(command, timeout);
+            writes.incrementAndGet();
             return switch (mode) {
                 case "throw" -> throw new IllegalStateException("Recovery settings failed");
                 case "reject" -> Future.failedFuture("Recovery settings failed");
@@ -170,13 +195,34 @@ class PgRejoinIntegrationTest {
             };
         };
         var control = NODES.control(failing, WRITER);
-        diverge().compose(ignored -> control.rewind(endpoint(NEW_WRITER, WRITER), WRITER, BUDGET)
-            .transform(attempt -> refused(attempt, PgProcessControlException.class)))
-            .compose(ignored -> control.status())
-            .compose(state -> {
-                assertEquals(PgProcessState.STOPPED, state);
-                return checked(NODES.node(WRITER).exec(runner, "test", "-f", NODES.dataDirectory() + "/standby.signal"));
+        var source = endpoint(NEW_WRITER, WRITER);
+        String directory = NODES.dataDirectory();
+        diverge().compose(ignored -> (rebuild ? control.rebuild(source, WRITER, BUDGET)
+                : control.rewind(source, WRITER, BUDGET)).transform(attempt -> {
+                    assertEquals(1, writes.getAcquire(), "The recovery settings command must be reached exactly once");
+                    refusal(attempt, PgProcessControlException.class);
+                    Throwable failure = attempt.cause();
+                    switch (mode) {
+                        case "nullFuture" -> assertEquals("Missing command future", failure.getCause().getMessage());
+                        case "nullResult" -> assertEquals("Command returned no result: sh", failure.getMessage());
+                        case "exit" -> assertTrue(failure.getMessage().contains("Installing recovery settings failed with exit 1"));
+                        default -> assertEquals("Recovery settings failed", failure.getCause().getMessage());
+                    }
+                    return Future.<Void>succeededFuture();
+                }))
+            .compose(ignored -> {
+                if (rebuild) {
+                    return checked(NODES.node(WRITER).exec(runner, "test", "!", "-e", directory))
+                        .compose(v -> checked(NODES.node(WRITER).exec(runner, "test", "-f",
+                            directory + ".rejoin-copy/standby.signal")));
+                }
+                return control.status().compose(state -> {
+                    assertEquals(PgProcessState.STOPPED, state);
+                    return checked(NODES.node(WRITER).exec(runner, "test", "-f", directory + "/standby.signal"));
+                });
             })
+            .compose(ignored -> checked(NODES.node(WRITER).exec(runner, "test", "-f",
+                directory + ".rejoin-saved/postgresql.auto.conf")))
             .onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
     }
 

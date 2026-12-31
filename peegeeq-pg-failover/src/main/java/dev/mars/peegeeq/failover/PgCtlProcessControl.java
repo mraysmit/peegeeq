@@ -146,7 +146,7 @@ public final class PgCtlProcessControl implements PgProcessControl {
             return Future.failedFuture(new PgProcessControlException("A rewind requires a positive budget"));
         }
         Budget limit = Budget.of(budget, "Rewind budget exhausted before the rewind finished");
-        return requireStopped(limit).compose(exists -> {
+        return requireSafeRecoveryPath().compose(ignored -> requireStopped(limit)).compose(exists -> {
             if (!exists) throw new PgProcessControlException("There is no data directory to rewind");
             return inspect(limit);
         }).compose(observed -> observed.orElseThrow().shutDownCleanly() ? Future.<Void>succeededFuture()
@@ -159,7 +159,7 @@ public final class PgCtlProcessControl implements PgProcessControl {
                 .map(result -> requireSuccess(result, "pg_rewind"))
                 .transform(rewound -> afterRewind(limit)
                     .transform(after -> firstFailure(rewound, after))))
-            .compose(ignored -> configureRecovery(limit, source, nodeId))
+            .compose(ignored -> configureRecovery(limit, dataDirectory, source, nodeId))
             .compose(ignored -> removeSavedConfiguration(limit));
     }
 
@@ -167,7 +167,8 @@ public final class PgCtlProcessControl implements PgProcessControl {
      * Refused while PostgreSQL runs. Saves the configuration files when the data directory exists and no saved copy
      * exists, removes the data directory, and takes a base backup through the node's own slot on the source, without
      * {@code -C}. The backup is taken beside the data directory. There the inhibitor is created, which a base backup
-     * without {@code -R} does not write (plan §9.32, check 9), and the saved files are restored. Only then does the
+     * without {@code -R} does not write (plan §9.32, check 9). The saved files are restored and the writer
+     * and slot are set in the staged copy before PostgreSQL can use it. Only then does the
      * copy take the place of the data directory, and the saved files are removed. An interruption at any step
      * therefore leaves no data directory or a complete one that cannot start writable, never a part of one. The old
      * directory is renamed before its removal for the same reason. A failed base backup keeps the saved files.
@@ -183,7 +184,7 @@ public final class PgCtlProcessControl implements PgProcessControl {
         Budget limit = Budget.of(budget, "Rebuild budget exhausted before the rebuild finished");
         String copy = dataDirectory + ".rejoin-copy";
         String old = dataDirectory + ".rejoin-old";
-        return requireStopped(limit)
+        return requireSafeRecoveryPath().compose(ignored -> requireStopped(limit))
             .compose(exists -> !exists ? Future.<Void>succeededFuture() : saveConfiguration(limit)
                 .compose(ignored -> step(limit, "Removing an earlier data directory", "rm", "-rf", old))
                 .compose(ignored -> step(limit, "Setting the data directory aside", "mv", dataDirectory, old)))
@@ -192,6 +193,7 @@ public final class PgCtlProcessControl implements PgProcessControl {
                 "-S", slot))
             .compose(ignored -> step(limit, "Creating the start inhibitor", "touch", copy + INHIBITOR))
             .compose(ignored -> restoreConfiguration(limit, copy))
+            .compose(ignored -> configureRecovery(limit, copy, source, nodeId))
             .compose(ignored -> step(limit, "Installing the base backup", "mv", copy, dataDirectory))
             .compose(ignored -> removeSavedConfiguration(limit));
     }
@@ -306,20 +308,22 @@ public final class PgCtlProcessControl implements PgProcessControl {
             .transform(restore -> firstFailure(inhibit, restore)));
     }
 
-    /**
-     * A rewound standby can need WAL from the new writer before it accepts SQL. The later follow
-     * operation cannot provide that first connection. Preserve the restored node settings except
-     * for the two replication settings derived from the verified source and the local identity.
-     */
-    private Future<Void> configureRecovery(Budget budget, PgWriterEndpoint source, String nodeId) {
+    /** Reject an unsupported shell path before changing the existing data directory. */
+    private Future<Void> requireSafeRecoveryPath() {
         if (!dataDirectory.matches("[A-Za-z0-9_./-]+") || dataDirectory.startsWith("-")) {
             return Future.failedFuture(new PgProcessControlException("Unsafe recovery configuration path"));
         }
+        return Future.succeededFuture();
+    }
+
+    /** Recovery can need WAL before the standby accepts SQL. The verified writer and local slot
+     * replace any previous replication settings while preserving other node settings. */
+    private Future<Void> configureRecovery(Budget budget, String directory, PgWriterEndpoint source, String nodeId) {
         String settings = "\nprimary_conninfo = '" + source.connectionInfo(nodeId) + "'\n"
             + "primary_slot_name = '" + PgNodeConfig.slotName(nodeId) + "'\n";
         String encoded = Base64.getEncoder().encodeToString(settings.getBytes(StandardCharsets.UTF_8));
         return step(budget, "Installing recovery settings", "sh", "-c", WRITE_RECOVERY,
-            "peegeeq-recovery", encoded, dataDirectory + "/postgresql.auto.conf");
+            "peegeeq-recovery", encoded, directory + "/postgresql.auto.conf");
     }
 
     private Future<Void> removeSavedConfiguration(Budget budget) {

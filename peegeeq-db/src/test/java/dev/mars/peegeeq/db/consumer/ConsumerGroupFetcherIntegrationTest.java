@@ -20,6 +20,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -104,6 +106,66 @@ public class ConsumerGroupFetcherIntegrationTest extends BaseIntegrationTest {
         } else {
             testContext.completeNow();
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"STOPPED", "PAUSED", "DEAD", "CANCELLED"})
+    void inactiveSubscriptionCannotClaim(String state, VertxTestContext testContext) {
+        String topic = "inactive-" + UUID.randomUUID();
+        String group = "group1";
+        createSubscriptionWithMessage(topic, group)
+            .compose(id -> connectionManager.withTransaction("peegeeq-main", conn ->
+                    conn.preparedQuery("""
+                        UPDATE outbox_topic_subscriptions SET subscription_status = $3
+                        WHERE topic = $1 AND group_name = $2
+                        """).execute(Tuple.of(topic, group, state))))
+            .compose(rows -> {
+                assertEquals(1, rows.rowCount());
+                return fetcher.fetchMessages(topic, group, 1);
+            })
+            .compose(messages -> {
+                assertTrue(messages.isEmpty(), state);
+                return connectionManager.withConnection("peegeeq-main", conn ->
+                        conn.preparedQuery("""
+                            SELECT g.id FROM outbox_consumer_groups g JOIN outbox o ON o.id = g.message_id
+                            WHERE o.topic = $1 AND g.group_name = $2 AND g.status = 'PROCESSING'
+                            """).execute(Tuple.of(topic, group)));
+            })
+            .onComplete(testContext.succeeding(rows -> testContext.verify(() -> {
+                assertEquals(0, rows.size());
+                testContext.completeNow();
+            })));
+    }
+
+    @Test
+    void fetchSkipsASubscriptionBeingPaused(VertxTestContext testContext) {
+        String topic = "pausing-" + UUID.randomUUID();
+        String group = "group1";
+        createSubscriptionWithMessage(topic, group)
+            .compose(id -> connectionManager.withTransaction("peegeeq-main", conn ->
+                    conn.preparedQuery("""
+                        UPDATE outbox_topic_subscriptions SET subscription_status = 'PAUSED'
+                        WHERE topic = $1 AND group_name = $2
+                        """).execute(Tuple.of(topic, group))
+                        .compose(rows -> {
+                            assertEquals(1, rows.rowCount());
+                            return fetcher.fetchMessages(topic, group, 1);
+                        })))
+            .compose(messages -> {
+                assertTrue(messages.isEmpty());
+                return subscriptionManager.resume(topic, group);
+            })
+            .compose(v -> fetcher.fetchMessages(topic, group, 1))
+            .onComplete(testContext.succeeding(messages -> testContext.verify(() -> {
+                assertEquals(1, messages.size());
+                testContext.completeNow();
+            })));
+    }
+
+    private Future<Long> createSubscriptionWithMessage(String topic, String group) {
+        return topicConfigService.createTopic(TopicConfig.builder().topic(topic).semantics(TopicSemantics.PUB_SUB).build())
+            .compose(v -> subscriptionManager.subscribe(topic, group, SubscriptionStore.OUTBOX, SubscriptionOptions.builder().build()))
+            .compose(v -> insertMessage(topic, new JsonObject().put("test", "message")));
     }
 
     @Test
@@ -493,7 +555,7 @@ public class ConsumerGroupFetcherIntegrationTest extends BaseIntegrationTest {
 
     // Helper method to insert a message
     private Future<Long> insertMessage(String topic, JsonObject payload) {
-        return connectionManager.withConnection("peegeeq-main", connection -> {
+        return connectionManager.withTransaction("peegeeq-main", connection -> {
             String sql = """
                 INSERT INTO outbox (topic, payload, created_at, status)
                 VALUES ($1, $2::jsonb, $3, 'PENDING')
@@ -507,7 +569,7 @@ public class ConsumerGroupFetcherIntegrationTest extends BaseIntegrationTest {
 
     // Helper method to mark a group as completed
     private Future<Void> markGroupCompleted(Long messageId, String groupName) {
-        return connectionManager.withConnection("peegeeq-main", connection -> {
+        return connectionManager.withTransaction("peegeeq-main", connection -> {
             String sql = """
                 INSERT INTO outbox_consumer_groups (message_id, group_name, status, processed_at)
                 VALUES ($1, $2, 'COMPLETED', $3)

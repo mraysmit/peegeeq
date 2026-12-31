@@ -59,6 +59,7 @@ public class ConsumerGroupFetcher {
      * <p>This method queries the outbox table for messages that:
      * <ul>
      *   <li>Match the specified topic</li>
+     *   <li>Belong to an active subscription for this group</li>
      *   <li>Have status = 'PENDING'</li>
     *   <li>Either have no tracking row for this group, or a retryable tracking row</li>
      * </ul>
@@ -98,8 +99,8 @@ public class ConsumerGroupFetcher {
         }
 
         return connectionManager.withTransaction(serviceId, connection -> {
-            // Atomically select and claim messages as PROCESSING so concurrent fetchers
-            // for the same group do not receive duplicate rows.
+            // A shared subscription lock permits concurrent claims on distinct messages.
+            // Skip a subscription whose state is changing until the next fetch.
             String sql = """
                 WITH candidates AS (
                     SELECT o.id, o.topic, o.payload, o.headers, o.correlation_id, o.message_group,
@@ -108,6 +109,7 @@ public class ConsumerGroupFetcher {
                     INNER JOIN outbox_topic_subscriptions s
                         ON s.topic = o.topic AND s.group_name = $2
                     WHERE o.topic = $1
+                      AND s.subscription_status = 'ACTIVE'
                       AND o.status = 'PENDING'
                       AND (s.start_from_message_id IS NULL OR o.id >= s.start_from_message_id)
                       AND (s.start_from_timestamp IS NULL OR o.created_at >= s.start_from_timestamp)
@@ -122,6 +124,7 @@ public class ConsumerGroupFetcher {
                     ORDER BY o.created_at ASC
                     LIMIT $3
                     FOR UPDATE OF o SKIP LOCKED
+                    FOR SHARE OF s SKIP LOCKED
                 ),
                 claims AS (
                     INSERT INTO outbox_consumer_groups (message_id, group_name, status, processed_at)

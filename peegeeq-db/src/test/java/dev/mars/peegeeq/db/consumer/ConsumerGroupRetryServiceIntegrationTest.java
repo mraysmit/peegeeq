@@ -9,11 +9,13 @@ import dev.mars.peegeeq.db.config.PgConnectionConfig;
 import dev.mars.peegeeq.db.config.PgPoolConfig;
 import dev.mars.peegeeq.db.connection.PgConnectionManager;
 import dev.mars.peegeeq.db.deadletter.DeadLetterQueueManager;
+import dev.mars.peegeeq.db.recovery.StuckMessageRecoveryManager;
 import dev.mars.peegeeq.db.subscription.SubscriptionManager;
 import dev.mars.peegeeq.db.subscription.TopicConfig;
 import dev.mars.peegeeq.db.subscription.TopicConfigService;
 import dev.mars.peegeeq.db.subscription.TopicSemantics;
 import dev.mars.peegeeq.test.categories.TestCategories;
+import dev.mars.peegeeq.test.logging.ExpectedErrorLog;
 import io.vertx.core.Future;
 import io.vertx.pgclient.PgException;
 import io.vertx.core.json.JsonObject;
@@ -25,6 +27,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.api.parallel.ExecutionMode;
 import org.junit.jupiter.api.parallel.ResourceAccessMode;
@@ -70,6 +74,7 @@ public class ConsumerGroupRetryServiceIntegrationTest extends BaseIntegrationTes
     private TopicConfigService topicConfigService;
     private SubscriptionManager subscriptionManager;
     private ConsumerGroupRetryService retryService;
+    private DeadLetterQueueManager deadLetterQueueManager;
     private PgConnectionConfig connectionConfig;
 
     @BeforeEach
@@ -102,7 +107,7 @@ public class ConsumerGroupRetryServiceIntegrationTest extends BaseIntegrationTes
         subscriptionManager = new SubscriptionManager(connectionManager, "peegeeq-main");
 
         ObjectMapper objectMapper = new ObjectMapper();
-        DeadLetterQueueManager deadLetterQueueManager = new DeadLetterQueueManager(reactivePool, objectMapper);
+        deadLetterQueueManager = new DeadLetterQueueManager(connectionManager, "peegeeq-main", objectMapper);
         retryService = new ConsumerGroupRetryService(connectionManager, deadLetterQueueManager, "peegeeq-main");
 
         SqlTemplateProcessor templates = new SqlTemplateProcessor();
@@ -384,11 +389,196 @@ public class ConsumerGroupRetryServiceIntegrationTest extends BaseIntegrationTes
     }
 
     @Test
+    void replayRestoresOnlyTheSelectedGroupOnce(VertxTestContext testContext) {
+        String topic = "replay-" + UUID.randomUUID();
+        String first = "first";
+        String second = "second";
+        var fetcher = new ConsumerGroupFetcher(connectionManager, "peegeeq-main");
+        connectionManager.getOrCreateReactivePool("retry-peer", connectionConfig,
+                new PgPoolConfig.Builder().maxSize(1).shared(false).build());
+        var peer = new DeadLetterQueueManager(connectionManager, "retry-peer", new ObjectMapper());
+        topicConfigService.createTopic(TopicConfig.builder().topic(topic).semantics(TopicSemantics.PUB_SUB).build())
+            .compose(v -> subscriptionManager.subscribe(topic, first, SubscriptionStore.OUTBOX, SubscriptionOptions.builder().build()))
+            .compose(v -> subscriptionManager.subscribe(topic, second, SubscriptionStore.OUTBOX, SubscriptionOptions.builder().build()))
+            .compose(v -> insertMessageWithMaxRetries(topic, new JsonObject().put("test", "replay"), 1))
+            .compose(id -> tracker.markFailed(id, first, topic, "initial")
+                .compose(v -> tracker.markFailed(id, first, topic, "final"))
+                .compose(v -> tracker.markFailed(id, second, topic, "initial"))
+                .compose(v -> tracker.markFailed(id, second, topic, "final"))
+                .compose(v -> retryService.moveExhaustedToDlq())
+                .compose(count -> {
+                    assertEquals(2, count);
+                    return getTrackingRowStatus(id, second);
+                })
+                .compose(selected -> deadLetterQueueManager.getDeadLetterMessages(topic, 10, 0).compose(entries -> {
+                    assertEquals(2, entries.size());
+                    assertNotEquals(entries.get(0).originalId(), entries.get(1).originalId());
+                    long target = entries.stream().filter(entry -> entry.originalId() == selected.getLong("id"))
+                            .findFirst().orElseThrow().id();
+                    return Future.join(deadLetterQueueManager.reprocessDeadLetterMessage(target, "manual"),
+                            peer.reprocessDeadLetterMessage(target, "concurrent"));
+                }))
+                .compose(results -> {
+                    assertNotEquals(results.<Boolean>resultAt(0), results.<Boolean>resultAt(1));
+                    return getTrackingRowStatus(id, second);
+                })
+                .compose(restored -> {
+                    assertEquals("PENDING", restored.getString("status"));
+                    assertEquals(0, restored.getInteger("retry_count"));
+                    assertNull(restored.getString("error_message"));
+                    return getTrackingRowStatus(id, first);
+                })
+                .compose(untouched -> {
+                    assertEquals("DEAD_LETTER", untouched.getString("status"));
+                    return deadLetterQueueManager.getDeadLetterMessages(topic, 10, 0).map(entries -> {
+                        assertEquals(1, entries.size());
+                        assertEquals(untouched.getLong("id"), entries.get(0).originalId());
+                        return id;
+                    });
+                })
+                .compose(original -> fetcher.fetchMessages(topic, second, 10).map(messages -> {
+                    assertEquals(1, messages.size());
+                    assertEquals(original, messages.get(0).getId());
+                    return original;
+                })))
+            .compose(id -> fetcher.fetchMessages(topic, first, 10))
+            .onComplete(testContext.succeeding(messages -> testContext.verify(() -> {
+                assertTrue(messages.isEmpty());
+                testContext.completeNow();
+            })));
+    }
+
+    @Test
+    @ExpectedErrorLog(logger = "dev.mars.peegeeq.db.deadletter.DeadLetterQueueManager",
+        message = "Failed to reprocess dead letter message (reactive): 1",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS, throwableType = IllegalStateException.class)
+    void replayPreservesDeadLetterWhenSourceIsMissing(VertxTestContext testContext) {
+        verifyRejectedReplay("DELETE FROM outbox WHERE id = $1", testContext);
+    }
+
+    @Test
+    @ExpectedErrorLog(logger = "dev.mars.peegeeq.db.deadletter.DeadLetterQueueManager",
+        message = "Failed to reprocess dead letter message (reactive): 1",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS, throwableType = IllegalStateException.class)
+    void replayRejectsAnOlderMessageIdThatCollidesWithATrackingId(VertxTestContext testContext) {
+        verifyRejectedReplay("""
+            UPDATE dead_letter_queue SET original_id = $1,
+                failure_reason = 'Consumer group ''other'' exhausted 1 retries for message 1: final'
+            """, testContext);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"STOPPED", "PAUSED", "DEAD", "CANCELLED"})
+    @ExpectedErrorLog(logger = "dev.mars.peegeeq.db.deadletter.DeadLetterQueueManager",
+        message = "Failed to reprocess dead letter message (reactive): 1",
+        throwable = ExpectedErrorLog.ThrowablePolicy.CAUSE_CHAIN_CONTAINS, throwableType = IllegalStateException.class)
+    void inactiveSubscriptionPreservesDeadLetter(String state, VertxTestContext testContext) {
+        verifyRejectedReplay("""
+            UPDATE outbox_topic_subscriptions SET subscription_status = $2
+            WHERE topic = (SELECT topic FROM outbox WHERE id = $1)
+            """, id -> Tuple.of(id, state), testContext);
+    }
+
+    private void verifyRejectedReplay(String change, VertxTestContext testContext) {
+        verifyRejectedReplay(change, id -> Tuple.of(id), testContext);
+    }
+
+    private void verifyRejectedReplay(String change, java.util.function.Function<Long, Tuple> params,
+                                      VertxTestContext testContext) {
+        String topic = "replay-rejected-" + UUID.randomUUID();
+        String group = "selected";
+        createTopicAndSubscribe(topic, group)
+            .compose(v -> insertMessageWithMaxRetries(topic, new JsonObject().put("test", "replay"), 1))
+            .compose(id -> tracker.markFailed(id, group, topic, "initial")
+                .compose(v -> tracker.markFailed(id, group, topic, "final"))
+                .compose(v -> retryService.moveExhaustedToDlq())
+                .compose(count -> {
+                    assertEquals(1, count);
+                    return connectionManager.withTransaction("peegeeq-main", conn ->
+                            conn.preparedQuery(change).execute(params.apply(id)));
+                })
+                .compose(rows -> {
+                    assertEquals(1, rows.rowCount());
+                    return deadLetterQueueManager.getDeadLetterMessages(topic, 1, 0);
+                })
+                .compose(entries -> deadLetterQueueManager.reprocessDeadLetterMessage(entries.get(0).id(), "manual")
+                    .transform(result -> {
+                        assertTrue(result.failed());
+                        assertInstanceOf(IllegalStateException.class, result.cause());
+                        return getTrackingRowStatus(id, group);
+                    })))
+            .compose(tracking -> {
+                assertEquals("DEAD_LETTER", tracking.getString("status"));
+                return deadLetterQueueManager.getDeadLetterMessages(topic, 10, 0);
+            })
+            .onComplete(testContext.succeeding(entries -> testContext.verify(() -> {
+                assertEquals(1, entries.size());
+                testContext.completeNow();
+            })));
+    }
+
+    @Test
+    void recoveryUsesConfiguredSchemaOnAReusedConnection(VertxTestContext testContext) {
+        String other = "other_" + UUID.randomUUID().toString().replace("-", "");
+        String topic = "recovery-" + UUID.randomUUID();
+        var templates = new SqlTemplateProcessor();
+        var parameters = Map.of("schema", other);
+        var recovery = new StuckMessageRecoveryManager(connectionManager, "peegeeq-main", Duration.ofMinutes(1), true);
+        connectionManager.withTransaction("peegeeq-main", conn ->
+                templates.applyTemplate(conn, "base/03-schemas.sql", parameters)
+                    .compose(v -> templates.applyTemplate(conn, "base/04a-core-table-outbox.sql", parameters))
+                    .compose(v -> templates.applyTemplate(conn, "base/04c-core-table-dead-letter.sql", parameters))
+                    .compose(v -> conn.preparedQuery("""
+                        INSERT INTO outbox (topic, payload, status, processed_at)
+                        VALUES ($1, '{}', 'PROCESSING', now() - interval '1 hour')
+                        """).execute(Tuple.of(topic))))
+            .compose(v -> reactivePool.preparedQuery("SELECT set_config('search_path', $1, false)")
+                    .execute(Tuple.of(other)))
+            .compose(v -> recovery.recoverStuckMessages())
+            .onComplete(testContext.succeeding(count -> testContext.verify(() -> {
+                assertEquals(1, count);
+                testContext.completeNow();
+            })));
+    }
+
+    @Test
+    void deadLettersUseConfiguredSchemaOnAReusedConnection(VertxTestContext testContext) {
+        String other = "other_" + UUID.randomUUID().toString().replace("-", "");
+        String topic = "dead-letter-" + UUID.randomUUID();
+        var templates = new SqlTemplateProcessor();
+        var parameters = Map.of("schema", other);
+        connectionManager.withTransaction("peegeeq-main", conn ->
+                templates.applyTemplate(conn, "base/03-schemas.sql", parameters)
+                    .compose(v -> templates.applyTemplate(conn, "base/04c-core-table-dead-letter.sql", parameters)))
+            .compose(v -> reactivePool.preparedQuery("SELECT set_config('search_path', $1, false)")
+                    .execute(Tuple.of(other)))
+            .compose(v -> deadLetterQueueManager.moveToDeadLetterQueue("outbox", 1, topic, new JsonObject(),
+                    java.time.Instant.now(), "failure", 1, null, null, null))
+            .compose(v -> getDlqEntryForTopic(topic))
+            .compose(entry -> {
+                assertNotNull(entry);
+                return deadLetterQueueManager.getDeadLetterMessages(topic, 10, 0);
+            })
+            .compose(entries -> {
+                assertEquals(1, entries.size());
+                return deadLetterQueueManager.deleteDeadLetterMessage(entries.get(0).id(), "manual");
+            })
+            .compose(deleted -> {
+                assertTrue(deleted);
+                return getDlqEntryForTopic(topic);
+            })
+            .onComplete(testContext.succeeding(entry -> testContext.verify(() -> {
+                assertNull(entry);
+                testContext.completeNow();
+            })));
+    }
+
+    @Test
     void concurrentScansMoveAnExhaustedGroupExactlyOnce(VertxTestContext testContext) {
-        Pool secondPool = connectionManager.getOrCreateReactivePool("retry-peer", connectionConfig,
+        connectionManager.getOrCreateReactivePool("retry-peer", connectionConfig,
                 new PgPoolConfig.Builder().maxSize(1).shared(false).build());
         var peer = new ConsumerGroupRetryService(connectionManager,
-                new DeadLetterQueueManager(secondPool, new ObjectMapper()), "retry-peer");
+                new DeadLetterQueueManager(connectionManager, "retry-peer", new ObjectMapper()), "retry-peer");
         String topic = "retry-race-" + UUID.randomUUID();
         String group = "group1";
         createTopicAndSubscribe(topic, group)
@@ -689,7 +879,7 @@ public class ConsumerGroupRetryServiceIntegrationTest extends BaseIntegrationTes
     private Future<JsonObject> getTrackingRowStatus(Long messageId, String groupName) {
         return connectionManager.withConnection("peegeeq-main", connection -> {
             String sql = """
-                SELECT status, error_message, retry_count
+                SELECT id, status, error_message, retry_count
                 FROM outbox_consumer_groups
                 WHERE message_id = $1 AND group_name = $2
                 """;
@@ -697,6 +887,7 @@ public class ConsumerGroupRetryServiceIntegrationTest extends BaseIntegrationTes
                     .map(rows -> {
                         Row row = rows.iterator().next();
                         return new JsonObject()
+                                .put("id", row.getLong("id"))
                                 .put("status", row.getString("status"))
                                 .put("error_message", row.getString("error_message"))
                                 .put("retry_count", row.getInteger("retry_count"));

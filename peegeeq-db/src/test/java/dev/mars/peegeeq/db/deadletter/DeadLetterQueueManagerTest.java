@@ -101,7 +101,7 @@ class DeadLetterQueueManagerTest {
 
         reactivePool = connectionManager.getOrCreateReactivePool("test", connectionConfig, poolConfig);
 
-        dlqManager = new DeadLetterQueueManager(reactivePool, objectMapper);
+        dlqManager = new DeadLetterQueueManager(connectionManager, "test", objectMapper);
 
         // Clean up any existing data from previous tests to ensure test isolation
         cleanupTestData()
@@ -221,7 +221,7 @@ class DeadLetterQueueManagerTest {
             })
             .onComplete(testContext.succeeding(retrieved -> testContext.verify(() -> {
                 assertTrue(retrieved.isPresent());
-                DeadLetterMessage message = retrieved.get();
+                DeadLetterMessage message = retrieved.orElseThrow();
                 assertEquals("test-topic", message.getTopic());
                 assertEquals("outbox", message.getOriginalTable());
                 assertEquals(123L, message.getOriginalId());
@@ -342,7 +342,7 @@ class DeadLetterQueueManagerTest {
     void testCleanupOldMessages(VertxTestContext testContext) {
         addTestDeadLetterMessage("topic1", "outbox", 1L)
             .compose(v -> addTestDeadLetterMessage("topic2", "outbox", 2L))
-            .compose(v -> reactivePool.withConnection(connection ->
+            .compose(v -> connectionManager.withTransaction("test", connection ->
                 connection.query("UPDATE dead_letter_queue SET failed_at = NOW() - INTERVAL '2 days'")
                     .execute()
                     .mapEmpty()
@@ -566,7 +566,7 @@ class DeadLetterQueueManagerTest {
         Pool reactivePool = connectionManager.getOrCreateReactivePool("test-reactive", reactiveConnectionConfig, reactivePoolConfig);
         assertNotNull(reactivePool);
 
-        DeadLetterQueueManager reactiveDlqManager = new DeadLetterQueueManager(reactivePool, objectMapper);
+        DeadLetterQueueManager reactiveDlqManager = new DeadLetterQueueManager(connectionManager, "test-reactive", objectMapper);
         assertNotNull(reactiveDlqManager);
 
         String originalTable = "outbox";

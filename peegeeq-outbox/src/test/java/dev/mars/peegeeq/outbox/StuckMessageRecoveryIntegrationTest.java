@@ -148,7 +148,7 @@ public class StuckMessageRecoveryIntegrationTest {
 
         // Create a dedicated recovery manager for testing with a very short timeout
         StuckMessageRecoveryManager testRecoveryManager =
-            new StuckMessageRecoveryManager(reactivePool, Duration.ofSeconds(2), true);
+            new StuckMessageRecoveryManager(manager.getClientFactory().getConnectionManager(), null, Duration.ofSeconds(2), true);
 
         // Send multiple test messages
         int messageCount = 3;
@@ -222,7 +222,7 @@ public class StuckMessageRecoveryIntegrationTest {
 
         // Create a recovery manager with recovery disabled
         StuckMessageRecoveryManager disabledRecoveryManager =
-            new StuckMessageRecoveryManager(reactivePool, Duration.ofMinutes(1), false);
+            new StuckMessageRecoveryManager(manager.getClientFactory().getConnectionManager(), null, Duration.ofMinutes(1), false);
 
         insertStuckProcessingMessage()
                 .compose(stuckMessageId -> {
@@ -251,7 +251,7 @@ public class StuckMessageRecoveryIntegrationTest {
     @Test
     void testDirectlyInsertedStuckMessageIsRecoveredToPending(VertxTestContext testContext) {
         StuckMessageRecoveryManager testRecoveryManager =
-            new StuckMessageRecoveryManager(reactivePool, Duration.ofMinutes(3), true);
+            new StuckMessageRecoveryManager(manager.getClientFactory().getConnectionManager(), null, Duration.ofMinutes(3), true);
 
         insertStuckProcessingMessage()
                 .compose(stuckMessageId -> fetchMessageState(stuckMessageId)

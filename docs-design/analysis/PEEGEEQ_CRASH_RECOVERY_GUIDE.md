@@ -69,7 +69,16 @@ Without recovery the message is never retried or completed.
 
 File: `peegeeq-db/src/main/java/dev/mars/peegeeq/db/recovery/StuckMessageRecoveryManager.java`.
 
-Constructor: `StuckMessageRecoveryManager(Pool reactivePool, Duration processingTimeout, boolean enabled)`.
+Use `manager.getStuckMessageRecoveryManager()` to obtain the recovery service for a setup.
+For a separate service, pass the setup's connection manager and service ID.
+
+```java
+var recovery = new StuckMessageRecoveryManager(
+    manager.getClientFactory().getConnectionManager(), serviceId, processingTimeout, enabled);
+```
+
+The connection manager applies the configured schema to each transaction. Recovery writes
+use the same writer and commit checks as other managed database operations.
 
 Behaviour of `recoverStuckMessages()`:
 
@@ -106,9 +115,8 @@ exposes only getters: `isRecoveryEnabled()`, `getRecoveryProcessingTimeout()`, a
 | `peegeeq.queue.recovery.processing-timeout` | `PT5M` | `high-performance`: `PT2M`; `reliable`: `PT3M` |
 | `peegeeq.queue.recovery.check-interval` | `PT10M` | `high-performance`: `PT5M`; `reliable`: `PT5M` |
 
-Defaults are in `peegeeq-db/src/main/resources/peegeeq-default.properties` and in the fallback
-values that `PeeGeeQConfiguration` passes to `getBoolean` and `getDuration` when it builds
-`QueueConfig`. Profile overrides are in `peegeeq-high-performance.properties` and
+Defaults are in `peegeeq-db/src/main/resources/peegeeq-default.properties`.
+Profile overrides are in `peegeeq-high-performance.properties` and
 `peegeeq-reliable.properties` in the same directory. Values are ISO-8601 durations.
 When recovery is enabled, `PeeGeeQConfiguration` validation records an error for a processing
 timeout or check interval below 1 minute, and for a check interval that is not longer than the

@@ -22,9 +22,9 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.mars.peegeeq.api.deadletter.DeadLetterMessageInfo;
 import dev.mars.peegeeq.api.deadletter.DeadLetterService;
 import dev.mars.peegeeq.api.deadletter.DeadLetterStatsInfo;
+import dev.mars.peegeeq.db.connection.PgConnectionManager;
 import io.vertx.core.Future;
 import io.vertx.core.json.JsonObject;
-import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.Row;
 import io.vertx.sqlclient.SqlConnection;
 import io.vertx.sqlclient.Tuple;
@@ -54,18 +54,19 @@ import java.util.Optional;
 public class DeadLetterQueueManager implements DeadLetterService {
     private static final Logger logger = LoggerFactory.getLogger(DeadLetterQueueManager.class);
 
-    private final Pool reactivePool;
+    // Earlier group entries stored the message ID. Those IDs can coincide with another
+    // group's tracking ID. Mark the source key explicitly and never infer it from the prose.
+    private static final String GROUP_TRACKING_KEY = "[outbox_consumer_groups.id] ";
+    private final PgConnectionManager connectionManager;
+    private final String serviceId;
     private final ObjectMapper objectMapper;
 
     // Shutdown coordination prevents database operations during closeReactive()
     private volatile boolean closing = false;
 
-    /**
-     * Modern reactive constructor using Vert.x Pool.
-     * This is the only constructor - pure Vert.x reactive implementation.
-     */
-    public DeadLetterQueueManager(Pool reactivePool, ObjectMapper objectMapper) {
-        this.reactivePool = Objects.requireNonNull(reactivePool, "Reactive pool cannot be null");
+    public DeadLetterQueueManager(PgConnectionManager connectionManager, String serviceId, ObjectMapper objectMapper) {
+        this.connectionManager = Objects.requireNonNull(connectionManager, "connectionManager");
+        this.serviceId = serviceId;
         this.objectMapper = Objects.requireNonNull(objectMapper, "Object mapper cannot be null");
     }
 
@@ -143,7 +144,7 @@ public class DeadLetterQueueManager implements DeadLetterService {
             Tuple params = Tuple.of(originalTable, originalId, topic, payloadJson, originalCreatedAtOffset,
                 failureReason, retryCount, headersJson, correlationId, messageGroup);
 
-            return reactivePool.withTransaction(connection -> {
+            return connectionManager.withTransaction(serviceId, connection -> {
                 return connection.preparedQuery(sql).execute(params)
                     .map(rowSet -> {
                         if (rowSet.rowCount() > 0) {
@@ -170,19 +171,19 @@ public class DeadLetterQueueManager implements DeadLetterService {
                 FROM outbox o
                 WHERE g.message_id = o.id AND g.status = 'FAILED'
                   AND g.retry_count >= o.max_retries
-                RETURNING g.message_id, g.group_name, g.retry_count, g.error_message,
+                RETURNING g.id, g.message_id, g.group_name, g.retry_count, g.error_message,
                           o.topic, o.payload, o.created_at, o.headers, o.correlation_id, o.message_group
             )
             INSERT INTO dead_letter_queue
                 (original_table, original_id, topic, payload, original_created_at, failure_reason,
                  retry_count, headers, correlation_id, message_group)
-            SELECT 'outbox_consumer_groups', message_id, topic, payload, created_at,
-                   format('Consumer group ''%s'' exhausted %s retries for message %s: %s',
+            SELECT 'outbox_consumer_groups', id, topic, payload, created_at,
+                   $1::text || format('Consumer group ''%s'' exhausted %s retries for message %s: %s',
                           group_name, retry_count, message_id, COALESCE(error_message, 'unknown error')),
                    retry_count, COALESCE(headers, '{}'::jsonb), correlation_id, message_group
             FROM exhausted
             """;
-        return connection.preparedQuery(sql).execute().map(rows -> rows.rowCount());
+        return connection.preparedQuery(sql).execute(Tuple.of(GROUP_TRACKING_KEY)).map(rows -> rows.rowCount());
     }
 
     Future<DeadLetterQueueStats> fetchStatistics() {
@@ -197,7 +198,7 @@ public class DeadLetterQueueManager implements DeadLetterService {
             FROM dead_letter_queue
             """;
 
-        return reactivePool.withConnection(connection -> {
+        return connectionManager.withConnection(serviceId, connection -> {
             return connection.preparedQuery(sql).execute()
                 .map(rowSet -> {
                     if (rowSet.iterator().hasNext()) {
@@ -231,7 +232,7 @@ public class DeadLetterQueueManager implements DeadLetterService {
             LIMIT $2 OFFSET $3
             """;
 
-        return reactivePool.withConnection(connection -> {
+        return connectionManager.withConnection(serviceId, connection -> {
             return connection.preparedQuery(sql)
                 .execute(Tuple.of(topic, limit, offset))
                 .map(rowSet -> {
@@ -257,7 +258,7 @@ public class DeadLetterQueueManager implements DeadLetterService {
             LIMIT $1 OFFSET $2
             """;
 
-        return reactivePool.withConnection(connection -> {
+        return connectionManager.withConnection(serviceId, connection -> {
             return connection.preparedQuery(sql)
                 .execute(Tuple.of(limit, offset))
                 .map(rowSet -> {
@@ -280,7 +281,7 @@ public class DeadLetterQueueManager implements DeadLetterService {
             WHERE id = $1
             """;
 
-        return reactivePool.withConnection(connection -> {
+        return connectionManager.withConnection(serviceId, connection -> {
             return connection.preparedQuery(sql)
                 .execute(Tuple.of(id))
                 .map(rowSet -> {
@@ -317,7 +318,7 @@ public class DeadLetterQueueManager implements DeadLetterService {
     }
 
     Future<Boolean> reprocessDeadLetterMessageRecord(long deadLetterMessageId, String reason) {
-        return reactivePool.withTransaction(connection -> {
+        return connectionManager.withTransaction(serviceId, connection -> {
             // Get the dead letter message first
             return fetchDeadLetterMessage(deadLetterMessageId, connection)
                 .compose(dlmOpt -> {
@@ -326,15 +327,10 @@ public class DeadLetterQueueManager implements DeadLetterService {
                         return Future.succeededFuture(false);
                     }
 
-                    DeadLetterMessage dlm = dlmOpt.get();
+                    DeadLetterMessage dlm = dlmOpt.orElseThrow();
 
-                    // Insert back into original table
-                    String insertSql = getInsertSqlForTable(dlm.getOriginalTable());
-                    Tuple insertParams = createInsertTuple(dlm);
-
-                    return connection.preparedQuery(insertSql)
-                        .execute(insertParams)
-                        .compose(insertResult -> {
+                    return restoreDelivery(connection, dlm)
+                        .compose(ignored -> {
                             // Delete from dead letter queue
                             String deleteSql = "DELETE FROM dead_letter_queue WHERE id = $1";
                             return connection.preparedQuery(deleteSql)
@@ -350,15 +346,53 @@ public class DeadLetterQueueManager implements DeadLetterService {
                             return Future.succeededFuture(true);
                         });
                 });
-        }).onFailure(throwable -> {
-            logger.error("Failed to reprocess dead letter message (reactive): {}", deadLetterMessageId, throwable);
+        }).andThen(outcome -> {
+            if (outcome.failed()) {
+                logger.error("Failed to reprocess dead letter message (reactive): {}", deadLetterMessageId, outcome.cause());
+            }
         });
+    }
+
+    private Future<Void> restoreDelivery(SqlConnection connection, DeadLetterMessage message) {
+        if (!"outbox_consumer_groups".equals(message.getOriginalTable())) {
+            return connection.preparedQuery(getInsertSqlForTable(message.getOriginalTable()))
+                    .execute(createInsertTuple(message)).mapEmpty();
+        }
+        if (!message.getFailureReason().startsWith(GROUP_TRACKING_KEY)) {
+            return Future.failedFuture(new IllegalStateException(
+                    "Cannot identify the original consumer group for dead letter " + message.getId()));
+        }
+
+        // Lock the message and subscription through commit. A new outbox row would also
+        // deliver to the groups that have already completed this message.
+        String sql = """
+            WITH target AS (
+                SELECT g.id
+                FROM outbox_consumer_groups g
+                JOIN outbox o ON o.id = g.message_id
+                JOIN outbox_topic_subscriptions s ON s.topic = o.topic AND s.group_name = g.group_name
+                WHERE g.id = $1 AND o.topic = $2 AND o.created_at = $3 AND o.status = 'PENDING'
+                  AND s.subscription_status = 'ACTIVE'
+                  AND (s.start_from_message_id IS NULL OR o.id >= s.start_from_message_id)
+                  AND (s.start_from_timestamp IS NULL OR o.created_at >= s.start_from_timestamp)
+                FOR UPDATE OF o, s
+            )
+            UPDATE outbox_consumer_groups g
+            SET status = 'PENDING', retry_count = 0, error_message = NULL, processed_at = NULL
+            FROM target
+            WHERE g.id = target.id AND g.status = 'DEAD_LETTER' AND g.retry_count = $4
+            """;
+        return connection.preparedQuery(sql).execute(Tuple.of(message.getOriginalId(), message.getTopic(),
+                message.getOriginalCreatedAt().atOffset(ZoneOffset.UTC), message.getRetryCount()))
+            .compose(rows -> rows.rowCount() == 1 ? Future.<Void>succeededFuture()
+                    : Future.failedFuture(new IllegalStateException(
+                            "Consumer group delivery is unavailable for dead letter " + message.getId())));
     }
 
     Future<Boolean> removeDeadLetterMessage(long id, String reason) {
         String sql = "DELETE FROM dead_letter_queue WHERE id = $1";
 
-        return reactivePool.withTransaction(connection -> {
+        return connectionManager.withTransaction(serviceId, connection -> {
             return connection.preparedQuery(sql)
                 .execute(Tuple.of(id))
                 .map(result -> {
@@ -385,7 +419,7 @@ public class DeadLetterQueueManager implements DeadLetterService {
         }
         String sql = "DELETE FROM dead_letter_queue WHERE failed_at < NOW() - ($1 * INTERVAL '1 day')";
 
-        return reactivePool.withTransaction(connection -> {
+        return connectionManager.withTransaction(serviceId, connection -> {
             // Double-check closing flag inside transaction callback
             if (closing) {
                 return Future.succeededFuture(0);

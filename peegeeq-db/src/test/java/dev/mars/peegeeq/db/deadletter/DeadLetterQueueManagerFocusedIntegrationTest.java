@@ -91,7 +91,7 @@ public class DeadLetterQueueManagerFocusedIntegrationTest extends BaseIntegratio
         objectMapper = new ObjectMapper();
 
         // Create dead letter queue manager
-        deadLetterQueueManager = new DeadLetterQueueManager(reactivePool, objectMapper);
+        deadLetterQueueManager = new DeadLetterQueueManager(connectionManager, "peegeeq-main", objectMapper);
 
         // Clean up any existing data from previous tests
         cleanupDeadLetterQueue()
@@ -100,7 +100,7 @@ public class DeadLetterQueueManagerFocusedIntegrationTest extends BaseIntegratio
     }
 
     private Future<Void> cleanupDeadLetterQueue() {
-        return reactivePool.<Void>withConnection(connection ->
+        return connectionManager.<Void>withTransaction("peegeeq-main", connection ->
             connection.preparedQuery("DELETE FROM dead_letter_queue").execute().mapEmpty()
         );
     }
@@ -234,8 +234,8 @@ public class DeadLetterQueueManagerFocusedIntegrationTest extends BaseIntegratio
                 long messageId = messages.get(0).getId();
                 return getDeadLetterMessage(messageId).map(retrieved -> {
                     assertTrue(retrieved.isPresent());
-                    assertEquals(messageId, retrieved.get().getId());
-                    assertEquals(topic, retrieved.get().getTopic());
+                    assertEquals(messageId, retrieved.orElseThrow().getId());
+                    assertEquals(topic, retrieved.orElseThrow().getTopic());
                     return null;
                 });
             })
@@ -642,7 +642,7 @@ public class DeadLetterQueueManagerFocusedIntegrationTest extends BaseIntegratio
      */
     private DeadLetterQueueManager missingTableManager() {
         PostgreSQLContainer postgres = getPostgres();
-        Pool missingSchemaPool = connectionManager.getOrCreateReactivePool("dlq-missing-schema",
+        connectionManager.getOrCreateReactivePool("dlq-missing-schema",
             new PgConnectionConfig.Builder()
                 .host(postgres.getHost())
                 .port(postgres.getFirstMappedPort())
@@ -657,7 +657,7 @@ public class DeadLetterQueueManagerFocusedIntegrationTest extends BaseIntegratio
                 .idleTimeout(Duration.ofSeconds(2))
                 .connectionTimeout(Duration.ofSeconds(5))
                 .build());
-        return new DeadLetterQueueManager(missingSchemaPool, objectMapper);
+        return new DeadLetterQueueManager(connectionManager, "dlq-missing-schema", objectMapper);
     }
 
     private Future<Void> moveToDeadLetterQueue(String originalTable, long originalId, String topic,

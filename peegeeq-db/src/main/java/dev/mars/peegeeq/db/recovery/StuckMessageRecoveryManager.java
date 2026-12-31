@@ -16,8 +16,8 @@ package dev.mars.peegeeq.db.recovery;
  * limitations under the License.
  */
 
+import dev.mars.peegeeq.db.connection.PgConnectionManager;
 import io.vertx.core.Future;
-import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.Row;
 import io.vertx.sqlclient.Tuple;
 import org.slf4j.Logger;
@@ -27,6 +27,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.Objects;
 
 /**
  * Manages recovery of stuck messages in the outbox pattern.
@@ -49,20 +50,19 @@ public class StuckMessageRecoveryManager {
 
     private static final Logger logger = LoggerFactory.getLogger(StuckMessageRecoveryManager.class);
 
-    private final Pool reactivePool;
+    private final PgConnectionManager connectionManager;
+    private final String serviceId;
     private final Duration processingTimeout;
     private final boolean enabled;
 
     // Shutdown coordination prevents database operations during closeReactive()
     private volatile boolean closing = false;
 
-    /**
-     * Constructor using reactive Pool for Vert.x 5.x patterns.
-     * This is the only constructor - pure Vert.x reactive implementation.
-     */
-    public StuckMessageRecoveryManager(Pool reactivePool, Duration processingTimeout, boolean enabled) {
-        this.reactivePool = reactivePool;
-        this.processingTimeout = processingTimeout;
+    public StuckMessageRecoveryManager(PgConnectionManager connectionManager, String serviceId,
+                                       Duration processingTimeout, boolean enabled) {
+        this.connectionManager = Objects.requireNonNull(connectionManager, "connectionManager");
+        this.serviceId = serviceId;
+        this.processingTimeout = Objects.requireNonNull(processingTimeout, "processingTimeout");
         this.enabled = enabled;
 
         logger.info("StuckMessageRecoveryManager initialized (reactive) - enabled: {}, timeout: {}",
@@ -128,7 +128,7 @@ public class StuckMessageRecoveryManager {
         OffsetDateTime cutoffTime = Instant.now().minus(processingTimeout).atOffset(ZoneOffset.UTC);
         Tuple params = Tuple.of(cutoffTime);
 
-        return reactivePool.withConnection(connection -> {
+        return connectionManager.withConnection(serviceId, connection -> {
             // Double-check closing after connection acquisition.
             if (closing) {
                 return Future.succeededFuture(0);
@@ -158,7 +158,7 @@ public class StuckMessageRecoveryManager {
         OffsetDateTime cutoffTime = Instant.now().minus(processingTimeout).atOffset(ZoneOffset.UTC);
         Tuple params = Tuple.of(cutoffTime);
 
-        return reactivePool.withTransaction(client -> {
+        return connectionManager.withTransaction(serviceId, client -> {
             // Double-check closing after transaction acquisition.
             if (closing) {
                 return Future.succeededFuture(0);
@@ -205,7 +205,7 @@ public class StuckMessageRecoveryManager {
     private Future<Integer> countTotalProcessingMessages() {
         String countSql = "SELECT COUNT(*) FROM outbox WHERE status = 'PROCESSING'";
 
-        return reactivePool.withConnection(connection -> {
+        return connectionManager.withConnection(serviceId, connection -> {
             return connection.preparedQuery(countSql).execute()
                 .map(rowSet -> {
                     if (rowSet.iterator().hasNext()) {

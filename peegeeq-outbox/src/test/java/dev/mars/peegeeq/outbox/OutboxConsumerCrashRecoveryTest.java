@@ -160,7 +160,7 @@ public class OutboxConsumerCrashRecoveryTest {
     void testConsumerCrashMessageIsRecoveredToPending(VertxTestContext testContext) {
         String testMessage = "Message that will be left in PROCESSING state";
         StuckMessageRecoveryManager recoveryManager =
-                new StuckMessageRecoveryManager(testReactivePool, Duration.ofMinutes(5), true);
+                new StuckMessageRecoveryManager(connectionManager, "test-verification", Duration.ofMinutes(5), true);
 
         producer.send(testMessage)
                 .compose(v -> fetchMessageState(testMessage))

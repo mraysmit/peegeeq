@@ -83,7 +83,7 @@ public class StuckMessageRecoveryManagerIntegrationTest extends BaseIntegrationT
                 .preparedQuery("DELETE FROM outbox WHERE status = 'PROCESSING'")
                 .execute())
             .map(rows -> {
-                recoveryManager = new StuckMessageRecoveryManager(pool, Duration.ofMinutes(5), true);
+                recoveryManager = new StuckMessageRecoveryManager(connectionManager, "test-recovery", Duration.ofMinutes(5), true);
                 return (Void) null;
             })
             .onSuccess(v -> testContext.completeNow())
@@ -125,20 +125,20 @@ public class StuckMessageRecoveryManagerIntegrationTest extends BaseIntegrationT
 
     @Test
     void testStuckMessageRecoveryManagerCreationEnabled() {
-        StuckMessageRecoveryManager manager = new StuckMessageRecoveryManager(pool, Duration.ofMinutes(5), true);
+        StuckMessageRecoveryManager manager = new StuckMessageRecoveryManager(connectionManager, "test-recovery", Duration.ofMinutes(5), true);
         assertNotNull(manager);
     }
 
     @Test
     void testStuckMessageRecoveryManagerCreationDisabled() {
-        StuckMessageRecoveryManager manager = new StuckMessageRecoveryManager(pool, Duration.ofMinutes(5), false);
+        StuckMessageRecoveryManager manager = new StuckMessageRecoveryManager(connectionManager, "test-recovery", Duration.ofMinutes(5), false);
         assertNotNull(manager);
     }
 
     @Test
     void testRecoverStuckMessagesWhenDisabled(VertxTestContext testContext) {
         StuckMessageRecoveryManager disabledManager =
-            new StuckMessageRecoveryManager(pool, Duration.ofMinutes(5), false);
+            new StuckMessageRecoveryManager(connectionManager, "test-recovery", Duration.ofMinutes(5), false);
 
         insertProcessingMessage(Duration.ofMinutes(10))
             .compose(messageId -> disabledManager.recoverStuckMessages()
@@ -193,7 +193,7 @@ public class StuckMessageRecoveryManagerIntegrationTest extends BaseIntegrationT
     @Test
     void testGetRecoveryStatsWhenDisabled(VertxTestContext testContext) {
         StuckMessageRecoveryManager disabledManager =
-            new StuckMessageRecoveryManager(pool, Duration.ofMinutes(5), false);
+            new StuckMessageRecoveryManager(connectionManager, "test-recovery", Duration.ofMinutes(5), false);
         disabledManager.getRecoveryStats()
             .map(stats -> {
                 assertNotNull(stats);
@@ -295,9 +295,9 @@ public class StuckMessageRecoveryManagerIntegrationTest extends BaseIntegrationT
     @Test
     void testRecoveryManagerWithDifferentTimeouts(VertxTestContext testContext) {
         StuckMessageRecoveryManager oneMinuteManager =
-            new StuckMessageRecoveryManager(pool, Duration.ofMinutes(1), true);
+            new StuckMessageRecoveryManager(connectionManager, "test-recovery", Duration.ofMinutes(1), true);
         StuckMessageRecoveryManager tenMinuteManager =
-            new StuckMessageRecoveryManager(pool, Duration.ofMinutes(10), true);
+            new StuckMessageRecoveryManager(connectionManager, "test-recovery", Duration.ofMinutes(10), true);
 
         insertProcessingMessage(Duration.ofMinutes(2))
             .compose(twoMinuteId -> insertProcessingMessage(Duration.ofMinutes(20))

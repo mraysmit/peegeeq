@@ -261,9 +261,10 @@ public class PeeGeeQManager {
                     depthCacheFailureTracker.component(), depthCacheFailureTracker);
             }
 
-            this.deadLetterQueueManager = new DeadLetterQueueManager(pool, objectMapper);
+            this.deadLetterQueueManager = new DeadLetterQueueManager(
+                clientFactory.getConnectionManager(), PeeGeeQDefaults.DEFAULT_POOL_ID, objectMapper);
             this.stuckMessageRecoveryManager = new StuckMessageRecoveryManager(
-                pool,
+                clientFactory.getConnectionManager(), PeeGeeQDefaults.DEFAULT_POOL_ID,
                 configuration.getQueueConfig().getRecoveryProcessingTimeout(),
                 configuration.getQueueConfig().isRecoveryEnabled()
             );

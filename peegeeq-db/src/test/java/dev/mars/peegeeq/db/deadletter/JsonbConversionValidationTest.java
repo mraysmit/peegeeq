@@ -22,9 +22,9 @@ import dev.mars.peegeeq.db.connection.PgConnectionManager;
 import dev.mars.peegeeq.db.config.PgConnectionConfig;
 import dev.mars.peegeeq.db.config.PgPoolConfig;
 import dev.mars.peegeeq.test.categories.TestCategories;
+import dev.mars.peegeeq.test.schema.PeeGeeQTestSchemaInitializer;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
-import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.Tuple;
 import org.junit.jupiter.api.*;
 import org.slf4j.Logger;
@@ -65,15 +65,12 @@ class JsonbConversionValidationTest {
         return container;
     }
 
-    private Vertx vertx;
     private PgConnectionManager connectionManager;
-    private Pool pool;
     private DeadLetterQueueManager dlqManager;
     private ObjectMapper objectMapper;
 
     @BeforeEach
-    void setUp() {
-        vertx = Vertx.vertx();
+    void setUp(Vertx vertx) {
         connectionManager = new PgConnectionManager(vertx);
         objectMapper = new ObjectMapper();
 
@@ -93,8 +90,8 @@ class JsonbConversionValidationTest {
                 .connectionTimeout(Duration.ofSeconds(5))
                 .build();
 
-        pool = connectionManager.getOrCreateReactivePool("test-pool", connectionConfig, poolConfig);
-        dlqManager = new DeadLetterQueueManager(pool, objectMapper);
+        connectionManager.getOrCreateReactivePool("test-pool", connectionConfig, poolConfig);
+        dlqManager = new DeadLetterQueueManager(connectionManager, "test-pool", objectMapper);
 
         logger.info("Test setup complete - Dead Letter Queue Manager ready for JSONB validation");
     }
@@ -108,7 +105,6 @@ class JsonbConversionValidationTest {
         }
         
         closeFuture
-            .compose(v -> vertx != null ? vertx.close() : Future.succeededFuture())
             .onSuccess(v -> {
                 logger.info("Test cleanup complete");
                 testContext.completeNow();
@@ -293,90 +289,9 @@ class JsonbConversionValidationTest {
     }
 
     @BeforeAll
-    static void initializeSchema(Vertx tempVertx, VertxTestContext context) {
-        // Use reactive client to initialize schema
-        PgConnectionManager tempManager = new PgConnectionManager(tempVertx);
-        
-        PgConnectionConfig connectionConfig = new PgConnectionConfig.Builder()
-                .host(postgres.getHost())
-                .port(postgres.getFirstMappedPort())
-                .database(postgres.getDatabaseName())
-                .username(postgres.getUsername())
-                .password(postgres.getPassword())
-                .schema(PostgreSQLTestConstants.TEST_SCHEMA)
-                .build();
-
-        PgPoolConfig poolConfig = new PgPoolConfig.Builder()
-                .maxSize(1)
-                .shared(false)
-                .idleTimeout(Duration.ofSeconds(2))
-                .connectionTimeout(Duration.ofSeconds(5))
-                .build();
-
-        Pool tempPool = tempManager.getOrCreateReactivePool("init-pool", connectionConfig, poolConfig);
-
-        // Create dead_letter_queue table with JSONB columns
-        String createTableSql = 
-            "CREATE TABLE IF NOT EXISTS dead_letter_queue (" +
-            "  id BIGSERIAL PRIMARY KEY," +
-            "  original_table VARCHAR(255) NOT NULL," +
-            "  original_id BIGINT NOT NULL," +
-            "  topic VARCHAR(255) NOT NULL," +
-            "  payload JSONB NOT NULL," +
-            "  original_created_at TIMESTAMPTZ NOT NULL," +
-            "  failed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()," +
-            "  failure_reason TEXT," +
-            "  retry_count INTEGER NOT NULL DEFAULT 0," +
-            "  headers JSONB NOT NULL DEFAULT '{}'," +
-            "  correlation_id VARCHAR(255)," +
-            "  message_group VARCHAR(255)" +
-            ")";
-
-        // Create queue_messages table for reprocessing tests
-        String createQueueTableSql = 
-            "CREATE TABLE IF NOT EXISTS queue_messages (" +
-            "  id BIGSERIAL PRIMARY KEY," +
-            "  topic VARCHAR(255) NOT NULL," +
-            "  payload JSONB NOT NULL," +
-            "  status VARCHAR(50) NOT NULL DEFAULT 'AVAILABLE'," +
-            "  retry_count INTEGER NOT NULL DEFAULT 0," +
-            "  headers JSONB NOT NULL DEFAULT '{}'," +
-            "  correlation_id VARCHAR(255)," +
-            "  message_group VARCHAR(255)," +
-            "  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()" +
-            ")";
-
-        // Create outbox table for reprocessing tests
-        String createOutboxTableSql = 
-            "CREATE TABLE IF NOT EXISTS outbox (" +
-            "  id BIGSERIAL PRIMARY KEY," +
-            "  topic VARCHAR(255) NOT NULL," +
-            "  payload JSONB NOT NULL," +
-            "  status VARCHAR(50) NOT NULL DEFAULT 'PENDING'," +
-            "  retry_count INTEGER NOT NULL DEFAULT 0," +
-            "  headers JSONB NOT NULL DEFAULT '{}'," +
-            "  correlation_id VARCHAR(255)," +
-            "  message_group VARCHAR(255)," +
-            "  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()" +
-            ")";
-
-        try {
-            // Execute table creation sequentially. The explicit test schema must be
-            // created first: this test owns its container, and the pool's search_path
-            // points at the schema, so DDL has nowhere to land until it exists.
-            tempPool.query("CREATE SCHEMA IF NOT EXISTS " + PostgreSQLTestConstants.TEST_SCHEMA).execute()
-                .compose(v -> tempPool.query(createTableSql).execute())
-                .compose(v -> tempPool.query(createQueueTableSql).execute())
-                .compose(v -> tempPool.query(createOutboxTableSql).execute())
-                .compose(v -> tempManager.close())
-                .onSuccess(v -> {
-                    logger.info("Dead letter queue schema initialized successfully");
-                    context.completeNow();
-                })
-                .onFailure(context::failNow);
-        } catch (Exception e) {
-            context.failNow(new RuntimeException("Failed to initialize schema", e));
-        }
+    static void initializeSchema() {
+        PeeGeeQTestSchemaInitializer.initializeSchema(postgres, PostgreSQLTestConstants.TEST_SCHEMA,
+                PeeGeeQTestSchemaInitializer.SchemaComponent.QUEUE_ALL);
     }
 
     // Test data class
