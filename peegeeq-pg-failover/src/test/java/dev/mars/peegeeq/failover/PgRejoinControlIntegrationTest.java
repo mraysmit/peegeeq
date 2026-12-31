@@ -15,8 +15,12 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.parallel.Isolated;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Base64;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import static dev.mars.peegeeq.failover.PgReplicationFixture.STANDBYS;
@@ -39,6 +43,9 @@ class PgRejoinControlIntegrationTest {
     private static final String NEW_WRITER = STANDBYS.get(0);
     private static final String FOLLOWER = STANDBYS.get(1);
     private static final String MARKER = "# node-local marker";
+    private static final String AUTO = "postgresql.auto.conf";
+    private static final List<String> CONFIGURATION = List.of("postgresql.conf", AUTO, "pg_hba.conf",
+        "pg_ident.conf", "pg_hba.open.conf", "pg_hba.closed.conf");
     private static final PgReplicationFixture NODES = new PgReplicationFixture();
     private Vertx vertx;
     private PgCommandRunner runner;
@@ -161,9 +168,9 @@ class PgRejoinControlIntegrationTest {
         // the inhibitor in place, pg_rewind cannot complete the crash recovery itself (plan §9.32, check 3).
         diverge().compose(ignored -> checked(NODES.node(WRITER).exec(runner, "touch", NODES.dataDirectory()
                 + "/standby.signal")))
-            .compose(ignored -> markConfiguration(WRITER)).compose(digest ->
-            process(WRITER).rewind(endpoint(NEW_WRITER, WRITER), WRITER, BUDGET)
-                .compose(ignored -> assertKeptConfigurationAndInhibitor(WRITER, digest)))
+            .compose(ignored -> markConfiguration(WRITER)).compose(before ->
+                process(WRITER).rewind(endpoint(NEW_WRITER, WRITER), WRITER, BUDGET)
+                    .compose(ignored -> assertRecoveryConfiguration(WRITER, NEW_WRITER, before)))
             .compose(ignored -> assertNoSavedCopy(WRITER))
             .compose(ignored -> process(WRITER).inspect()).compose(observed -> {
                 assertEquals(2, observed.orElseThrow().timeline(), "The rewound directory is not on the new timeline");
@@ -177,9 +184,9 @@ class PgRejoinControlIntegrationTest {
     @Test void aStandbyThatNeverDivergedNeedsNoRewindAndKeepsItsFiles(VertxTestContext context) {
         // The follower stops cleanly before the takeover, so its history is a prefix of the new writer's.
         process(FOLLOWER).stop(COMMAND_TIMEOUT).compose(ignored -> diverge())
-            .compose(ignored -> markConfiguration(FOLLOWER)).compose(digest ->
+            .compose(ignored -> markConfiguration(FOLLOWER)).compose(before ->
                 process(FOLLOWER).rewind(endpoint(NEW_WRITER, FOLLOWER), FOLLOWER, BUDGET)
-                    .compose(ignored -> assertKeptConfigurationAndInhibitor(FOLLOWER, digest)))
+                    .compose(ignored -> assertRecoveryConfiguration(FOLLOWER, NEW_WRITER, before)))
             .compose(ignored -> assertNoSavedCopy(FOLLOWER))
             .compose(ignored -> process(FOLLOWER).startInRecovery())
             .compose(ignored -> promotion(FOLLOWER).follow(FOLLOWER, endpoint(NEW_WRITER, FOLLOWER)))
@@ -191,12 +198,12 @@ class PgRejoinControlIntegrationTest {
         // The former writer's last run had wal_log_hints off (plan §9.32, check 7). A server in recovery does not write
         // its parameters to the control file, so that run is outside recovery.
         diverge().compose(ignored -> withoutWalLogHints(WRITER))
-            .compose(ignored -> markConfiguration(WRITER)).compose(digest ->
+            .compose(ignored -> markConfiguration(WRITER)).compose(before ->
                 process(WRITER).rewind(endpoint(NEW_WRITER, WRITER), WRITER, BUDGET).transform(rewind -> {
                     assertTrue(rewind.failed(), "A target without wal_log_hints or checksums was rewound");
                     assertInstanceOf(PgProcessControlException.class, rewind.cause());
                     assertTrue(rewind.cause().getMessage().contains("wal_log_hints"), rewind.cause().getMessage());
-                    return assertKeptConfigurationAndInhibitor(WRITER, digest);
+                    return assertKeptConfigurationAndInhibitor(WRITER, before);
                 })).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
     }
 
@@ -208,13 +215,13 @@ class PgRejoinControlIntegrationTest {
         var interrupted = new PgCtlProcessControl(new FailsAfterRunningCommandRunner(runner, "pg_rewind"), node.prefix(),
             PgSupervisedContainer.PG_CTL, NODES.dataDirectory(), node.logFile(NODES.dataDirectory()), COMMAND_TIMEOUT);
         diverge().compose(ignored -> checked(node.exec(runner, "touch", NODES.dataDirectory() + "/standby.signal")))
-            .compose(ignored -> markConfiguration(WRITER)).compose(digest ->
+            .compose(ignored -> markConfiguration(WRITER)).compose(before ->
                 interrupted.rewind(endpoint(NEW_WRITER, WRITER), WRITER, BUDGET)
                     .transform(rewind -> refused(rewind, "pg_rewind failed with exit 1"))
                     .compose(ignored -> process(WRITER).inspect()).compose(observed -> {
-                    assertEquals(2, observed.orElseThrow().timeline(), "The precondition failed: pg_rewind did not run");
-                    return assertKeptConfigurationAndInhibitor(WRITER, digest);
-                }))
+                        assertEquals(2, observed.orElseThrow().timeline(), "The precondition failed: pg_rewind did not run");
+                        return assertKeptConfigurationAndInhibitor(WRITER, before);
+                    }))
             .compose(ignored -> node.exec(runner, "test", "-d", NODES.dataDirectory() + ".rejoin-saved"))
             .onSuccess(saved -> context.verify(() -> {
                 assertEquals(0, saved.exitCode(), "A failed rewind removed the saved configuration");
@@ -236,22 +243,22 @@ class PgRejoinControlIntegrationTest {
 
     @Test void anUnreachableSourceFailsTheRewindWithTheInhibitorInPlace(VertxTestContext context) {
         var nowhere = new PgWriterEndpoint("pg-nonexistent", 5432, NODES.passfile(FOLLOWER));
-        process(FOLLOWER).stop(COMMAND_TIMEOUT).compose(ignored -> markConfiguration(FOLLOWER)).compose(digest ->
+        process(FOLLOWER).stop(COMMAND_TIMEOUT).compose(ignored -> markConfiguration(FOLLOWER)).compose(before ->
             process(FOLLOWER).rewind(nowhere, FOLLOWER, BUDGET).transform(rewind -> {
                 assertTrue(rewind.failed(), "A rewind against an unreachable source succeeded");
                 assertInstanceOf(PgProcessControlException.class, rewind.cause());
                 assertTrue(rewind.cause().getMessage().startsWith("pg_rewind failed with exit"),
                     rewind.cause().getMessage());
-                return assertKeptConfigurationAndInhibitor(FOLLOWER, digest);
+                return assertKeptConfigurationAndInhibitor(FOLLOWER, before);
             })).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
     }
 
     // ---------------------------------------------------------------- rebuild (contract 3)
 
     @Test void aDivergedDataDirectoryIsRebuiltKeepsItsOwnConfigurationAndFollowsTheNewWriter(VertxTestContext context) {
-        diverge().compose(ignored -> markConfiguration(WRITER)).compose(digest ->
+        diverge().compose(ignored -> markConfiguration(WRITER)).compose(before ->
             process(WRITER).rebuild(endpoint(NEW_WRITER, WRITER), WRITER, BUDGET)
-                .compose(ignored -> assertKeptConfigurationAndInhibitor(WRITER, digest)))
+                .compose(ignored -> assertRecoveryConfiguration(WRITER, NEW_WRITER, before)))
             .compose(ignored -> assertNoSavedCopy(WRITER))
             .compose(ignored -> process(WRITER).startInRecovery())
             .compose(ignored -> promotion(WRITER).follow(WRITER, endpoint(NEW_WRITER, WRITER)))
@@ -264,12 +271,12 @@ class PgRejoinControlIntegrationTest {
         String directory = NODES.dataDirectory();
         process(FOLLOWER).stop(COMMAND_TIMEOUT)
             .compose(ignored -> checked(NODES.node(FOLLOWER).exec(runner, "rm", "-rf", directory)))
-            .compose(ignored -> process(FOLLOWER).rebuild(endpoint(WRITER, FOLLOWER), FOLLOWER, BUDGET))
-            .compose(ignored -> NODES.node(FOLLOWER).exec(runner, "test", "-e", directory + "/standby.signal"))
-            .compose(inhibitor -> {
-                assertEquals(0, inhibitor.exitCode(), "A rebuilt data directory has no start inhibitor");
-                return process(FOLLOWER).startInRecovery();
-            }).compose(ignored -> promotion(FOLLOWER).follow(FOLLOWER, endpoint(WRITER, FOLLOWER)))
+            // No local files exist, so the base backup supplies all unrelated configuration.
+            .compose(ignored -> configuration(WRITER)).compose(source ->
+                process(FOLLOWER).rebuild(endpoint(WRITER, FOLLOWER), FOLLOWER, BUDGET)
+                    .compose(ignored -> assertRecoveryConfiguration(FOLLOWER, WRITER, source)))
+            .compose(ignored -> process(FOLLOWER).startInRecovery())
+            .compose(ignored -> promotion(FOLLOWER).follow(FOLLOWER, endpoint(WRITER, FOLLOWER)))
             .compose(ignored -> promotion(FOLLOWER).confirmCaughtUp(FOLLOWER, endpoint(WRITER, FOLLOWER)))
             .onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
     }
@@ -296,13 +303,13 @@ class PgRejoinControlIntegrationTest {
     @Test void anInterruptedRebuildLeavesNoDataDirectoryAndIsRepeated(VertxTestContext context) {
         // The real base backup runs and is then reported as failed, as for a supervisor that ends after it. The data
         // path must not show a directory without the inhibitor, because PostgreSQL would start it writable.
-        diverge().compose(ignored -> markConfiguration(WRITER)).compose(digest ->
+        diverge().compose(ignored -> markConfiguration(WRITER)).compose(before ->
             endingAfter(WRITER, "pg_basebackup").rebuild(endpoint(NEW_WRITER, WRITER), WRITER, BUDGET)
                 .transform(rebuild -> refused(rebuild, "pg_basebackup failed with exit 1"))
                 .compose(ignored -> process(WRITER).inspect()).compose(observed -> {
                     assertTrue(observed.isEmpty(), "An interrupted rebuild left a data directory");
                     return process(WRITER).rebuild(endpoint(NEW_WRITER, WRITER), WRITER, BUDGET);
-                }).compose(ignored -> assertKeptConfigurationAndInhibitor(WRITER, digest)))
+                }).compose(ignored -> assertRecoveryConfiguration(WRITER, NEW_WRITER, before)))
             .compose(ignored -> assertNoLeftovers(WRITER))
             .compose(ignored -> process(WRITER).startInRecovery())
             .compose(ignored -> assertHistoryOfTheNewWriterAfterFollow(WRITER))
@@ -316,15 +323,17 @@ class PgRejoinControlIntegrationTest {
         String old = directory + ".rejoin-old";
         String copy = directory + ".rejoin-copy";
         process(FOLLOWER).stop(COMMAND_TIMEOUT)
-            .compose(ignored -> endingAfter(FOLLOWER, "mv", directory, old)
-                .rebuild(endpoint(WRITER, FOLLOWER), FOLLOWER, BUDGET))
-            .transform(rebuild -> refused(rebuild, "Setting the data directory aside failed with exit 1"))
-            .compose(ignored -> checked(NODES.node(FOLLOWER).exec(runner, "test", "-f", old + "/PG_VERSION")))
-            .compose(ignored -> process(FOLLOWER).inspect()).compose(observed -> {
-                assertTrue(observed.isEmpty(), "The renamed directory is still at the data path");
-                return checked(NODES.node(FOLLOWER).exec(runner, "sh", "-c",
-                    "mkdir " + copy + " && printf '15\\n' > " + copy + "/PG_VERSION"));
-            }).compose(ignored -> process(FOLLOWER).rebuild(endpoint(WRITER, FOLLOWER), FOLLOWER, BUDGET))
+            .compose(ignored -> markConfiguration(FOLLOWER)).compose(before ->
+                endingAfter(FOLLOWER, "mv", directory, old)
+                    .rebuild(endpoint(WRITER, FOLLOWER), FOLLOWER, BUDGET)
+                    .transform(rebuild -> refused(rebuild, "Setting the data directory aside failed with exit 1"))
+                    .compose(ignored -> checked(NODES.node(FOLLOWER).exec(runner, "test", "-f", old + "/PG_VERSION")))
+                    .compose(ignored -> process(FOLLOWER).inspect()).compose(observed -> {
+                        assertTrue(observed.isEmpty(), "The renamed directory is still at the data path");
+                        return checked(NODES.node(FOLLOWER).exec(runner, "sh", "-c",
+                            "mkdir " + copy + " && printf '15\\n' > " + copy + "/PG_VERSION"));
+                    }).compose(ignored -> process(FOLLOWER).rebuild(endpoint(WRITER, FOLLOWER), FOLLOWER, BUDGET))
+                    .compose(ignored -> assertRecoveryConfiguration(FOLLOWER, WRITER, before)))
             .compose(ignored -> assertNoLeftovers(FOLLOWER))
             .compose(ignored -> process(FOLLOWER).inspect())
             .onSuccess(observed -> context.verify(() -> {
@@ -518,35 +527,50 @@ class PgRejoinControlIntegrationTest {
             });
     }
 
-    /**
-     * Adds a line to the node's own {@code postgresql.conf}, {@code pg_hba.conf}, and {@code pg_ident.conf}, then returns
-     * the digest of its node-local files. The fixture's base backups give every node the same copy of these three files,
-     * so without the line a node that received the source's copy would show the same digest. A rewind and a base
-     * backup both copy all three from the source (plan §9.32, checks 4 and 9). {@code postgresql.auto.conf} already
-     * differs between nodes: each standby's copy names its own replication user.
-     */
-    private Future<String> markConfiguration(String nodeId) {
+    /** Distinguish each local file from its source copy, including the node's unrelated automatic settings. */
+    private Future<Map<String, String>> markConfiguration(String nodeId) {
         String directory = NODES.dataDirectory();
-        return checked(NODES.node(nodeId).exec(runner, "sh", "-c", "for file in postgresql.conf pg_hba.conf pg_ident.conf;"
-            + " do printf '" + MARKER + "\\n' >> " + directory + "/$file || exit 1; done"))
-            .compose(ignored -> configurationDigest(nodeId));
+        return checked(NODES.node(nodeId).exec(runner, "sh", "-c",
+            "cd " + directory + " || exit 1; for file in " + String.join(" ", CONFIGURATION)
+            + "; do printf '" + MARKER + "\\n' >> $file || exit 1; done; "
+            + "printf '# primary_conninfo = retained comment\\nwork_mem = 7777\\n' >> " + AUTO))
+            .compose(ignored -> configuration(nodeId));
     }
 
-    private Future<String> configurationDigest(String nodeId) {
-        String directory = NODES.dataDirectory();
-        return NODES.node(nodeId).exec(runner, "md5sum", directory + "/postgresql.conf", directory + "/postgresql.auto.conf",
-            directory + "/pg_hba.conf", directory + "/pg_ident.conf").map(digest -> {
-                assertEquals(0, digest.exitCode(), digest.output());
-                return digest.output().strip();
-            });
+    /** Preserve every byte, including spaces and the final newline. Never print a file containing credentials. */
+    private Future<Map<String, String>> configuration(String nodeId) {
+        Future<Map<String, String>> files = Future.succeededFuture(new LinkedHashMap<>());
+        for (String file : CONFIGURATION) {
+            files = files.compose(contents -> NODES.node(nodeId).exec(runner, "base64", NODES.dataDirectory() + "/" + file)
+                .map(result -> {
+                    assertEquals(0, result.exitCode(), "Could not read " + file);
+                    byte[] bytes = Base64.getDecoder().decode(result.output().replaceAll("\\s", ""));
+                    contents.put(file, new String(bytes, StandardCharsets.ISO_8859_1));
+                    return contents;
+                }));
+        }
+        return files;
     }
 
-    /** The node's own configuration files are unchanged and the inhibitor is in place. */
-    private Future<Void> assertKeptConfigurationAndInhibitor(String nodeId, String digest) {
+    /** Successful recovery replaces only the two active replication assignments before startup. */
+    private Future<Void> assertRecoveryConfiguration(String nodeId, String writer, Map<String, String> before) {
+        String unrelated = before.get(AUTO).replaceAll("(?m)^[ \\t]*primary_(?:conninfo|slot_name)[ \\t]*=.*\\n", "");
+        String conninfo = endpoint(writer, nodeId).connectionInfo(nodeId);
+        assertFalse(conninfo.contains("password"), "Recovery must use the node's password file");
+        Map<String, String> expected = new LinkedHashMap<>(before);
+        expected.put(AUTO, unrelated + "\nprimary_conninfo = '" + conninfo + "'\nprimary_slot_name = '"
+            + PgNodeConfig.slotName(nodeId) + "'\n");
+        return assertKeptConfigurationAndInhibitor(nodeId, expected);
+    }
+
+    /** A failed rewind must restore even the original replication settings. */
+    private Future<Void> assertKeptConfigurationAndInhibitor(String nodeId, Map<String, String> expected) {
         String directory = NODES.dataDirectory();
         var node = NODES.node(nodeId);
-        return configurationDigest(nodeId).compose(after -> {
-            assertEquals(digest, after, "The node's own configuration files were not kept");
+        return configuration(nodeId).compose(after -> {
+            for (String file : CONFIGURATION) {
+                assertTrue(expected.get(file).equals(after.get(file)), "Unexpected configuration bytes in " + file);
+            }
             return node.exec(runner, "test", "-e", directory + "/standby.signal");
         }).map(inhibitor -> {
             assertEquals(0, inhibitor.exitCode(), "The start inhibitor is not in place");

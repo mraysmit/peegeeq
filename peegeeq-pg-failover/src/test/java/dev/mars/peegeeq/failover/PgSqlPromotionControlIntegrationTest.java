@@ -1,5 +1,6 @@
 package dev.mars.peegeeq.failover;
 
+import dev.mars.peegeeq.api.async.AsyncLoop;
 import dev.mars.peegeeq.test.categories.TestCategories;
 import dev.mars.peegeeq.test.logging.ExpectedErrorLog;
 import io.vertx.core.Future;
@@ -180,12 +181,39 @@ class PgSqlPromotionControlIntegrationTest {
 
     // ---------------------------------------------------------------- following a writer
 
+    private Future<Void> promoteForFollow() {
+        // Both standbys must cover the same writer before it stops. The follower can receive
+        // more WAL during shutdown. The new timeline must include that final position.
+        return durability(WRITER).confirmCovered(new PgDurabilityPolicy(1, STANDBYS))
+            .compose(ignored -> NODES.control(runner, WRITER).stop(COMMAND_TIMEOUT))
+            .compose(ignored -> durability(FOLLOWER).candidatePosition(FOLLOWER))
+            .compose(follower -> awaitReplay(follower.lsn()))
+            .compose(ignored -> control(STANDBY).promote())
+            .compose(ignored -> control(STANDBY).checkpoint());
+    }
+
+    private Future<Void> awaitReplay(PgLsn target) {
+        long deadline = System.nanoTime() + COMMAND_TIMEOUT.toNanos();
+        return AsyncLoop.repeatWhile(() -> NODES.node(STANDBY).sql(runner, "select pg_last_wal_replay_lsn()")
+            .compose(observed -> {
+                assertEquals(0, observed.exitCode(), observed.output());
+                PgLsn replayed = PgLsn.parse(observed.output().strip());
+                if (replayed.reached(target)) return Future.succeededFuture(false);
+                if (System.nanoTime() >= deadline) {
+                    return Future.failedFuture(new AssertionError(STANDBY + " replayed " + replayed
+                        + " but the follower received WAL through " + target));
+                }
+                return vertx.timer(100).map(true);
+            }));
+    }
+
     @Test void aStandbyFollowsTheNewWriterAndStreamsFromItThroughItsOwnSlot(VertxTestContext context) {
         var follower = NODES.node(FOLLOWER);
         var slot = PgNodeConfig.slotName(FOLLOWER);
         // The writer was promoted through the adapter, so its slot step runs here, as promoteStandby runs it.
-        control(STANDBY).promote().compose(ignored -> durability(STANDBY).ensureSlots(List.of(FOLLOWER)))
+        promoteForFollow().compose(ignored -> durability(STANDBY).ensureSlots(List.of(FOLLOWER)))
             .compose(ignored -> control(FOLLOWER).follow(FOLLOWER, writerEndpoint()))
+            .compose(ignored -> control(FOLLOWER).confirmCaughtUp(FOLLOWER, writerEndpoint()))
             .compose(ignored -> follower.sql(runner, "select status || '|' || sender_host || '|' || sender_port "
                 + "|| '|' || slot_name from pg_stat_wal_receiver"))
             .compose(receiver -> {
@@ -211,7 +239,7 @@ class PgSqlPromotionControlIntegrationTest {
         // The base backup wrote the follower's slot name. Removing it shows that following installs it.
         follower.sql(runner, "alter system reset primary_slot_name").compose(reset -> {
             assertEquals(0, reset.exitCode(), reset.output());
-            return control(STANDBY).promote();
+            return promoteForFollow();
         }).compose(ignored -> durability(STANDBY).ensureSlots(List.of(FOLLOWER)))
             .compose(ignored -> control(FOLLOWER).follow(FOLLOWER, writerEndpoint()))
             .compose(ignored -> follower.sql(runner, "select setting from pg_settings where name = 'primary_conninfo'"))
@@ -243,7 +271,7 @@ class PgSqlPromotionControlIntegrationTest {
             VertxTestContext context) {
         var budget = Duration.ofSeconds(5);
         var control = control(FOLLOWER, NODES.node(FOLLOWER).prefix(), PgSupervisedContainer.PG_CTL, "psql", budget);
-        control(STANDBY).promote().compose(ignored -> {
+        promoteForFollow().compose(ignored -> {
             long started = System.nanoTime();
             return control.follow(FOLLOWER, writerEndpoint()).transform(follow -> {
                 assertTrue(follow.failed(), "A follow was confirmed although the writer has no slot for the follower");
@@ -269,7 +297,7 @@ class PgSqlPromotionControlIntegrationTest {
             NODES.dataDirectory(), budget);
         follower.sql(runner, "alter system set wal_retrieve_retry_interval = '100ms'").compose(set -> {
             assertEquals(0, set.exitCode(), set.output());
-            return control(STANDBY).promote();
+            return promoteForFollow();
         }).compose(ignored -> control.follow(FOLLOWER, writer).transform(follow -> {
             assertTrue(follow.failed(), "A receiver that has not started replication through the slot was reported as "
                 + "following");
@@ -288,24 +316,24 @@ class PgSqlPromotionControlIntegrationTest {
         var control = control(FOLLOWER, follower.prefix(), PgSupervisedContainer.PG_CTL, "psql", Duration.ofSeconds(10));
         // A server-start option outranks the slot name that following installs, so the receiver streams from
         // the requested address through another slot. That slot exists on both writers.
-        createSlot(WRITER, "peegeeq_elsewhere").compose(ignored -> control(STANDBY).promote())
-            .compose(ignored -> durability(STANDBY).ensureSlots(List.of(FOLLOWER)))
-            .compose(ignored -> createSlot(STANDBY, "peegeeq_elsewhere"))
+        createSlot(WRITER, "peegeeq_elsewhere")
             .compose(ignored -> follower.forceStop(runner, directory))
             .compose(ignored -> follower.exec(runner, PgSupervisedContainer.PG_CTL, "start", "-D", directory, "-w",
                 "-l", follower.logFile(directory), "-o", "-c primary_slot_name=peegeeq_elsewhere"))
             .compose(started -> {
                 assertEquals(0, started.exitCode(), "Override start failed: " + started.output());
-                return control.follow(FOLLOWER, writerEndpoint()).transform(follow -> {
-                    assertTrue(follow.failed(), "A receiver that uses another slot was reported as following");
-                    assertInstanceOf(PgPromotionException.class, follow.cause());
-                    assertTrue(follow.cause().getMessage().startsWith("WAL receiver is not streaming from " + STANDBY
-                        + ":5432 through slot " + PgNodeConfig.slotName(FOLLOWER)), follow.cause().getMessage());
-                    assertTrue(follow.cause().getMessage().endsWith("last observed: streaming|" + STANDBY
-                        + "|5432|peegeeq_elsewhere|WalReceiverMain"), follow.cause().getMessage());
-                    return Future.<Void>succeededFuture();
-                });
-            }).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+                return promoteForFollow();
+            }).compose(ignored -> durability(STANDBY).ensureSlots(List.of(FOLLOWER)))
+            .compose(ignored -> createSlot(STANDBY, "peegeeq_elsewhere"))
+            .compose(ignored -> control.follow(FOLLOWER, writerEndpoint()).transform(follow -> {
+                assertTrue(follow.failed(), "A receiver that uses another slot was reported as following");
+                assertInstanceOf(PgPromotionException.class, follow.cause());
+                assertTrue(follow.cause().getMessage().startsWith("WAL receiver is not streaming from " + STANDBY
+                    + ":5432 through slot " + PgNodeConfig.slotName(FOLLOWER)), follow.cause().getMessage());
+                assertTrue(follow.cause().getMessage().endsWith("last observed: streaming|" + STANDBY
+                    + "|5432|peegeeq_elsewhere|WalReceiverMain"), follow.cause().getMessage());
+                return Future.<Void>succeededFuture();
+            })).onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
     }
 
     private Future<Void> createSlot(String nodeId, String slot) {
