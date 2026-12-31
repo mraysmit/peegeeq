@@ -1,4 +1,4 @@
-import { getApiUrl, getVersionedApiUrl } from './configService'
+import { getWebSocketUrl, getVersionedApiUrl } from './configService'
 
 /**
  * WebSocket service for real-time updates in PeeGeeQ Management UI
@@ -145,9 +145,8 @@ export const createSystemMonitoringService = (
     onDisconnect?: () => void,
     onReconnecting?: () => void
 ) => {
-    const baseUrl = getApiUrl('').replace('http://', 'ws://').replace('https://', 'wss://')
     const service = new WebSocketService({
-        url: `${baseUrl}/ws/monitoring`,
+        url: getWebSocketUrl('monitoring'),
         onMessage,
         onConnect,
         onDisconnect,

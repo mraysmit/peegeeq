@@ -2,7 +2,9 @@ import React, { useState, useEffect, useCallback } from 'react'
 import { Card, Form, Input, Button, Space, message, Alert, Typography, Divider, Badge, Row, Col, InputNumber, Switch } from 'antd'
 import { ApiOutlined, CheckCircleOutlined, CloseCircleOutlined, SyncOutlined, DisconnectOutlined, ThunderboltOutlined } from '@ant-design/icons'
 import {
+    deriveWebSocketBase,
     getBackendConfig,
+    getWebSocketUrl,
     saveBackendConfig,
     testRestConnection,
     testWebSocketConnection,
@@ -13,8 +15,13 @@ import {
 
 const { Title, Text } = Typography
 
+const reportCheckFailure = (error: unknown) => {
+    message.error(error instanceof Error ? error.message : 'Connection check failed')
+}
+
 const Settings: React.FC = () => {
     const [form] = Form.useForm()
+    const apiBase = Form.useWatch('apiUrl', form) ?? ''
     const [testing, setTesting] = useState(false)
     const [testResult, setTestResult] = useState<{ success: boolean; message: string } | null>(null)
     const [saving, setSaving] = useState(false)
@@ -87,7 +94,7 @@ const Settings: React.FC = () => {
 
             setPingWsLoading(true)
 
-            const wsUrl = `${apiUrl.replace('http', 'ws')}/ws/health`
+            const wsUrl = getWebSocketUrl('health', { apiUrl, wsUrl: form.getFieldValue('wsUrl') })
             const result = await testWebSocketConnection(wsUrl)
             setPingWsResult({
                 ...result,
@@ -150,7 +157,7 @@ const Settings: React.FC = () => {
         form.setFieldsValue(config)
 
         // Check current connection status
-        checkCurrentConnection()
+        checkCurrentConnection().catch(reportCheckFailure)
     }, [form])
 
     // Auto-ping for REST
@@ -158,7 +165,7 @@ const Settings: React.FC = () => {
         if (!restAutoPingEnabled || restPingInterval <= 0) return
 
         const interval = setInterval(() => {
-            handlePingRest()
+            handlePingRest().catch(reportCheckFailure)
         }, restPingInterval * 1000)
 
         return () => clearInterval(interval)
@@ -169,7 +176,7 @@ const Settings: React.FC = () => {
         if (!wsAutoPingEnabled || wsPingInterval <= 0) return
 
         const interval = setInterval(() => {
-            handlePingWebSocket()
+            handlePingWebSocket().catch(reportCheckFailure)
         }, wsPingInterval * 1000)
 
         return () => clearInterval(interval)
@@ -180,7 +187,7 @@ const Settings: React.FC = () => {
         if (!sseAutoPingEnabled || ssePingInterval <= 0) return
 
         const interval = setInterval(() => {
-            handlePingSSE()
+            handlePingSSE().catch(reportCheckFailure)
         }, ssePingInterval * 1000)
 
         return () => clearInterval(interval)
@@ -224,7 +231,7 @@ const Settings: React.FC = () => {
 
             const config: BackendConfig = {
                 apiUrl: values.apiUrl,
-                wsUrl: values.wsUrl
+                wsUrl: values.wsUrl?.trim() || undefined
             }
 
             saveBackendConfig(config)
@@ -247,11 +254,8 @@ const Settings: React.FC = () => {
     const handleReset = async () => {
         resetBackendConfig()
         const defaultConfig = getBackendConfig()
-        form.setFieldsValue(defaultConfig)
+        form.setFieldsValue({ ...defaultConfig, wsUrl: undefined })
         setTestResult(null)
-
-        // Save the default config to localStorage
-        saveBackendConfig(defaultConfig)
 
         // Dispatch custom event to notify other components
         window.dispatchEvent(new CustomEvent('peegeeq-config-changed', { detail: defaultConfig }))
@@ -308,10 +312,10 @@ const Settings: React.FC = () => {
                             { required: true, message: 'Please enter the API URL' },
                             { type: 'url', message: 'Please enter a valid URL' }
                         ]}
-                        extra="The base URL of the PeeGeeQ REST API (e.g., http://localhost:8080)"
+                        extra="The base URL of the PeeGeeQ REST API"
                     >
                         <Input
-                            placeholder="http://localhost:8080"
+                            placeholder="https://api.example.com"
                             data-testid="api-url-input"
                         />
                     </Form.Item>
@@ -319,13 +323,16 @@ const Settings: React.FC = () => {
                     <Form.Item
                         label="WebSocket URL (Optional)"
                         name="wsUrl"
+                        getValueProps={value => ({ value: value ?? deriveWebSocketBase(apiBase) })}
                         rules={[
-                            { type: 'url', message: 'Please enter a valid WebSocket URL' }
+                            { validator: async (_, wsUrl) => {
+                                if (wsUrl?.trim()) getWebSocketUrl('health', { apiUrl: apiBase, wsUrl })
+                            } }
                         ]}
-                        extra="The WebSocket URL for real-time updates (e.g., ws://localhost:8080/ws)"
+                        extra="Leave blank to follow the API URL. A separate WebSocket server can include a path ending in /ws."
                     >
                         <Input
-                            placeholder="ws://localhost:8080/ws"
+                            placeholder="wss://events.example.com/ws"
                             data-testid="ws-url-input"
                         />
                     </Form.Item>

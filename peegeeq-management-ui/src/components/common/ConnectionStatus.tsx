@@ -1,6 +1,6 @@
-import { useState, useEffect } from 'react'
-import { Badge, Tooltip } from 'antd'
-import { getBackendConfig, getVersionedApiUrl } from '../../services/configService'
+import { useState, useEffect, useRef } from 'react'
+import { Badge, message, Tooltip } from 'antd'
+import { getBackendConfig, getVersionedApiUrl, getWebSocketUrl } from '../../services/configService'
 
 interface ConnectionStatusProps {
     className?: string
@@ -12,7 +12,7 @@ const ConnectionStatus = ({ className }: ConnectionStatusProps) => {
     const [isSseConnected, setIsSseConnected] = useState(false)
     const [lastPing, setLastPing] = useState<Date | null>(null)
     const [currentUrl, setCurrentUrl] = useState<string>('')
-    const [wsInstance, setWsInstance] = useState<WebSocket | null>(null)
+    const wsInstance = useRef<WebSocket | null>(null)
 
     // Check REST API connection status
     const checkRestConnection = async () => {
@@ -46,19 +46,18 @@ const ConnectionStatus = ({ className }: ConnectionStatusProps) => {
     // Check WebSocket connection status
     const checkWsConnection = () => {
         try {
-            const config = getBackendConfig()
-            const wsUrl = `${config.apiUrl.replace('http', 'ws')}/ws/health`
+            wsInstance.current?.close()
+            wsInstance.current = null
+            setIsWsConnected(false)
+            const wsUrl = getWebSocketUrl('health')
 
             console.log(`[ConnectionStatus] Checking WebSocket connection to: ${wsUrl}`)
 
-            // Close existing connection if any
-            if (wsInstance) {
-                wsInstance.close()
-            }
-
             const ws = new WebSocket(wsUrl)
+            wsInstance.current = ws
 
             ws.onopen = () => {
+                if (wsInstance.current !== ws) return
                 console.log(`[ConnectionStatus] WebSocket Connected to: ${wsUrl}`)
                 setIsWsConnected(true)
                 // Close immediately after confirming connection
@@ -66,16 +65,14 @@ const ConnectionStatus = ({ className }: ConnectionStatusProps) => {
             }
 
             ws.onerror = (error) => {
+                if (wsInstance.current !== ws) return
                 console.log(`[ConnectionStatus] WebSocket Error:`, error)
                 setIsWsConnected(false)
             }
 
             ws.onclose = () => {
-                console.log(`[ConnectionStatus] WebSocket Closed`)
-                // Don't set to false here - we already confirmed connection in onopen
+                if (wsInstance.current === ws) wsInstance.current = null
             }
-
-            setWsInstance(ws)
         } catch (error) {
             console.log(`[ConnectionStatus] WebSocket Error:`, error)
             setIsWsConnected(false)
@@ -117,33 +114,27 @@ const ConnectionStatus = ({ className }: ConnectionStatusProps) => {
     }
 
     useEffect(() => {
-        // Initial check
-        checkRestConnection()
-        checkWsConnection()
-        checkSseConnection()
-
-        // Check every 10 seconds (more frequent for better UX)
-        const interval = setInterval(() => {
-            checkRestConnection()
-            // Don't recheck WebSocket/SSE automatically - they maintain their own connections
-        }, 10000)
+        const refreshRest = () => {
+            checkRestConnection().catch(error => {
+                message.error(error instanceof Error ? error.message : 'REST connection check failed')
+            })
+        }
 
         // Listen for config changes (when config is saved in Settings)
         const handleConfigChange = () => {
-            console.log('[ConnectionStatus] Config changed event received, rechecking...')
-            checkRestConnection()
+            refreshRest()
             checkWsConnection()
             checkSseConnection()
         }
+        handleConfigChange()
+        const interval = setInterval(refreshRest, 10000)
         window.addEventListener('peegeeq-config-changed', handleConfigChange)
 
         return () => {
             clearInterval(interval)
             window.removeEventListener('peegeeq-config-changed', handleConfigChange)
-            // Clean up WebSocket
-            if (wsInstance) {
-                wsInstance.close()
-            }
+            wsInstance.current?.close()
+            wsInstance.current = null
         }
     }, []) // Empty deps is OK now - functions always get fresh config
 

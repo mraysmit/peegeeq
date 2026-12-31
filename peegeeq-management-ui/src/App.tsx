@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { BrowserRouter as Router, Routes, Route, Link, useLocation } from 'react-router-dom'
+import { BrowserRouter, HashRouter, Routes, Route, Link, useLocation } from 'react-router-dom'
 import { Layout, Menu } from 'antd'
 import {
   DashboardOutlined,
@@ -35,6 +35,7 @@ import Header from './components/layout/Header'
 import ErrorBoundary from './components/common/ErrorBoundary'
 
 const { Content, Sider } = Layout
+const Router = import.meta.env.MODE === 'embedded' ? HashRouter : BrowserRouter
 
 // Navigation component that uses the current location
 function Navigation() {

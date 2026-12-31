@@ -18,26 +18,21 @@ checks only keys that start with `peegeeq.`: three profiles (`bitemporal-optimiz
 code reads. A profile entry is therefore evidence that a key is in the inventory, but behavioral
 support is established by the production call site and a non-default test—not by the file alone.
 
-`peegeeq-examples/src/main/resources` ships four profile files of its own, in two groups:
+`peegeeq-examples/src/main/resources` contains two application templates and two example profiles.
 
-- `peegeeq-development.properties` and `peegeeq-production.properties` carry the same names as
-  bundled profiles. Their database, pool and queue keys are `peegeeq.db.*`,
-  `peegeeq.connection.*` and similar spellings that the loader does not read.
+- `application-templates/peegeeq-development.properties` and
+  `application-templates/peegeeq-production.properties` illustrate application-specific
+  settings. Keep them in that subdirectory. The loader reads profiles from the classpath root,
+  where `peegeeq-db` supplies both development and production profiles.
 - `peegeeq-demo.properties` and `peegeeq-staging.properties` use canonical keys and the
   circuit-breaker compatibility aliases, plus keys the loader does not read. Among them are
   `peegeeq.database.pool.auto-commit` and keys of the
   `migration.*`, `performance.*`, `backpressure.*` and `maintenance.*` families listed as
   UNSUPPORTED below.
 
-The loader reads a profile with `Class.getResourceAsStream`, which returns the first match on the
-classpath. On a classpath where the `peegeeq-examples` resources come before `peegeeq-db`,
-`development` and `production` load the examples files instead of the bundled profiles (read in
-code, not run). The examples production file holds placeholders with no defaults:
-`${PEEGEEQ_DB_URL}`, `${PEEGEEQ_DB_USERNAME}`, `${PEEGEEQ_DB_PASSWORD}`, `${PEEGEEQ_POOL_SIZE}` and
-`${PEEGEEQ_CONSUMER_THREADS}`. Under that shadowing, a caller that supplies only the `DB_*`
-overrides of the bundled production profile gets `IllegalStateException`.
-`ConfigurationValidationTest` in `peegeeq-examples` depends on the shadowing: it overrides the
-`peegeeq.db.*` keys of the examples file (read in code, not run). Defect D40 records this.
+`ConfigurationValidationTest` in `peegeeq-examples` checks that each development and
+production profile appears once at the classpath root and has a separate application template.
+It verifies the production profile with explicit `DB_*` overrides.
 
 Statuses in this guide mean:
 

@@ -11,11 +11,13 @@ export interface BackendConfig {
     wsUrl?: string
 }
 
-export const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8088'
+export const resolveApiBaseUrl = (mode: string, override?: string): string =>
+    override || (mode === 'embedded' ? window.location.origin : 'http://127.0.0.1:8088')
+
+export const API_BASE_URL = resolveApiBaseUrl(import.meta.env.MODE, import.meta.env.VITE_API_URL)
 
 const DEFAULT_CONFIG: BackendConfig = {
-    apiUrl: API_BASE_URL,
-    wsUrl: API_BASE_URL.replace(/^http/, 'ws')
+    apiUrl: API_BASE_URL
 }
 
 /**
@@ -25,7 +27,15 @@ export const getBackendConfig = (): BackendConfig => {
     try {
         const stored = localStorage.getItem(CONFIG_STORAGE_KEY)
         if (stored) {
-            return JSON.parse(stored)
+            const config = JSON.parse(stored) as BackendConfig | null
+            if (typeof config?.apiUrl !== 'string' || !config.apiUrl.trim()) {
+                throw new Error('Missing API URL in saved configuration')
+            }
+            if (config.wsUrl && (typeof config.wsUrl !== 'string' || !validWebSocketBase(config.wsUrl.trim()))) {
+                console.error('Invalid saved WebSocket URL. Using the saved API host.')
+                return { apiUrl: config.apiUrl }
+            }
+            return config
         }
     } catch (error) {
         console.error('Failed to load backend config:', error)
@@ -184,6 +194,23 @@ export const getApiUrl = (endpoint: string, baseUrl?: string): string => {
     }
     const path = endpoint.startsWith('/') ? endpoint : `/${endpoint}`
     return `${effectiveBaseUrl}${path}`
+}
+
+export const deriveWebSocketBase = (apiUrl: string): string => apiUrl.replace(/^http/i, 'ws')
+
+const validWebSocketBase = (base: string): boolean =>
+    /^wss?:\/\//i.test(base) && URL.canParse(base) && !/[?#]/.test(base)
+
+/** Accept a WebSocket origin or a proxied base path ending in /ws. */
+export const getWebSocketUrl = (endpoint: 'health' | 'monitoring', config = getBackendConfig()): string => {
+    const base = config.wsUrl?.trim() || deriveWebSocketBase(config.apiUrl)
+    if (!validWebSocketBase(base)) {
+        throw new Error('Enter a valid ws:// or wss:// WebSocket URL without a query or fragment')
+    }
+    const url = new URL(base)
+    const path = url.pathname.replace(/\/+$/, '')
+    url.pathname = `${path}${path.endsWith('/ws') ? '' : '/ws'}/${endpoint}`
+    return url.toString()
 }
 
 /**

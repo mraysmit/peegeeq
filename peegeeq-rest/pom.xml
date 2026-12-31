@@ -138,6 +138,41 @@
 
     <build>
         <plugins>
+            <!-- REST owns the embedded build so that a standalone reactor slice also packages current assets. -->
+            <plugin>
+                <groupId>com.github.eirslett</groupId>
+                <artifactId>frontend-maven-plugin</artifactId>
+                <version>${frontend-maven-plugin.version}</version>
+                <configuration>
+                    <workingDirectory>${project.basedir}/../peegeeq-management-ui</workingDirectory>
+                    <installDirectory>${project.basedir}/../peegeeq-management-ui</installDirectory>
+                    <nodeVersion>${node.version}</nodeVersion>
+                    <npmVersion>${npm.version}</npmVersion>
+                </configuration>
+                <executions>
+                    <execution>
+                        <id>console-toolchain</id>
+                        <phase>initialize</phase>
+                        <goals><goal>install-node-and-npm</goal></goals>
+                    </execution>
+                    <execution>
+                        <id>console-dependencies</id>
+                        <phase>initialize</phase>
+                        <goals><goal>npm</goal></goals>
+                        <configuration>
+                            <arguments>install --no-save --no-audit --no-fund --prefer-offline</arguments>
+                        </configuration>
+                    </execution>
+                    <execution>
+                        <id>embedded-console</id>
+                        <phase>generate-resources</phase>
+                        <goals><goal>npm</goal></goals>
+                        <configuration>
+                            <arguments>run build -- --mode embedded --outDir ../peegeeq-rest/target/classes/webroot</arguments>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-compiler-plugin</artifactId>

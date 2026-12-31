@@ -124,20 +124,14 @@ Full call-propagation detail: `docs-design/analysis/PEEGEEQ_CALL_PROPAGATION_GUI
 - The UI's runtime backend URL comes from `src/services/configService.ts`; its default is
   `http://127.0.0.1:8088` (L15) and the value is persisted in `localStorage`.
 
-### Production
+### Embedded console
 
-- `npm run build` writes static files to `../peegeeq-rest/src/main/resources/webroot`
-  (`vite.config.ts` L32).
-- `peegeeq-rest` serves them at `/ui/*` and redirects `/` to `/ui/`
-  (`PeeGeeQRestServer.createRouter`).
-- Same origin; CORS is not needed for the bundled UI.
-
-### Known port inconsistency in the code
-
-`src/api/endpoints.ts` L7 declares `API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:8080'`.
-That fallback (`8080`) differs from the `configService.ts` default (`127.0.0.1:8088`) and from
-`rest-server.json` (`8088`). This is recorded here as an inconsistency in the code. It is not
-fixed by this document.
+- Maven builds the management UI in embedded mode during `peegeeq-rest` resource generation.
+  Vite writes the current assets to `peegeeq-rest/target/classes/webroot`.
+- The REST server redirects `/` to `/ui/` and serves all assets under `/ui/`.
+  Hash routing keeps page reloads on that path.
+- The embedded console uses the page origin by default. Include that exact origin, including
+  the port, in the REST server's `allowedOrigins`. The browser sends it when loading modules.
 
 ## Technology stack
 
@@ -320,11 +314,12 @@ There is no theme or user-preference context.
 
 ### Base URL resolution
 
-1. `configService.ts` returns the stored backend config or `DEFAULT_CONFIG`
-   (`apiUrl: 'http://127.0.0.1:8088'`, `wsUrl: 'ws://127.0.0.1:8088'`, L14-16).
+1. `configService.ts` uses the saved API URL, then `VITE_API_URL`, then the mode default.
+   The standalone default is `http://127.0.0.1:8088`.
 2. `apiBase.ts` builds the RTK Query `baseUrl` as `<apiUrl>/api/v1` (L16).
 3. `PeeGeeQClient.ts` and `websocketService.ts` resolve URLs the same way at call time.
-4. `endpoints.ts` L7 still carries the unused `8080` fallback described above.
+4. Health and monitoring use the WebSocket override when present. Otherwise they derive
+   the WebSocket URL from the API URL.
 
 ### Error handling
 
@@ -533,7 +528,8 @@ Open `http://localhost:3000`. The Vite proxy forwards `/api` and `/ws` to port 8
 npm run build
 ```
 
-Output goes to `../peegeeq-rest/src/main/resources/webroot`.
+This command builds the standalone UI in `dist`. To include the console in the REST JAR,
+run `mvn package -pl :peegeeq-rest -am` from the repository root.
 
 ### Code quality and tests (`package.json` scripts)
 

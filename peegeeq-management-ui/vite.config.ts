@@ -11,6 +11,7 @@ logger.error = (msg, options) => {
 
 // https://vitejs.dev/config/
 export default defineConfig(({ mode }) => ({
+  base: mode === 'embedded' ? '/ui/' : '/',
   customLogger: logger,
   plugins: [react()],
   server: {
@@ -29,9 +30,8 @@ export default defineConfig(({ mode }) => ({
     }
   },
   build: {
-    outDir: '../peegeeq-rest/src/main/resources/webroot',
     emptyOutDir: true,
-    sourcemap: true,
+    sourcemap: mode !== 'embedded',
     chunkSizeWarningLimit: 1500,
     rollupOptions: {
       output: {

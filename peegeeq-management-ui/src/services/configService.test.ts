@@ -4,6 +4,8 @@ import {
     saveBackendConfig,
     getApiUrl,
     getVersionedApiUrl,
+    getWebSocketUrl,
+    resolveApiBaseUrl,
     resetBackendConfig,
     BackendConfig
 } from './configService'
@@ -13,12 +15,42 @@ describe('configService', () => {
         localStorage.clear()
     })
 
+    it('uses the page origin for an embedded console unless overridden', () => {
+        expect(resolveApiBaseUrl('embedded')).toBe(window.location.origin)
+        expect(resolveApiBaseUrl('embedded', 'https://api.example.com')).toBe('https://api.example.com')
+        expect(resolveApiBaseUrl('development')).toBe('http://127.0.0.1:8088')
+    })
+
+    describe('getWebSocketUrl', () => {
+        it('derives a secure WebSocket address from the current API when the override is absent or empty', () => {
+            saveBackendConfig({ apiUrl: 'https://api.example.com/gateway/' })
+            expect(getWebSocketUrl('health')).toBe('wss://api.example.com/gateway/ws/health')
+            expect(getWebSocketUrl('monitoring', { apiUrl: 'http://api.example.com/', wsUrl: '' }))
+                .toBe('ws://api.example.com/ws/monitoring')
+        })
+
+        it('accepts a separate origin or a WebSocket base ending in /ws/', () => {
+            const apiUrl = 'https://api.example.com'
+            saveBackendConfig({ apiUrl, wsUrl: 'wss://events.example.com/' })
+            expect(getWebSocketUrl('monitoring')).toBe('wss://events.example.com/ws/monitoring')
+            expect(getWebSocketUrl('health', { apiUrl, wsUrl: 'wss://other.example.com/proxy/ws/' }))
+                .toBe('wss://other.example.com/proxy/ws/health')
+            expect(getVersionedApiUrl('health')).toBe('https://api.example.com/api/v1/health')
+            expect(getWebSocketUrl('health', { apiUrl, wsUrl: 'ws://ws' })).toBe('ws://ws/ws/health')
+        })
+
+        it.each(['https://api.example.com', 'ws://', 'ws://bad host', 'ws://events.example.com/#fragment'])(
+            'rejects an invalid WebSocket override %s', (wsUrl) => {
+                expect(() => getWebSocketUrl('health', { apiUrl: 'https://api.example.com', wsUrl }))
+                    .toThrow(/WebSocket URL/)
+            })
+    })
+
     describe('getBackendConfig', () => {
         it('should return default config when nothing is stored', () => {
             const config = getBackendConfig()
             expect(config).toEqual({
-                apiUrl: 'http://127.0.0.1:8088',
-                wsUrl: 'ws://127.0.0.1:8088'
+                apiUrl: 'http://127.0.0.1:8088'
             })
         })
 
@@ -38,9 +70,20 @@ describe('configService', () => {
 
             const config = getBackendConfig()
             expect(config).toEqual({
-                apiUrl: 'http://127.0.0.1:8088',
-                wsUrl: 'ws://127.0.0.1:8088'
+                apiUrl: 'http://127.0.0.1:8088'
             })
+        })
+
+        it('keeps the saved API when a legacy WebSocket value is invalid', () => {
+            localStorage.setItem('peegeeq_backend_config', JSON.stringify({
+                apiUrl: 'https://api.example.com', wsUrl: 'https://events.example.com'
+            }))
+            expect(getWebSocketUrl('monitoring')).toBe('wss://api.example.com/ws/monitoring')
+        })
+
+        it('falls back to the configured default when storage contains null', () => {
+            localStorage.setItem('peegeeq_backend_config', 'null')
+            expect(getWebSocketUrl('health')).toBe('ws://127.0.0.1:8088/ws/health')
         })
     })
 

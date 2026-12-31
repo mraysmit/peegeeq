@@ -16,12 +16,6 @@
     <name>PeeGeeQ Management UI</name>
     <description>Web-based administration interface for PeeGeeQ</description>
 
-    <properties>
-        <node.version>v22.12.0</node.version>
-        <npm.version>10.2.4</npm.version>
-        <frontend-maven-plugin.version>1.15.1</frontend-maven-plugin.version>
-    </properties>
-
     <build>
         <plugins>
             <plugin>
@@ -55,18 +49,6 @@
                         </configuration>
                     </execution>
 
-                    <!-- Build the application - skip by default, enable in package phase -->
-                    <execution>
-                        <id>npm-build</id>
-                        <goals>
-                            <goal>npm</goal>
-                        </goals>
-                        <phase>package</phase>
-                        <configuration>
-                            <arguments>run build</arguments>
-                            <skip>true</skip>
-                        </configuration>
-                    </execution>
                 </executions>
             </plugin>
         </plugins>

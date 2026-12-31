@@ -1,17 +1,27 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, useLocation } from 'react-router-dom'
 import Header from './Header'
+import Settings from '../../pages/Settings'
+import { getBackendConfig, saveBackendConfig } from '../../services/configService'
+import { createSystemMonitoringService } from '../../services/websocketService'
 import { useManagementStore } from '../../stores/managementStore'
 
 class BrowserWebSocketFake {
+  static urls: string[] = []
+  static failure: 'constructor' | 'connection' | null = null
   onopen: (() => void) | null = null
   onerror: ((event: Event) => void) | null = null
   onclose: (() => void) | null = null
 
   constructor(readonly url: string) {
-    queueMicrotask(() => this.onopen?.())
+    BrowserWebSocketFake.urls.push(url)
+    if (BrowserWebSocketFake.failure === 'constructor') throw new Error('WebSocket unavailable')
+    queueMicrotask(() => {
+      if (BrowserWebSocketFake.failure === 'connection') this.onerror?.(new Event('error'))
+      else this.onopen?.()
+    })
   }
 
   close(): void {
@@ -42,6 +52,8 @@ const originalEventSource = globalThis.EventSource
 describe('Header', () => {
   beforeEach(() => {
     localStorage.clear()
+    BrowserWebSocketFake.urls = []
+    BrowserWebSocketFake.failure = null
     useManagementStore.setState({ notifications: [], unreadCount: 0 })
     globalThis.fetch = async () => new Response('{"status":"UP"}', {
       status: 200,
@@ -56,6 +68,51 @@ describe('Header', () => {
     globalThis.WebSocket = originalWebSocket
     if (originalEventSource) globalThis.EventSource = originalEventSource
     else delete (globalThis as { EventSource?: typeof EventSource }).EventSource
+  })
+
+  it('uses the selected WebSocket endpoint for the settings check, header and monitoring', async () => {
+    const user = userEvent.setup()
+    render(<MemoryRouter><Header /><Settings /></MemoryRouter>)
+    await waitFor(() => expect(screen.getByTestId('connection-status').textContent).toContain('Online'))
+    const input = screen.getByTestId('ws-url-input') as HTMLInputElement
+    expect(input.value).toBe('ws://127.0.0.1:8088')
+    fireEvent.change(input, { target: { value: 'wss://events.example.com/proxy/ws/' } })
+    await user.click(screen.getByTestId('ping-ws-btn'))
+    expect((await screen.findByTestId('ping-ws-result')).textContent).toContain('WebSocket connected')
+    expect(BrowserWebSocketFake.urls.at(-1)).toBe('wss://events.example.com/proxy/ws/health')
+    expect(getBackendConfig().wsUrl).toBeUndefined()
+    await user.click(screen.getByTestId('save-settings-btn'))
+    await waitFor(() => expect(BrowserWebSocketFake.urls).toEqual([
+      'ws://127.0.0.1:8088/ws/health',
+      'wss://events.example.com/proxy/ws/health',
+      'wss://events.example.com/proxy/ws/health',
+    ]))
+    const monitoring = createSystemMonitoringService()
+    try {
+      expect(BrowserWebSocketFake.urls.at(-1)).toBe('wss://events.example.com/proxy/ws/monitoring')
+    } finally {
+      monitoring.disconnect()
+    }
+    await user.click(screen.getByTestId('reset-settings-btn'))
+    expect(input.value).toBe('ws://127.0.0.1:8088')
+    expect(BrowserWebSocketFake.urls.at(-1)).toBe('ws://127.0.0.1:8088/ws/health')
+  })
+
+  it('follows an API URL edit without persisting a derived WebSocket override', async () => {
+    const user = userEvent.setup()
+    render(<Settings />)
+    fireEvent.change(screen.getByTestId('api-url-input'), { target: { value: 'https://api.example.com' } })
+    expect((screen.getByTestId('ws-url-input') as HTMLInputElement).value).toBe('wss://api.example.com')
+    await user.click(screen.getByTestId('save-settings-btn'))
+    await waitFor(() => expect(getBackendConfig()).toEqual({ apiUrl: 'https://api.example.com' }))
+  })
+
+  it.each(['constructor', 'connection'] as const)('reports a WebSocket %s failure for the saved host', async (failure) => {
+    BrowserWebSocketFake.failure = failure
+    saveBackendConfig({ apiUrl: 'https://api.example.com', wsUrl: 'wss://events.example.com' })
+    render(<MemoryRouter><Header /></MemoryRouter>)
+    await waitFor(() => expect(screen.getByTestId('connection-status').textContent).toContain('REST ✓ WS ✗ SSE ✓'))
+    expect(BrowserWebSocketFake.urls).toEqual(['wss://events.example.com/ws/health'])
   })
 
   it.each([
