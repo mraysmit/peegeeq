@@ -3,8 +3,10 @@ package dev.mars.peegeeq.failover;
 import io.vertx.core.Future;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -23,6 +25,13 @@ import java.util.Optional;
 public final class PgCtlProcessControl implements PgProcessControl {
     private static final Logger logger = LoggerFactory.getLogger(PgCtlProcessControl.class);
     private static final String INHIBITOR = "/standby.signal";
+    // Match the command transport in PgSqlConfigurationControl. Only a safe path and base64 payload
+    // cross the shell boundary. Write beside the target so that replacement is atomic.
+    private static final String WRITE_RECOVERY =
+        "umask 077; tmp=$(mktemp $2.XXXXXX) || exit 1; trap 'rm -f $tmp' EXIT; "
+        + "sed -e '/^[[:space:]]*primary_conninfo[[:space:]]*=/d' "
+        + "-e '/^[[:space:]]*primary_slot_name[[:space:]]*=/d' $2 > $tmp "
+        + "&& printf %s $1 | base64 -d >> $tmp && mv -f $tmp $2";
     private static final int EXIT_RUNNING = 0;
     private static final int EXIT_STOPPED = 3;
     // pg_ctl status exits 4 for a path that does not exist and for a directory that is not a database cluster.
@@ -127,7 +136,7 @@ public final class PgCtlProcessControl implements PgProcessControl {
      * first recovered by a start in recovery, with the inhibitor in place and no primary connection, and a fast stop
      * (plan §9.32, check 3). The configuration files are saved before {@code pg_rewind}. Afterwards, whatever its
      * outcome, the inhibitor is recreated, because a rewind removes it (check 4), and the saved files are restored. The
-     * saved copy is removed only after a successful rewind.
+     * saved copy is removed only after the rewound node has its own connection and slot for recovery.
      */
     @Override
     public Future<Void> rewind(PgWriterEndpoint source, String nodeId, Duration budget) {
@@ -148,8 +157,10 @@ public final class PgCtlProcessControl implements PgProcessControl {
             .compose(ignored -> bounded(limit, remaining -> run(remaining, pgRewind, "-D", dataDirectory, "-R",
                     "--source-server", sourceServer))
                 .map(result -> requireSuccess(result, "pg_rewind"))
-                .transform(rewound -> afterRewind(limit, rewound.succeeded())
-                    .transform(after -> firstFailure(rewound, after))));
+                .transform(rewound -> afterRewind(limit)
+                    .transform(after -> firstFailure(rewound, after))))
+            .compose(ignored -> configureRecovery(limit, source, nodeId))
+            .compose(ignored -> removeSavedConfiguration(limit));
     }
 
     /**
@@ -287,15 +298,28 @@ public final class PgCtlProcessControl implements PgProcessControl {
 
     /**
      * After a rewind: recreates the inhibitor and restores the saved configuration files, each step run
-     * even when the other fails; removes the saved copy only when the rewind succeeded and both steps did.
+     * even when the other fails.
      */
-    private Future<Void> afterRewind(Budget budget, boolean rewound) {
+    private Future<Void> afterRewind(Budget budget) {
         Future<Void> inhibited = bounded(budget, this::inhibit);
         return inhibited.transform(inhibit -> restoreConfiguration(budget, dataDirectory)
-            .transform(restore -> {
-                Future<Void> both = firstFailure(inhibit, restore);
-                return both.failed() || !rewound ? both : removeSavedConfiguration(budget);
-            }));
+            .transform(restore -> firstFailure(inhibit, restore)));
+    }
+
+    /**
+     * A rewound standby can need WAL from the new writer before it accepts SQL. The later follow
+     * operation cannot provide that first connection. Preserve the restored node settings except
+     * for the two replication settings derived from the verified source and the local identity.
+     */
+    private Future<Void> configureRecovery(Budget budget, PgWriterEndpoint source, String nodeId) {
+        if (!dataDirectory.matches("[A-Za-z0-9_./-]+") || dataDirectory.startsWith("-")) {
+            return Future.failedFuture(new PgProcessControlException("Unsafe recovery configuration path"));
+        }
+        String settings = "\nprimary_conninfo = '" + source.connectionInfo(nodeId) + "'\n"
+            + "primary_slot_name = '" + PgNodeConfig.slotName(nodeId) + "'\n";
+        String encoded = Base64.getEncoder().encodeToString(settings.getBytes(StandardCharsets.UTF_8));
+        return step(budget, "Installing recovery settings", "sh", "-c", WRITE_RECOVERY,
+            "peegeeq-recovery", encoded, dataDirectory + "/postgresql.auto.conf");
     }
 
     private Future<Void> removeSavedConfiguration(Budget budget) {
@@ -496,17 +520,19 @@ public final class PgCtlProcessControl implements PgProcessControl {
         }
         List<String> full = new ArrayList<>(commandPrefix);
         full.addAll(List.of(command));
-        return runner.run(full, timeout).transform(outcome -> {
-            if (outcome.failed()) {
-                return Future.failedFuture(outcome.cause() instanceof PgProcessControlException
-                    ? outcome.cause()
-                    : new PgProcessControlException("Command failed: " + command[0], outcome.cause()));
-            }
-            if (outcome.result() == null) {
-                return Future.failedFuture(new PgProcessControlException("Command returned no result: " + command[0]));
-            }
-            return Future.succeededFuture(outcome.result());
-        });
+        return Future.succeededFuture()
+            .compose(ignored -> Objects.requireNonNull(runner.run(full, timeout), "Missing command future"))
+            .transform(outcome -> {
+                if (outcome.failed()) {
+                    return Future.failedFuture(outcome.cause() instanceof PgProcessControlException
+                        ? outcome.cause()
+                        : new PgProcessControlException("Command failed: " + command[0], outcome.cause()));
+                }
+                if (outcome.result() == null) {
+                    return Future.failedFuture(new PgProcessControlException("Command returned no result: " + command[0]));
+                }
+                return Future.succeededFuture(outcome.result());
+            });
     }
 
     private static Void requireSuccess(PgCommandResult result, String action) {

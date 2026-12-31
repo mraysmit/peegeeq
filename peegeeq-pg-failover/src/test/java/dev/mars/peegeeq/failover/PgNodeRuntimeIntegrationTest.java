@@ -16,6 +16,7 @@ import io.vertx.core.http.HttpClientOptions;
 import io.vertx.core.http.HttpServer;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
+import io.vertx.ext.web.client.HttpRequest;
 import io.vertx.ext.web.client.WebClient;
 import io.vertx.junit5.VertxExtension;
 import io.vertx.junit5.VertxTestContext;
@@ -659,7 +660,7 @@ class PgNodeRuntimeIntegrationTest {
     }
 
     private Future<Void> verifyServing(String id) {
-        return client.get(readPort(id), HOST, "/node").bearerTokenAuthentication(readTokens.get(id))
+        return supervisorRead(id, "/node")
             .timeout(5000).send().map(reply -> {
                 assertEquals(200, reply.statusCode(), reply.bodyAsString());
                 var node = reply.bodyAsJsonObject();
@@ -674,7 +675,7 @@ class PgNodeRuntimeIntegrationTest {
     }
 
     private Future<Void> unavailableControl() {
-        return client.get(readPort(WRITER), HOST, "/cluster").bearerTokenAuthentication(readTokens.get(WRITER))
+        return supervisorRead(WRITER, "/cluster")
             .timeout(5000).send().map(reply -> {
                 assertEquals(503, reply.statusCode(), reply.bodyAsString());
                 var body = reply.bodyAsJsonObject();
@@ -692,7 +693,7 @@ class PgNodeRuntimeIntegrationTest {
 
     /** A running standby. A former writer keeps its closed grant; a node that never served has none. */
     private Future<Void> verifyStandby(String id, String grantState) {
-        return client.get(readPort(id), HOST, "/node").bearerTokenAuthentication(readTokens.get(id))
+        return supervisorRead(id, "/node")
             .timeout(5000).send().map(reply -> {
                 assertEquals(200, reply.statusCode(), reply.bodyAsString());
                 var node = reply.bodyAsJsonObject();
@@ -1020,7 +1021,7 @@ class PgNodeRuntimeIntegrationTest {
             assertEquals(policy, PgDurabilityPolicy.fromJson(intent.getJsonObject("durabilityPolicy")));
             var grant = new PgWriterGrant(PgFailoverMode.AUTOMATIC, generation, intent.getString("operationId"),
                 policy.revision(), writer, PgGrantState.OPEN);
-            return client.get(readPort(writer), HOST, "/node").bearerTokenAuthentication(readTokens.get(writer))
+            return supervisorRead(writer, "/node")
                 .timeout(5000).send().map(reply -> {
                     assertEquals(200, reply.statusCode(), reply.bodyAsString());
                     var node = reply.bodyAsJsonObject();
@@ -1070,7 +1071,7 @@ class PgNodeRuntimeIntegrationTest {
     }
 
     private Future<Void> verifyClosed(String id) {
-        return client.get(readPort(id), HOST, "/node").bearerTokenAuthentication(readTokens.get(id))
+        return supervisorRead(id, "/node")
             .timeout(5000).send().map(reply -> {
                 assertEquals(200, reply.statusCode(), reply.bodyAsString());
                 var node = reply.bodyAsJsonObject();
@@ -1208,8 +1209,7 @@ class PgNodeRuntimeIntegrationTest {
 
     private Future<Void> awaitPositions(Vertx vertx) {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
-        return AsyncLoop.repeatWhile(() -> client.get(readPort(WRITER), HOST, "/cluster")
-            .bearerTokenAuthentication(readTokens.get(WRITER)).timeout(5000).send().compose(reply -> {
+        return AsyncLoop.repeatWhile(() -> supervisorRead(WRITER, "/cluster").timeout(5000).send().compose(reply -> {
                 assertEquals(200, reply.statusCode());
                 var members = reply.bodyAsJsonObject().getJsonArray("members");
                 if (members.getJsonObject(1).getJsonObject("position") != null
@@ -2116,6 +2116,13 @@ class PgNodeRuntimeIntegrationTest {
         return nodes.containsKey(id) ? nodes.get(id).readPort() : child.readPort(id);
     }
 
+    /** A stopped child must not leave idle status connections in the test client's pool. */
+    private HttpRequest<Buffer> supervisorRead(String id, String path) {
+        var get = client.get(readPort(id), HOST, path).bearerTokenAuthentication(readTokens.get(id));
+        if (child != null && id.equals(child.nodeId())) get.putHeader("Connection", "close");
+        return get;
+    }
+
     private int editPort(String id) {
         return nodes.containsKey(id) ? nodes.get(id).editPort() : child.editPort(id);
     }
@@ -2130,7 +2137,7 @@ class PgNodeRuntimeIntegrationTest {
     }
 
     private Future<JsonObject> current(String id) {
-        return client.get(readPort(id), HOST, "/cluster").bearerTokenAuthentication(readTokens.get(id))
+        return supervisorRead(id, "/cluster")
             .timeout(5000).send().map(reply -> {
                 assertEquals(200, reply.statusCode(), reply.bodyAsString());
                 return reply.bodyAsJsonObject().getJsonObject("control");

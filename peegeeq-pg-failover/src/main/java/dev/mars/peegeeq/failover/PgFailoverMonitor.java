@@ -434,11 +434,11 @@ public final class PgFailoverMonitor {
         });
     }
 
-    /** Closes the gate, starts in recovery, follows under its receipt, and waits for the catch-up. */
+    /** Startup can stream WAL immediately, so the follow receipt must cover startup as well. */
     private Future<Void> startStandby(Rejoin rejoin) {
-        return gate.close(config.stopTimeout()).compose(ignored -> process.startInRecovery())
+        return gate.close(config.stopTimeout())
             .compose(ignored -> underReceipt(rejoin.observed(), rejoin.operation(), FOLLOW_WRITER, rejoin.parameters(),
-                () -> promotion.follow(config.nodeId(), rejoin.writer())))
+                () -> process.startInRecovery().compose(started -> promotion.follow(config.nodeId(), rejoin.writer()))))
             .compose(ignored -> promotion.confirmCaughtUp(config.nodeId(), rejoin.writer()));
     }
 

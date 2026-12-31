@@ -20,6 +20,8 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Files;
@@ -130,6 +132,54 @@ class PgRejoinIntegrationTest {
 
     // ---------------------------------------------------------------- re-join end to end
 
+    @Test void rewindConfiguresStreamingBeforeStandbyStartup(VertxTestContext context) {
+        var source = endpoint(NEW_WRITER, WRITER);
+        var control = NODES.control(runner, WRITER);
+        checked(NODES.node(WRITER).sql(runner, "alter system set work_mem = '7777'"))
+            .compose(ignored -> diverge())
+            .compose(ignored -> control.rewind(source, WRITER, BUDGET))
+            .compose(ignored -> settingBeforeStart("primary_conninfo", source.connectionInfo(WRITER)))
+            .compose(ignored -> settingBeforeStart("primary_slot_name", PgNodeConfig.slotName(WRITER)))
+            .compose(ignored -> settingBeforeStart("work_mem", "7777"))
+            .compose(ignored -> control.startInRecovery())
+            .compose(ignored -> promotion(WRITER).confirmCaughtUp(WRITER, source))
+            .compose(ignored -> assertHistoryOfTheNewWriter(WRITER))
+            .onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    private Future<Void> settingBeforeStart(String name, String expected) {
+        return NODES.node(WRITER).exec(runner, "postgres", "-D", NODES.dataDirectory(), "-C", name)
+            .map(result -> {
+                assertEquals(0, result.exitCode(), result.output());
+                assertTrue(result.output().lines().anyMatch(expected::equals), "Wrong value for " + name);
+                return null;
+            });
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"throw", "reject", "nullFuture", "nullResult", "exit"})
+    void failedRecoverySettingsKeepTheNodeStopped(String mode, VertxTestContext context) {
+        PgCommandRunner failing = (command, timeout) -> {
+            if (!command.contains("peegeeq-recovery")) return runner.run(command, timeout);
+            return switch (mode) {
+                case "throw" -> throw new IllegalStateException("Recovery settings failed");
+                case "reject" -> Future.failedFuture("Recovery settings failed");
+                case "nullFuture" -> null;
+                case "nullResult" -> Future.succeededFuture(null);
+                default -> Future.succeededFuture(new PgCommandResult(1, "Recovery settings failed"));
+            };
+        };
+        var control = NODES.control(failing, WRITER);
+        diverge().compose(ignored -> control.rewind(endpoint(NEW_WRITER, WRITER), WRITER, BUDGET)
+            .transform(attempt -> refused(attempt, PgProcessControlException.class)))
+            .compose(ignored -> control.status())
+            .compose(state -> {
+                assertEquals(PgProcessState.STOPPED, state);
+                return checked(NODES.node(WRITER).exec(runner, "test", "-f", NODES.dataDirectory() + "/standby.signal"));
+            })
+            .onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
     @Test void aCrashStoppedDivergedFormerWriterIsRewoundFollowsCatchesUpAndLeavesQuarantine(VertxTestContext context) {
         var record = serving(NEW_WRITER);
         diverge().compose(ignored -> member(WRITER)).compose(former -> former.monitor()
@@ -216,7 +266,11 @@ class PgRejoinIntegrationTest {
                 other)
             .compose(begun -> node.monitor().rejoin(record, endpoint(NEW_WRITER, WRITER), BUDGET))
             .transform(rejoin -> refused(rejoin, PgLocalStateException.class))
-            .compose(ignored -> receipt(node, record, PgFailoverMonitor.REWIND)).compose(rewind -> {
+            .compose(ignored -> NODES.control(runner, WRITER).status())
+            .compose(state -> {
+                assertEquals(PgProcessState.STOPPED, state, "The refused follow started PostgreSQL");
+                return receipt(node, record, PgFailoverMonitor.REWIND);
+            }).compose(rewind -> {
                 assertEquals(PgActionResult.COMPLETED, rewind.orElseThrow().result(), "The rewind did not complete");
                 return receipt(node, record, PgFailoverMonitor.REBUILD);
             }).compose(rebuild -> {
@@ -271,8 +325,10 @@ class PgRejoinIntegrationTest {
         // follow fails. The rebuild observes the source again before it removes anything (plan §9.32, "Danger").
         var record = serving(NEW_WRITER);
         diverge().compose(ignored -> member(WRITER, real -> new FirstFollowFailsControl(real, new AtomicInteger(),
-                nodeId -> checked(NODES.node(NEW_WRITER).sql(runner,
-                    "select pg_drop_replication_slot('" + PgNodeConfig.slotName(nodeId) + "')")))))
+                // Stop the receiver before dropping its slot. PostgreSQL refuses to drop an active slot.
+                nodeId -> NODES.control(runner, nodeId).stop(COMMAND_TIMEOUT)
+                    .compose(stopped -> checked(NODES.node(NEW_WRITER).sql(runner,
+                        "select pg_drop_replication_slot('" + PgNodeConfig.slotName(nodeId) + "')"))))))
             .compose(node -> node.monitor().rejoin(record, endpoint(NEW_WRITER, WRITER), BUDGET).transform(rejoin -> {
                 refusal(rejoin, PgPromotionException.class);
                 assertTrue(rejoin.cause().getMessage().contains("missing or lost"), rejoin.cause().getMessage());
