@@ -310,12 +310,8 @@ export interface ConsumerGroupStats {
 
 export interface WebhookSubscriptionRequest {
   webhookUrl: string;
-  secret?: string;
-  retryPolicy?: {
-    maxRetries: number;
-    retryDelayMs: number;
-  };
-  filterExpression?: string;
+  headers?: Record<string, string>;
+  filters?: Record<string, string>;
 }
 
 export interface WebhookSubscriptionInfo {
@@ -323,11 +319,11 @@ export interface WebhookSubscriptionInfo {
   setupId: string;
   queueName: string;
   webhookUrl: string;
-  status: 'ACTIVE' | 'PAUSED' | 'FAILED';
+  status: 'ACTIVE' | 'PAUSED' | 'FAILED' | 'DELETED';
   createdAt: string;
-  lastDeliveryAt?: string;
-  deliveryCount: number;
-  failureCount: number;
+  consecutiveFailures?: number;
+  lastDeliveryAttempt?: string;
+  lastSuccessfulDelivery?: string;
 }
 
 // ============================================================================
@@ -344,13 +340,25 @@ export interface QueueMessage<T = string> {
 export interface SendMessageRequest<T = unknown> {
   payload: T;
   headers?: Record<string, string>;
-  delayMs?: number;
+  delaySeconds?: number;
+  priority?: number;
+  messageType?: string;
+  correlationId?: string;
+  messageGroup?: string;
 }
 
 export interface SendMessageResult {
   messageId: string;
-  topic: string;
-  timestamp: string;
+  correlationId: string;
+  setupId: string;
+  queueName: string;
+  timestamp: number;
+  message: string;
+  messageType: string;
+  priority: number | null;
+  delaySeconds: number | null;
+  messageGroup?: string;
+  customHeadersCount?: number;
 }
 
 // ============================================================================

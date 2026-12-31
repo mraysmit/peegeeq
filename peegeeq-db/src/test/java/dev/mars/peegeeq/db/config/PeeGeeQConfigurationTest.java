@@ -289,6 +289,36 @@ public class PeeGeeQConfigurationTest {
     }
 
     @Test
+    void retiredSettingsAreRejectedBeforePlaceholderResolution() {
+        for (String key : java.util.List.of("peegeeq.queue.dead-letter.enabled",
+                "peegeeq.queue.priority.default", "peegeeq.metrics.reporting-interval")) {
+            Properties overrides = new Properties();
+            overrides.setProperty(key, "${PEEGEEQ_RETIRED_SETTING}");
+            IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                () -> new PeeGeeQConfiguration(TEST_PROFILE, overrides));
+            assertTrue(failure.getMessage().contains(key));
+            assertTrue(failure.getMessage().contains("removed"));
+            assertEquals("${PEEGEEQ_RETIRED_SETTING}", overrides.getProperty(key));
+        }
+    }
+
+    @Test
+    void queueConfigurationDoesNotReintroduceRetiredSettings() {
+        PeeGeeQConfiguration config = new PeeGeeQConfiguration(TEST_PROFILE, new Properties());
+        var queue = new dev.mars.peegeeq.api.database.QueueConfig.Builder()
+            .queueName("orders").batchSize(12).deadLetterEnabled(false).build();
+        PeeGeeQConfiguration derived = config.forQueue(queue);
+
+        assertEquals(12, derived.getQueueConfig().getBatchSize());
+        for (String key : java.util.List.of("peegeeq.queue.dead-letter.enabled",
+                "peegeeq.queue.priority.default", "peegeeq.metrics.reporting-interval")) {
+            assertFalse(config.getProperties().containsKey(key), key);
+            assertFalse(derived.getProperties().containsKey(key), key);
+            assertThrows(IllegalArgumentException.class, () -> derived.getString(key));
+        }
+    }
+
+    @Test
     void testGetQueueConfig() {
         PeeGeeQConfiguration config = new PeeGeeQConfiguration(TEST_PROFILE, new Properties());
         PeeGeeQConfiguration.QueueConfig queueConfig = config.getQueueConfig();
@@ -298,8 +328,6 @@ public class PeeGeeQConfigurationTest {
         assertEquals(Duration.ofSeconds(45), queueConfig.getVisibilityTimeout());
         assertEquals(20, queueConfig.getBatchSize());
         assertEquals(Duration.ofSeconds(2), queueConfig.getPollingInterval());
-        assertTrue(queueConfig.isDeadLetterEnabled());
-        assertEquals(3, queueConfig.getDefaultPriority());
     }
 
     @Test
@@ -309,7 +337,6 @@ public class PeeGeeQConfigurationTest {
 
         assertNotNull(metricsConfig);
         assertTrue(metricsConfig.isEnabled());
-        assertEquals(Duration.ofSeconds(30), metricsConfig.getReportingInterval());
         assertEquals("test-instance", metricsConfig.getInstanceId());
     }
 

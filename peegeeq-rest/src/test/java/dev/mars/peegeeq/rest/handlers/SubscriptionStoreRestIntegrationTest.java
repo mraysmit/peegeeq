@@ -449,6 +449,42 @@ public class SubscriptionStoreRestIntegrationTest {
             .onFailure(testContext::failNow);
     }
 
+    @Test
+    @ExpectedErrorLog(logger = "io.vertx.ext.web.handler.LoggerHandler", message = "127.0.0.1 - - [",
+        messageMatch = ExpectedErrorLog.MessageMatch.PREFIX, throwable = ExpectedErrorLog.ThrowablePolicy.NONE)
+    void failedCloseKeepsTheGroupAvailableForRetry(VertxTestContext testContext) {
+        checkCloseRetry("close_failed", testContext);
+    }
+
+    @Test
+    @ExpectedErrorLog(logger = "io.vertx.ext.web.handler.LoggerHandler", message = "127.0.0.1 - - [",
+        messageMatch = ExpectedErrorLog.MessageMatch.PREFIX, throwable = ExpectedErrorLog.ThrowablePolicy.NONE)
+    void thrownCloseKeepsTheGroupAvailableForRetry(VertxTestContext testContext) {
+        checkCloseRetry("close_thrown", testContext);
+    }
+
+    @Test
+    @ExpectedErrorLog(logger = "io.vertx.ext.web.handler.LoggerHandler", message = "127.0.0.1 - - [",
+        messageMatch = ExpectedErrorLog.MessageMatch.PREFIX, throwable = ExpectedErrorLog.ThrowablePolicy.NONE)
+    void nullCloseKeepsTheGroupAvailableForRetry(VertxTestContext testContext) {
+        checkCloseRetry("close_null", testContext);
+    }
+
+    private void checkCloseRetry(String groupName, VertxTestContext testContext) {
+        String path = "/api/v1/queues/" + setupId + "/" + UNDECLARED_STORE_QUEUE + "/consumer-groups";
+        webClient.post(TEST_PORT, "localhost", path)
+            .sendJsonObject(new JsonObject().put("groupName", groupName))
+            .compose(response -> assertStatus(response, 201))
+            .compose(v -> webClient.delete(TEST_PORT, "localhost", path + "/" + groupName).send())
+            .compose(response -> assertStatus(response, 503))
+            .compose(v -> webClient.delete(TEST_PORT, "localhost", path + "/" + groupName).send())
+            .compose(response -> assertStatus(response, 200))
+            .compose(v -> webClient.delete(TEST_PORT, "localhost", path + "/" + groupName).send())
+            .compose(response -> assertStatus(response, 404))
+            .onSuccess(v -> testContext.completeNow())
+            .onFailure(testContext::failNow);
+    }
+
     private Future<Void> assertReconnectedInventory(String queueName, boolean present) {
         var reader = PeeGeeQRuntime.createDatabaseSetupService();
         return setupService.getDatabaseConfig(setupId)
@@ -789,8 +825,16 @@ public class SubscriptionStoreRestIntegrationTest {
             return null;
         }
 
+        private boolean closeAttempted;
+
         @Override
         public Future<Void> close() {
+            if (!closeAttempted) {
+                closeAttempted = true;
+                if ("close_failed".equals(groupName)) return Future.failedFuture("Close rejected");
+                if ("close_thrown".equals(groupName)) throw new IllegalStateException("Close rejected");
+                if ("close_null".equals(groupName)) return null;
+            }
             return Future.succeededFuture();
         }
     }

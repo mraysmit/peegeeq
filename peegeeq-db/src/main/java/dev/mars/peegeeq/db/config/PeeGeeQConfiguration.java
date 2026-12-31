@@ -50,6 +50,12 @@ public class PeeGeeQConfiguration {
         "peegeeq.health-check.timeout", "peegeeq.health.timeout"
     );
     
+    private static final Set<String> REMOVED_SETTINGS = Set.of(
+        "peegeeq.queue.dead-letter.enabled",
+        "peegeeq.queue.priority.default",
+        "peegeeq.metrics.reporting-interval"
+    );
+
     private static final String WAIT_LIMIT = "peegeeq.database.pool.max-wait-queue-size";
     private static final String WAIT_MULTIPLIER = "peegeeq.database.pool.wait-queue-multiplier";
 
@@ -209,6 +215,11 @@ public class PeeGeeQConfiguration {
      */
     private static void resolvePlaceholders(Properties props, Properties overrides) {
         Pattern pattern = Pattern.compile("\\$\\{([^}:]+)(?::([^}]*))?\\}");
+        for (String key : REMOVED_SETTINGS) {
+            if (props.containsKey(key)) {
+                throw new IllegalArgumentException("Configuration property '" + key + "' was removed");
+            }
+        }
         for (String key : props.stringPropertyNames()) {
             String value = props.getProperty(key);
             if (value == null || !value.contains("${")) {
@@ -381,10 +392,6 @@ public class PeeGeeQConfiguration {
     private void validateMetricsConfig(List<String> errors) {
         boolean metricsEnabled = getBoolean("peegeeq.metrics.enabled");
         if (metricsEnabled) {
-            Duration reportingInterval = getDuration("peegeeq.metrics.reporting-interval", Duration.ofMinutes(1));
-            if (reportingInterval.toMillis() < 1000) {
-                errors.add("Metrics reporting interval must be at least 1000ms");
-            }
             Duration depthCacheInterval = getDuration("peegeeq.metrics.depth-cache-interval");
             if (depthCacheInterval.toMillis() < 1000) {
                 errors.add("Metrics depth cache interval must be at least 1000ms");
@@ -523,7 +530,6 @@ public class PeeGeeQConfiguration {
         properties.setProperty("peegeeq.queue.visibility-timeout", queue.getVisibilityTimeout().toString());
         properties.setProperty("peegeeq.queue.polling-interval", queue.getPollingInterval().toString());
         properties.setProperty("peegeeq.queue.batch-size", Integer.toString(queue.getBatchSize()));
-        properties.setProperty("peegeeq.queue.dead-letter.enabled", Boolean.toString(queue.isDeadLetterEnabled()));
         validateConfiguration();
     }
 
@@ -603,8 +609,6 @@ public class PeeGeeQConfiguration {
             getDuration("peegeeq.queue.visibility-timeout"),
             getInt("peegeeq.queue.batch-size"),
             getDuration("peegeeq.queue.polling-interval"),
-            getBoolean("peegeeq.queue.dead-letter.enabled", true),
-            getInt("peegeeq.queue.priority.default", 5),
             getInt("peegeeq.consumer.threads"),
             getBoolean("peegeeq.queue.recovery.enabled"),
             getDuration("peegeeq.queue.recovery.processing-timeout"),
@@ -629,7 +633,6 @@ public class PeeGeeQConfiguration {
     public MetricsConfig getMetricsConfig() {
         return new MetricsConfig(
             getBoolean("peegeeq.metrics.enabled"),
-            getDuration("peegeeq.metrics.reporting-interval", Duration.ofMinutes(1)),
             getDuration("peegeeq.metrics.depth-cache-interval"),
             getString("peegeeq.metrics.instance-id")
         );
@@ -674,8 +677,6 @@ public class PeeGeeQConfiguration {
         private final Duration visibilityTimeout;
         private final int batchSize;
         private final Duration pollingInterval;
-        private final boolean deadLetterEnabled;
-        private final int defaultPriority;
         private final int consumerThreads;
         private final boolean recoveryEnabled;
         private final Duration recoveryProcessingTimeout;
@@ -686,7 +687,7 @@ public class PeeGeeQConfiguration {
         private final Duration consumerGroupRetryInterval;
 
         public QueueConfig(int maxRetries, Duration visibilityTimeout, int batchSize,
-                          Duration pollingInterval, boolean deadLetterEnabled, int defaultPriority,
+                          Duration pollingInterval,
                           int consumerThreads, boolean recoveryEnabled, Duration recoveryProcessingTimeout,
                           Duration recoveryCheckInterval, boolean deadConsumerDetectionEnabled,
                           Duration deadConsumerDetectionInterval,
@@ -695,8 +696,6 @@ public class PeeGeeQConfiguration {
             this.visibilityTimeout = visibilityTimeout;
             this.batchSize = batchSize;
             this.pollingInterval = pollingInterval;
-            this.deadLetterEnabled = deadLetterEnabled;
-            this.defaultPriority = defaultPriority;
             this.consumerThreads = Math.max(1, consumerThreads); // Ensure at least 1 thread
             this.recoveryEnabled = recoveryEnabled;
             this.recoveryProcessingTimeout = recoveryProcessingTimeout;
@@ -711,8 +710,6 @@ public class PeeGeeQConfiguration {
         public Duration getVisibilityTimeout() { return visibilityTimeout; }
         public int getBatchSize() { return batchSize; }
         public Duration getPollingInterval() { return pollingInterval; }
-        public boolean isDeadLetterEnabled() { return deadLetterEnabled; }
-        public int getDefaultPriority() { return defaultPriority; }
         public int getConsumerThreads() { return consumerThreads; }
         public boolean isRecoveryEnabled() { return recoveryEnabled; }
         public Duration getRecoveryProcessingTimeout() { return recoveryProcessingTimeout; }
@@ -725,20 +722,16 @@ public class PeeGeeQConfiguration {
     
     public static class MetricsConfig {
         private final boolean enabled;
-        private final Duration reportingInterval;
         private final Duration depthCacheInterval;
         private final String instanceId;
         
-        public MetricsConfig(boolean enabled, Duration reportingInterval,
-                           Duration depthCacheInterval, String instanceId) {
+        public MetricsConfig(boolean enabled, Duration depthCacheInterval, String instanceId) {
             this.enabled = enabled;
-            this.reportingInterval = reportingInterval;
             this.depthCacheInterval = depthCacheInterval;
             this.instanceId = instanceId;
         }
         
         public boolean isEnabled() { return enabled; }
-        public Duration getReportingInterval() { return reportingInterval; }
         public Duration getDepthCacheInterval() { return depthCacheInterval; }
         public String getInstanceId() { return instanceId; }
     }

@@ -249,7 +249,6 @@ class PeeGeeQExampleTest {
         logger.info("> Metrics Enabled: {}", config.getBoolean("peegeeq.metrics.enabled", true));
         logger.info("> Health Checks Enabled: {}", config.getBoolean("peegeeq.health.enabled", true));
         logger.info("> Circuit Breaker Enabled: {}", config.getCircuitBreakerConfig().isEnabled());
-        logger.info("> Dead Letter Enabled: {}", config.getQueueConfig().isDeadLetterEnabled());
         logger.info("> Migration Auto-enabled: {}", config.getBoolean("peegeeq.migration.auto-migrate", true));
     }
 

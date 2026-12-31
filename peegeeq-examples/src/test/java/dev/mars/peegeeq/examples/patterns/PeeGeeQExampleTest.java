@@ -207,7 +207,6 @@ class PeeGeeQExampleTest {
         logger.info("Pool Max: {}", config.getInt("peegeeq.database.pool.max-size", 10));
         logger.info("Metrics Enabled: {}", config.getMetricsConfig().isEnabled());
         logger.info("Circuit Breaker Enabled: {}", config.getCircuitBreakerConfig().isEnabled());
-        logger.info("Dead Letter Enabled: {}", config.getQueueConfig().isDeadLetterEnabled());
         logger.info("Migration Auto-enabled: {}", config.getBoolean("peegeeq.migration.auto-migrate", true));
     }
 

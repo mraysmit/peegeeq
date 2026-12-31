@@ -5,6 +5,15 @@ info:
     PeeGeeQ is a PostgreSQL-based message queue and bi-temporal event store.
     This API provides endpoints for managing database setups, queues, consumer groups,
     event stores, and real-time message streaming.
+
+    Browsing returns a snapshot without a delivery lease. Use a queue consumer to
+    acknowledge delivery through its message handler. The management client no longer
+    exposes acknowledgeMessage or negativeAcknowledgeMessage.
+
+    Keep the subscriptionId returned by createWebhookSubscription for subsequent
+    getWebhookSubscription and deleteWebhookSubscription calls. The server has no
+    listWebhookSubscriptions or updateWebhookSubscription operation. Replacing a
+    subscription creates a new ID. Overlapping subscriptions can duplicate delivery.
   version: 1.0.0
   contact:
     name: PeeGeeQ Team
@@ -294,6 +303,25 @@ paths:
   # Queue Management Endpoints
   # ============================================================================
   /api/v1/queues/{setupId}/{queueName}:
+    delete:
+      tags: [Queue Management]
+      operationId: deleteQueueByName
+      summary: Unregister a queue and preserve its messages
+      parameters:
+        - $ref: '#/components/parameters/SetupIdPath'
+        - $ref: '#/components/parameters/QueueNamePath'
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ManagementQueueDeletedResponse' }
+        '400':
+          description: Invalid request
+        '404':
+          description: Resource unavailable
+        '503':
+          description: Service unavailable
     get:
       tags:
         - Queue Management
@@ -453,7 +481,7 @@ paths:
             schema:
               $ref: '#/components/schemas/SendMessageRequest'
       responses:
-        '201':
+        '200':
           description: Message sent
           content:
             application/json:
@@ -618,6 +646,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Consumer group is already closing
+        '503':
+          description: Consumer group close failed
 
   /api/v1/queues/{setupId}/{queueName}/consumer-groups/{groupName}/members:
     post:
@@ -684,6 +716,34 @@ paths:
   # Subscription Lifecycle Endpoints
   # ============================================================================
   /api/v1/setups/{setupId}/subscriptions/{topic}:
+    post:
+      tags: [Subscriptions]
+      operationId: createSubscription
+      summary: Subscribe a consumer group to a topic
+      parameters:
+        - $ref: '#/components/parameters/SetupIdPath'
+        - $ref: '#/components/parameters/TopicPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateSubscriptionRequest' }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SubscriptionActionResponse' }
+        '400':
+          description: Invalid request
+        '404':
+          description: Resource unavailable
+        '409':
+          description: Conflicting state
+        '501':
+          description: Operation unsupported
+        '503':
+          description: Service unavailable
     get:
       tags:
         - Subscriptions
@@ -1811,11 +1871,846 @@ paths:
 # ==============================================================================
 # Components
 # ==============================================================================
+  /api/v1/sse/health:
+    get:
+      tags: [Streaming]
+      operationId: streamHealth
+      summary: Read one health event before the server closes the stream
+      responses:
+        '200':
+          description: Server-sent events
+          content:
+            text/event-stream:
+              schema: { type: string }
+
+  /api/v1/sse/metrics:
+    get:
+      tags: [Streaming]
+      operationId: streamMetrics
+      summary: Stream system metrics
+      parameters:
+        - name: interval
+          in: query
+          description: Sampling interval in seconds
+          schema: { type: integer }
+        - name: heartbeat
+          in: query
+          description: Heartbeat in seconds with a minimum of 10
+          schema: { type: integer, default: 30 }
+      responses:
+        '200':
+          description: Server-sent events
+          content:
+            text/event-stream:
+              schema: { type: string }
+        '400':
+          description: Invalid request
+        '429':
+          description: Connection limit reached
+        '503':
+          description: Service unavailable
+
+  /sse/metrics:
+    get:
+      tags: [Streaming]
+      operationId: streamLegacyMetrics
+      summary: Stream system metrics through the legacy URL
+      parameters:
+        - name: interval
+          in: query
+          description: Sampling interval in seconds
+          schema: { type: integer }
+        - name: heartbeat
+          in: query
+          description: Heartbeat in seconds with a minimum of 10
+          schema: { type: integer, default: 30 }
+      responses:
+        '200':
+          description: Server-sent events
+          content:
+            text/event-stream:
+              schema: { type: string }
+        '400':
+          description: Invalid request
+        '429':
+          description: Connection limit reached
+        '503':
+          description: Service unavailable
+
+  /api/v1/database-setup/create:
+    post:
+      tags: [Database Setup]
+      operationId: createLegacySetup
+      summary: Create a database setup through the legacy URL
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DatabaseSetupRequest' }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SetupCreatedResponse' }
+        '400':
+          description: Invalid request
+        '409':
+          description: Conflicting state
+        '503':
+          description: Service unavailable
+
+  /api/v1/database-setup/{setupId}:
+    delete:
+      tags: [Database Setup]
+      operationId: deleteLegacySetup
+      summary: Release a setup through the legacy URL
+      parameters:
+        - $ref: '#/components/parameters/SetupIdPath'
+      responses:
+        '204':
+          description: No content
+        '503':
+          description: Service unavailable
+
+  /api/v1/database-setup/{setupId}/status:
+    get:
+      tags: [Database Setup]
+      operationId: getLegacySetupStatus
+      summary: Read setup status through the legacy URL
+      parameters:
+        - $ref: '#/components/parameters/SetupIdPath'
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SetupStatusResponse' }
+        '404':
+          description: Resource unavailable
+        '503':
+          description: Service unavailable
+
+  /api/v1/database-setup/{setupId}/queues:
+    post:
+      tags: [Database Setup]
+      operationId: addLegacySetupQueue
+      summary: Add a queue through the legacy URL
+      parameters:
+        - $ref: '#/components/parameters/SetupIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AddQueueRequest' }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/QueueAddedResponse' }
+        '400':
+          description: Invalid request
+        '404':
+          description: Resource unavailable
+        '409':
+          description: Conflicting state
+        '503':
+          description: Service unavailable
+
+  /api/v1/setups/{setupId}/detach:
+    post:
+      tags: [Database Setup]
+      operationId: detachSetup
+      summary: Detach a setup and keep its database
+      parameters:
+        - $ref: '#/components/parameters/SetupIdPath'
+      responses:
+        '204':
+          description: No content
+        '503':
+          description: Service unavailable
+
+  /api/v1/setups/{setupId}/database/drop:
+    post:
+      tags: [Database Setup]
+      operationId: dropSetupDatabase
+      summary: Permanently drop the database after confirming its exact name
+      parameters:
+        - $ref: '#/components/parameters/SetupIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DropDatabaseRequest' }
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DatabaseDroppedResponse' }
+        '400':
+          description: Invalid request
+        '404':
+          description: Resource unavailable
+        '503':
+          description: Service unavailable
+
+  /api/v1/setups/{setupId}/queues/{queueName}/webhook-subscriptions:
+    post:
+      tags: [Subscriptions]
+      operationId: createWebhookSubscription
+      summary: Subscribe a webhook to a queue
+      parameters:
+        - $ref: '#/components/parameters/SetupIdPath'
+        - $ref: '#/components/parameters/QueueNamePath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WebhookRequest' }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WebhookSubscription' }
+        '400':
+          description: Invalid request
+        '404':
+          description: Resource unavailable
+        '503':
+          description: Service unavailable
+
+  /api/v1/webhook-subscriptions/{subscriptionId}:
+    get:
+      tags: [Subscriptions]
+      operationId: getWebhookSubscription
+      summary: Read webhook status and delivery history
+      parameters:
+        - $ref: '#/components/parameters/SubscriptionIdPath'
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WebhookSubscription' }
+        '404':
+          description: Resource unavailable
+    delete:
+      tags: [Subscriptions]
+      operationId: deleteWebhookSubscription
+      summary: Delete a webhook subscription
+      parameters:
+        - $ref: '#/components/parameters/SubscriptionIdPath'
+      responses:
+        '204':
+          description: No content
+        '404':
+          description: Resource unavailable
+
+  /api/v1/sse/queues/{setupId}:
+    get:
+      tags: [Streaming]
+      operationId: streamQueueUpdates
+      summary: Stream setup connection, queue change and heartbeat events
+      parameters:
+        - $ref: '#/components/parameters/SetupIdPath'
+      responses:
+        '200':
+          description: Server-sent events
+          content:
+            text/event-stream:
+              schema: { type: string }
+
+  /api/v1/queues/{setupId}/{queueName}/stats/stream:
+    get:
+      tags: [Streaming]
+      operationId: streamQueueStats
+      summary: Stream queue statistics
+      parameters:
+        - $ref: '#/components/parameters/SetupIdPath'
+        - $ref: '#/components/parameters/QueueNamePath'
+        - name: intervalMs
+          in: query
+          description: Sampling interval in milliseconds clamped to 200 through 10000
+          schema: { type: integer, default: 1000 }
+      responses:
+        '200':
+          description: Server-sent events
+          content:
+            text/event-stream:
+              schema: { type: string }
+        '400':
+          description: Invalid request
+        '404':
+          description: Resource unavailable
+
+  /api/v1/consumer-groups/{setupId}/{queueName}/{groupName}/subscription:
+    post:
+      tags: [Consumer Groups]
+      operationId: updateSubscriptionOptions
+      summary: Update the supplied consumer group subscription options
+      parameters:
+        - $ref: '#/components/parameters/SetupIdPath'
+        - $ref: '#/components/parameters/QueueNamePath'
+        - $ref: '#/components/parameters/GroupNamePath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/GroupSubscriptionOptions' }
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GroupSubscriptionResponse' }
+        '400':
+          description: Invalid request
+        '404':
+          description: Resource unavailable
+        '409':
+          description: Conflicting state
+        '503':
+          description: Service unavailable
+    get:
+      tags: [Consumer Groups]
+      operationId: getSubscriptionOptions
+      summary: Read subscription options or defaults for an unconfigured group
+      parameters:
+        - $ref: '#/components/parameters/SetupIdPath'
+        - $ref: '#/components/parameters/QueueNamePath'
+        - $ref: '#/components/parameters/GroupNamePath'
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GroupSubscriptionResponse' }
+        '404':
+          description: Setup unavailable
+        '503':
+          description: Service unavailable
+    delete:
+      tags: [Consumer Groups]
+      operationId: deleteSubscriptionOptions
+      summary: Cancel the consumer group subscription
+      parameters:
+        - $ref: '#/components/parameters/SetupIdPath'
+        - $ref: '#/components/parameters/QueueNamePath'
+        - $ref: '#/components/parameters/GroupNamePath'
+      responses:
+        '204':
+          description: Subscription cancelled or already absent
+        '404':
+          description: Setup unavailable
+        '503':
+          description: Subscription lookup or cancellation failed
+
+  /api/v1/management/consumer-groups/{setupId}/{queueName}/{groupName}/pause:
+    post:
+      tags: [Management]
+      operationId: pauseConsumerGroup
+      summary: Pause a consumer group
+      parameters:
+        - $ref: '#/components/parameters/SetupIdPath'
+        - $ref: '#/components/parameters/QueueNamePath'
+        - $ref: '#/components/parameters/GroupNamePath'
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GroupStatusResponse' }
+        '400':
+          description: Invalid request
+        '404':
+          description: Resource unavailable
+        '409':
+          description: Conflicting state
+        '503':
+          description: Service unavailable
+
+  /api/v1/management/consumer-groups/{setupId}/{queueName}/{groupName}/resume:
+    post:
+      tags: [Management]
+      operationId: resumeConsumerGroup
+      summary: Resume a consumer group
+      parameters:
+        - $ref: '#/components/parameters/SetupIdPath'
+        - $ref: '#/components/parameters/QueueNamePath'
+        - $ref: '#/components/parameters/GroupNamePath'
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GroupStatusResponse' }
+        '400':
+          description: Invalid request
+        '404':
+          description: Resource unavailable
+        '409':
+          description: Conflicting state
+        '503':
+          description: Service unavailable
+
+  /api/v1/management/consumer-groups/{setupId}/{queueName}/{groupName}/backfill:
+    post:
+      tags: [Management]
+      operationId: backfillConsumerGroup
+      summary: Backfill a consumer group
+      parameters:
+        - $ref: '#/components/parameters/SetupIdPath'
+        - $ref: '#/components/parameters/QueueNamePath'
+        - $ref: '#/components/parameters/GroupNamePath'
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BackfillResult' }
+        '400':
+          description: Invalid request
+        '404':
+          description: Resource unavailable
+        '409':
+          description: Conflicting state
+        '501':
+          description: Operation unsupported
+        '503':
+          description: Service unavailable
+
+  /api/v1/queues/{setupId}/{queueName}/publish:
+    post:
+      tags: [Queue Messages]
+      operationId: publishMessage
+      summary: Publish a message to the queue
+      parameters:
+        - $ref: '#/components/parameters/SetupIdPath'
+        - $ref: '#/components/parameters/QueueNamePath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SendMessageRequest' }
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MessageSentResponse' }
+        '400':
+          description: Invalid request
+        '404':
+          description: Resource unavailable
+        '503':
+          description: Service unavailable
+
+  /api/v1/queues/{setupId}/{queueName}/pause:
+    post:
+      tags: [Queue Management]
+      operationId: pauseQueue
+      summary: Pause queue subscriptions
+      parameters:
+        - $ref: '#/components/parameters/SetupIdPath'
+        - $ref: '#/components/parameters/QueueNamePath'
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/QueuePauseResponse' }
+        '404':
+          description: Resource unavailable
+        '503':
+          description: Service unavailable
+
+  /api/v1/queues/{setupId}/{queueName}/resume:
+    post:
+      tags: [Queue Management]
+      operationId: resumeQueue
+      summary: Resume queue subscriptions
+      parameters:
+        - $ref: '#/components/parameters/SetupIdPath'
+        - $ref: '#/components/parameters/QueueNamePath'
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/QueueResumeResponse' }
+        '404':
+          description: Resource unavailable
+        '503':
+          description: Service unavailable
+
+  /api/v1/eventstores/{setupId}/{eventStoreName}/aggregates:
+    get:
+      tags: [Event Store]
+      operationId: getUniqueAggregates
+      summary: List distinct aggregates with event counts and timestamps
+      parameters:
+        - $ref: '#/components/parameters/SetupIdPath'
+        - $ref: '#/components/parameters/EventStoreNamePath'
+        - name: eventType
+          in: query
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer }
+        - name: offset
+          in: query
+          schema: { type: integer }
+        - name: source
+          in: query
+          schema: { type: string, enum: [log, summary] }
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AggregateListResponse' }
+        '400':
+          description: Invalid request
+        '404':
+          description: Resource unavailable
+        '503':
+          description: Service unavailable
+
+  /api/v1/eventstores/{setupId}/{eventStoreName}/aggregate-summary/reconcile:
+    post:
+      tags: [Event Store]
+      operationId: reconcileAggregateSummary
+      summary: Verify the aggregate summary or rebuild it from the event log
+      parameters:
+        - $ref: '#/components/parameters/SetupIdPath'
+        - $ref: '#/components/parameters/EventStoreNamePath'
+        - name: mode
+          in: query
+          required: true
+          schema: { type: string, enum: [verify, rebuild] }
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AggregateReconciliationResponse' }
+        '400':
+          description: Invalid request
+        '404':
+          description: Resource unavailable
+        '503':
+          description: Service unavailable
+
+  /api/v1/setups/{setupId}/subscriptions/{topic}/{groupName}/force-remove:
+    delete:
+      tags: [Subscriptions]
+      operationId: forceRemoveConsumerGroup
+      summary: Force removal of a consumer group
+      parameters:
+        - $ref: '#/components/parameters/SetupIdPath'
+        - $ref: '#/components/parameters/TopicPath'
+        - $ref: '#/components/parameters/GroupNamePath'
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SubscriptionActionResponse' }
+        '404':
+          description: Resource unavailable
+        '409':
+          description: Conflicting state
+        '503':
+          description: Service unavailable
+
+  /api/v1/setups/{setupId}/subscriptions/{topic}/{groupName}/backfill:
+    post:
+      tags: [Subscriptions]
+      operationId: startBackfill
+      summary: Backfill messages for a subscription
+      parameters:
+        - $ref: '#/components/parameters/SetupIdPath'
+        - $ref: '#/components/parameters/TopicPath'
+        - $ref: '#/components/parameters/GroupNamePath'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BackfillRequest' }
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BackfillResult' }
+        '400':
+          description: Invalid request
+        '404':
+          description: Resource unavailable
+        '409':
+          description: Conflicting state
+        '501':
+          description: Operation unsupported
+        '503':
+          description: Service unavailable
+    get:
+      tags: [Subscriptions]
+      operationId: getBackfillProgress
+      summary: Read subscription backfill progress
+      parameters:
+        - $ref: '#/components/parameters/SetupIdPath'
+        - $ref: '#/components/parameters/TopicPath'
+        - $ref: '#/components/parameters/GroupNamePath'
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BackfillProgress' }
+        '404':
+          description: Resource unavailable
+        '503':
+          description: Service unavailable
+    delete:
+      tags: [Subscriptions]
+      operationId: cancelBackfill
+      summary: Cancel an active backfill
+      parameters:
+        - $ref: '#/components/parameters/SetupIdPath'
+        - $ref: '#/components/parameters/TopicPath'
+        - $ref: '#/components/parameters/GroupNamePath'
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SubscriptionActionResponse' }
+        '404':
+          description: Resource unavailable
+        '501':
+          description: Operation unsupported
+        '503':
+          description: Service unavailable
+
+  /api/v1/setups/{setupId}/subscriptions/{topic}/{groupName}/partitions/join:
+    post:
+      tags: [Subscriptions]
+      operationId: joinPartitionedGroup
+      summary: Join a partitioned group and return assignments
+      parameters:
+        - $ref: '#/components/parameters/SetupIdPath'
+        - $ref: '#/components/parameters/TopicPath'
+        - $ref: '#/components/parameters/GroupNamePath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PartitionJoinRequest' }
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/PartitionAssignment' } }
+        '400':
+          description: Invalid request
+        '404':
+          description: Resource unavailable
+        '503':
+          description: Service unavailable
+
+  /api/v1/setups/{setupId}/subscriptions/{topic}/{groupName}/partitions/leave:
+    delete:
+      tags: [Subscriptions]
+      operationId: leavePartitionedGroup
+      summary: Release an instance’s partition assignments
+      parameters:
+        - $ref: '#/components/parameters/SetupIdPath'
+        - $ref: '#/components/parameters/TopicPath'
+        - $ref: '#/components/parameters/GroupNamePath'
+        - name: instanceId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SubscriptionActionResponse' }
+        '400':
+          description: Invalid request
+        '404':
+          description: Resource unavailable
+        '503':
+          description: Service unavailable
+
+  /api/v1/setups/{setupId}/subscriptions/{topic}/{groupName}/partitions:
+    get:
+      tags: [Subscriptions]
+      operationId: getPartitionAssignments
+      summary: List assignments for one consumer instance
+      parameters:
+        - $ref: '#/components/parameters/SetupIdPath'
+        - $ref: '#/components/parameters/TopicPath'
+        - $ref: '#/components/parameters/GroupNamePath'
+        - name: instanceId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/PartitionAssignment' } }
+        '400':
+          description: Invalid request
+        '404':
+          description: Resource unavailable
+        '503':
+          description: Service unavailable
+
+  /api/v1/setups/{setupId}/subscriptions/{topic}/{groupName}/partitions/fetch:
+    post:
+      tags: [Subscriptions]
+      operationId: fetchPartitioned
+      summary: Fetch a batch for the current partition generation
+      parameters:
+        - $ref: '#/components/parameters/SetupIdPath'
+        - $ref: '#/components/parameters/TopicPath'
+        - $ref: '#/components/parameters/GroupNamePath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PartitionFetchRequest' }
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/PartitionMessage' } }
+        '400':
+          description: Invalid request
+        '404':
+          description: Resource unavailable
+        '503':
+          description: Service unavailable
+
+  /api/v1/setups/{setupId}/subscriptions/{topic}/{groupName}/partitions/commit:
+    post:
+      tags: [Subscriptions]
+      operationId: commitPartitionedOffset
+      summary: Commit a partition offset and report whether it was accepted
+      parameters:
+        - $ref: '#/components/parameters/SetupIdPath'
+        - $ref: '#/components/parameters/TopicPath'
+        - $ref: '#/components/parameters/GroupNamePath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PartitionCommitRequest' }
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PartitionCommitResponse' }
+        '400':
+          description: Invalid request
+        '404':
+          description: Resource unavailable
+        '503':
+          description: Service unavailable
+
+  /api/v1/setups/{setupId}/db-telemetry:
+    get:
+      tags: [Health]
+      operationId: getDatabaseTelemetry
+      summary: Sample table and cluster statistics for a setup
+      parameters:
+        - $ref: '#/components/parameters/SetupIdPath'
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DatabaseTelemetry' }
+        '404':
+          description: Resource unavailable
+        '503':
+          description: Service unavailable
+
+  /api/v1/setups/{setupId}/consumer-alerts/dead:
+    get:
+      tags: [Health]
+      operationId: listDeadSubscriptions
+      summary: List subscriptions marked dead
+      parameters:
+        - $ref: '#/components/parameters/SetupIdPath'
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DeadSubscriptionsResponse' }
+        '404':
+          description: Resource unavailable
+        '503':
+          description: Service unavailable
+
+  /api/v1/setups/{setupId}/consumer-alerts/summary:
+    get:
+      tags: [Health]
+      operationId: getSubscriptionHealthSummary
+      summary: Count subscriptions by state
+      parameters:
+        - $ref: '#/components/parameters/SetupIdPath'
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SubscriptionHealthSummary' }
+        '404':
+          description: Resource unavailable
+        '503':
+          description: Service unavailable
+
+  /api/v1/setups/{setupId}/consumer-alerts/blocked:
+    get:
+      tags: [Health]
+      operationId: getBlockedMessageStats
+      summary: List blocked message counts by topic and group
+      parameters:
+        - $ref: '#/components/parameters/SetupIdPath'
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BlockedMessagesResponse' }
+        '404':
+          description: Resource unavailable
+        '503':
+          description: Service unavailable
+
 components:
   # ============================================================================
   # Parameters
   # ============================================================================
   parameters:
+    SubscriptionIdPath:
+      name: subscriptionId
+      in: path
+      required: true
+      schema: { type: string }
+
     SetupIdPath:
       name: setupId
       in: path
@@ -2126,22 +3021,8 @@ components:
     SetupStatusResponse:
       type: object
       properties:
-        setupId:
-          type: string
-        status:
-          type: string
-          enum: [ACTIVE, INACTIVE, ERROR, INITIALIZING]
-        healthy:
-          type: boolean
-        queueCount:
-          type: integer
-        eventStoreCount:
-          type: integer
-        activeConnections:
-          type: integer
-        timestamp:
-          type: integer
-          format: int64
+        setupId: { type: string }
+        status: { type: string }
 
     AddQueueRequest:
       type: object
@@ -2163,15 +3044,10 @@ components:
     QueueAddedResponse:
       type: object
       properties:
-        message:
-          type: string
-        setupId:
-          type: string
-        queueName:
-          type: string
-        timestamp:
-          type: integer
-          format: int64
+        message: { type: string }
+        queueName: { type: string }
+        setupId: { type: string }
+        implementationType: { type: string }
 
     AddEventStoreRequest:
       type: object
@@ -2350,19 +3226,20 @@ components:
         - payload
       properties:
         payload:
-          type: object
-          description: Message payload (JSON object)
+          description: Non-null JSON payload
         messageType:
           type: string
           description: Message type identifier
         priority:
           type: integer
-          description: Message priority (0-10)
-          default: 5
+          minimum: 1
+          maximum: 10
+          description: Priority passed to the producer in the message headers
         delaySeconds:
           type: integer
-          description: Delay before message becomes visible
-          default: 0
+          format: int64
+          minimum: 0
+          description: Delay passed to the producer in the message headers
         headers:
           type: object
           additionalProperties:
@@ -2371,22 +3248,24 @@ components:
         correlationId:
           type: string
           description: Correlation ID for tracing
-        groupId:
+        messageGroup:
           type: string
           description: Message group ID for FIFO ordering
 
     MessageSentResponse:
       type: object
       properties:
-        messageId:
-          type: string
-        queueName:
-          type: string
-        status:
-          type: string
-        timestamp:
-          type: integer
-          format: int64
+        message: { type: string }
+        setupId: { type: string }
+        queueName: { type: string }
+        messageId: { type: string }
+        correlationId: { type: string }
+        timestamp: { type: integer, format: int64 }
+        messageType: { type: string }
+        priority: { type: integer, nullable: true }
+        delaySeconds: { type: integer, format: int64, nullable: true }
+        messageGroup: { type: string }
+        customHeadersCount: { type: integer }
 
     SendBatchRequest:
       type: object
@@ -2616,6 +3495,9 @@ components:
         topic: { type: string }
         groupName: { type: string }
         action: { type: string }
+        subscription: { $ref: "#/components/schemas/SubscriptionDetailsResponse" }
+        previousStatus: { type: string }
+        instanceId: { type: string }
 
     # --------------------------------------------------------------------------
     # Dead Letter Queue Schemas
@@ -3048,13 +3930,12 @@ components:
     ManagementQueueDeletedResponse:
       type: object
       properties:
-        message:
-          type: string
-        queueId:
-          type: string
-        timestamp:
-          type: integer
-          format: int64
+        message: { type: string }
+        setupId: { type: string }
+        queueName: { type: string }
+        deletedMessages: { type: integer, format: int64 }
+        note: { type: string }
+        timestamp: { type: integer, format: int64 }
 
     ManagementConsumerGroupListResponse:
       type: object
@@ -3270,3 +4151,308 @@ components:
         timestamp:
           type: integer
           format: int64
+
+    DropDatabaseRequest:
+      type: object
+      required: [confirmDatabaseName]
+      properties:
+        confirmDatabaseName: { type: string }
+
+    DatabaseDroppedResponse:
+      type: object
+      properties:
+        setupId: { type: string }
+        message: { type: string }
+
+    WebhookRequest:
+      type: object
+      required: [webhookUrl]
+      properties:
+        webhookUrl: { type: string, format: uri }
+        headers: { type: object, additionalProperties: { type: string } }
+        filters: { type: object, additionalProperties: { type: string } }
+
+    WebhookSubscription:
+      type: object
+      required: [subscriptionId, setupId, queueName, webhookUrl, status, createdAt]
+      properties:
+        subscriptionId: { type: string }
+        setupId: { type: string }
+        queueName: { type: string }
+        webhookUrl: { type: string }
+        status: { type: string, enum: [ACTIVE, PAUSED, FAILED, DELETED] }
+        createdAt: { type: string, format: date-time }
+        consecutiveFailures: { type: integer }
+        lastDeliveryAttempt: { type: string, format: date-time }
+        lastSuccessfulDelivery: { type: string, format: date-time }
+
+    GroupSubscriptionOptions:
+      type: object
+      properties:
+        startPosition: { type: string, enum: [FROM_NOW, FROM_BEGINNING, FROM_MESSAGE_ID, FROM_TIMESTAMP] }
+        startFromMessageId: { type: integer, format: int64 }
+        startFromTimestamp: { type: string, format: date-time }
+        heartbeatIntervalSeconds: { type: integer }
+        heartbeatTimeoutSeconds: { type: integer }
+
+    GroupSubscriptionResponse:
+      type: object
+      properties:
+        setupId: { type: string }
+        queueName: { type: string }
+        groupName: { type: string }
+        subscriptionOptions: { $ref: '#/components/schemas/GroupSubscriptionOptions' }
+        status: { type: string }
+        lastHeartbeat: { type: string, format: date-time, nullable: true }
+        createdAt: { type: string, format: date-time }
+        message: { type: string }
+        timestamp: { type: integer, format: int64 }
+
+    GroupStatusResponse:
+      type: object
+      properties:
+        message: { type: string }
+        setupId: { type: string }
+        queueName: { type: string }
+        groupName: { type: string }
+        status: { type: string }
+        timestamp: { type: integer, format: int64 }
+
+    QueuePauseResponse:
+      type: object
+      properties:
+        message: { type: string }
+        setupId: { type: string }
+        queueName: { type: string }
+        pausedSubscriptions: { type: integer }
+        timestamp: { type: integer, format: int64 }
+
+    QueueResumeResponse:
+      type: object
+      properties:
+        message: { type: string }
+        setupId: { type: string }
+        queueName: { type: string }
+        resumedSubscriptions: { type: integer }
+        timestamp: { type: integer, format: int64 }
+
+    AggregateListResponse:
+      type: object
+      properties:
+        aggregates: { type: array, items: { $ref: '#/components/schemas/AggregateInfo' } }
+        count: { type: integer }
+        totalCount: { type: integer, format: int64 }
+        truncated: { type: boolean }
+        limit: { type: integer }
+        offset: { type: integer }
+
+    AggregateInfo:
+      type: object
+      properties:
+        aggregateId: { type: string }
+        eventCount: { type: integer, format: int64 }
+        firstEventTime: { type: string, format: date-time, nullable: true }
+        lastEventTime: { type: string, format: date-time, nullable: true }
+        eventTypes: { type: array, items: { type: string } }
+
+    AggregateReconciliationResponse:
+      type: object
+      properties:
+        mode: { type: string }
+        aggregatesChecked: { type: integer, format: int64 }
+        missingInSummary: { type: integer, format: int64 }
+        staleInSummary: { type: integer, format: int64 }
+        orphanedInSummary: { type: integer, format: int64 }
+        repaired: { type: integer, format: int64 }
+        sampleMismatches: { type: array, items: { type: string } }
+        timestamp: { type: integer, format: int64 }
+
+    CreateSubscriptionRequest:
+      type: object
+      required: [groupName]
+      properties:
+        groupName: { type: string }
+        startPosition: { type: string, enum: [FROM_NOW, FROM_BEGINNING, FROM_MESSAGE_ID, FROM_TIMESTAMP] }
+        startFromMessageId: { type: integer, format: int64 }
+        startFromTimestamp: { type: string, format: date-time }
+        heartbeatIntervalSeconds: { type: integer }
+        heartbeatTimeoutSeconds: { type: integer }
+        deadAfterMisses: { type: integer }
+        backfillScope: { type: string, enum: [PENDING_ONLY, ALL_RETAINED], default: PENDING_ONLY }
+
+    BackfillRequest:
+      type: object
+      properties:
+        backfillScope: { type: string, enum: [PENDING_ONLY, ALL_RETAINED], default: PENDING_ONLY }
+
+    BackfillResult:
+      type: object
+      properties:
+        status: { type: string }
+        processedMessages: { type: integer, format: int64 }
+        scope: { type: string }
+        message: { type: string }
+
+    BackfillProgress:
+      type: object
+      properties:
+        topic: { type: string }
+        groupName: { type: string }
+        backfillStatus: { type: string }
+        processedMessages: { type: integer, format: int64 }
+        totalMessages: { type: integer, format: int64 }
+        checkpointId: { type: integer, format: int64 }
+        startedAt: { type: string, format: date-time }
+        completedAt: { type: string, format: date-time }
+        percentComplete: { type: number, format: double }
+
+    PartitionJoinRequest:
+      type: object
+      required: [instanceId]
+      properties:
+        instanceId: { type: string }
+
+    PartitionAssignment:
+      type: object
+      properties:
+        topic: { type: string }
+        groupName: { type: string }
+        partitionKey: { type: string }
+        instanceId: { type: string }
+        generation: { type: integer }
+
+    PartitionFetchRequest:
+      type: object
+      required: [partitionKey, generation]
+      properties:
+        partitionKey: { type: string }
+        generation: { type: integer }
+        batchSize: { type: integer, default: 10 }
+
+    PartitionMessage:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        topic: { type: string }
+        messageGroup: { type: string }
+        payload: { type: object, additionalProperties: true }
+        headers: { type: object, additionalProperties: true }
+        correlationId: { type: string }
+        createdAt: { type: string, format: date-time }
+
+    PartitionCommitRequest:
+      type: object
+      required: [partitionKey, generation, offset]
+      properties:
+        partitionKey: { type: string }
+        generation: { type: integer }
+        offset: { type: integer, format: int64 }
+
+    PartitionCommitResponse:
+      type: object
+      properties:
+        committed: { type: boolean }
+        topic: { type: string }
+        groupName: { type: string }
+        partitionKey: { type: string }
+        offset: { type: integer, format: int64 }
+
+    DatabaseTelemetry:
+      type: object
+      properties:
+        setupId: { type: string }
+        databaseName: { type: string }
+        schema: { type: string }
+        sampledAt: { type: integer, format: int64 }
+        tables: { type: array, items: { $ref: '#/components/schemas/TableTelemetry' } }
+        cluster: { $ref: '#/components/schemas/ClusterTelemetry' }
+
+    TableTelemetry:
+      type: object
+      properties:
+        tableName: { type: string }
+        nTupIns: { type: integer, format: int64 }
+        nTupUpd: { type: integer, format: int64 }
+        nTupDel: { type: integer, format: int64 }
+        nTupHotUpd: { type: integer, format: int64 }
+        nLiveTup: { type: integer, format: int64 }
+        nDeadTup: { type: integer, format: int64 }
+        seqScan: { type: integer, format: int64 }
+        idxScan: { type: integer, format: int64 }
+        vacuumCount: { type: integer, format: int64 }
+        autovacuumCount: { type: integer, format: int64 }
+        heapBlksHit: { type: integer, format: int64 }
+        heapBlksRead: { type: integer, format: int64 }
+        heapBytes: { type: integer, format: int64 }
+        indexBytes: { type: integer, format: int64 }
+        totalBytes: { type: integer, format: int64 }
+        lastVacuum: { type: string, format: date-time }
+        lastAutovacuum: { type: string, format: date-time }
+        lastAutoanalyze: { type: string, format: date-time }
+
+    ClusterTelemetry:
+      type: object
+      properties:
+        backendsHoldingXmin: { type: integer }
+        locksTotal: { type: integer }
+        locksWaiting: { type: integer }
+        xidAge: { type: integer }
+        notifyQueueUsage: { type: number, format: double }
+        walRecords: { type: integer, format: int64 }
+        walBytes: { type: integer, format: int64 }
+        walLsnBytes: { type: integer, format: int64 }
+        checkpointsTimed: { type: integer, format: int64 }
+        checkpointsRequested: { type: integer, format: int64 }
+        buffersCheckpoint: { type: integer, format: int64 }
+        xactCommit: { type: integer, format: int64 }
+        xactRollback: { type: integer, format: int64 }
+        deadlocks: { type: integer, format: int64 }
+        tupReturned: { type: integer, format: int64 }
+        tupFetched: { type: integer, format: int64 }
+        numbackends: { type: integer }
+        blksHit: { type: integer, format: int64 }
+        blksRead: { type: integer, format: int64 }
+        longestTxnSeconds: { type: integer, format: int64 }
+
+    DeadSubscriptionsResponse:
+      type: object
+      properties:
+        deadSubscriptions: { type: array, items: { $ref: '#/components/schemas/DeadSubscription' } }
+        totalDead: { type: integer }
+
+    DeadSubscription:
+      type: object
+      properties:
+        topic: { type: string }
+        groupName: { type: string }
+        state: { type: string }
+        heartbeatTimeoutSeconds: { type: integer }
+        lastHeartbeatAt: { type: string, format: date-time }
+        lastActiveAt: { type: string, format: date-time }
+
+    SubscriptionHealthSummary:
+      type: object
+      properties:
+        activeCount: { type: integer, format: int64 }
+        pausedCount: { type: integer, format: int64 }
+        deadCount: { type: integer, format: int64 }
+        cancelledCount: { type: integer, format: int64 }
+        topicCount: { type: integer, format: int64 }
+        totalCount: { type: integer, format: int64 }
+        hasDeadSubscriptions: { type: boolean }
+
+    BlockedMessagesResponse:
+      type: object
+      properties:
+        blockedStats: { type: array, items: { $ref: '#/components/schemas/BlockedGroup' } }
+        totalBlockedGroups: { type: integer }
+
+    BlockedGroup:
+      type: object
+      properties:
+        topic: { type: string }
+        groupName: { type: string }
+        blockedPending: { type: integer, format: int64 }
+        blockedProcessing: { type: integer, format: int64 }
+        totalBlocked: { type: integer, format: int64 }
+        oldestBlockedAgeSeconds: { type: integer, format: int64 }

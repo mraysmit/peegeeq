@@ -122,7 +122,6 @@ class PeeGeeQPerformanceTest {
         testProps.setProperty("peegeeq.queue.batch-size", "100");
         testProps.setProperty("peegeeq.queue.polling-interval", "PT0.1S");
         testProps.setProperty("peegeeq.metrics.enabled", "true");
-        testProps.setProperty("peegeeq.metrics.reporting-interval", "PT5S");
         // Unlimited wait queue: several tests saturate the pool deliberately; -1 prevents
         // ConnectionPoolTooBusyException. See class-level Javadoc.
         testProps.setProperty("peegeeq.database.pool.max-wait-queue-size", "-1");

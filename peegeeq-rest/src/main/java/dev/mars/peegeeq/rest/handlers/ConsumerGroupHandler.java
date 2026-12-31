@@ -22,6 +22,7 @@ import io.vertx.core.Future;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import io.vertx.ext.web.RoutingContext;
+import io.vertx.ext.web.handler.HttpException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -31,6 +32,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -63,6 +65,7 @@ public class ConsumerGroupHandler {
      */
     private final Map<String, ConsumerGroup<Object>> consumerGroups = new ConcurrentHashMap<>();
 
+    private final Set<String> closingGroups = ConcurrentHashMap.newKeySet();
     private final AtomicLong memberIdCounter = new AtomicLong(0);
 
     public ConsumerGroupHandler(DatabaseSetupService setupService, ObjectMapper objectMapper, SubscriptionManagerFactory subscriptionManagerFactory) {
@@ -179,7 +182,7 @@ public class ConsumerGroupHandler {
             .onSuccess(response -> ctx.response()
                 .setStatusCode(201)
                 .putHeader("content-type", "application/json")
-                .end(response.encode()))
+                .end(response.encode()).onFailure(ConsumerGroupHandler::reportWriteFailure))
             .onFailure(throwable -> {
                 if (throwable instanceof ResponseException re) {
                     sendError(ctx, re.statusCode, re.getMessage());
@@ -257,7 +260,7 @@ public class ConsumerGroupHandler {
 
         ctx.response()
             .putHeader("content-type", "application/json")
-            .end(response.encode());
+            .end(response.encode()).onFailure(ConsumerGroupHandler::reportWriteFailure);
     }
 
     /**
@@ -328,7 +331,7 @@ public class ConsumerGroupHandler {
 
         ctx.response()
             .putHeader("content-type", "application/json")
-            .end(response.encode());
+            .end(response.encode()).onFailure(ConsumerGroupHandler::reportWriteFailure);
     }
     
     /**
@@ -424,7 +427,7 @@ public class ConsumerGroupHandler {
             ctx.response()
                 .setStatusCode(201)
                 .putHeader("content-type", "application/json")
-                .end(response.encode());
+                .end(response.encode()).onFailure(ConsumerGroupHandler::reportWriteFailure);
 
             logger.info("Consumer {} joined consumer group {} via ConsumerGroup.addConsumer()", consumerId, groupName);
 
@@ -480,7 +483,7 @@ public class ConsumerGroupHandler {
 
         ctx.response()
             .putHeader("content-type", "application/json")
-            .end(response.encode());
+            .end(response.encode()).onFailure(ConsumerGroupHandler::reportWriteFailure);
 
         logger.info("Consumer {} left consumer group {} via ConsumerGroup.removeConsumer()", consumerId, groupName);
     }
@@ -500,41 +503,38 @@ public class ConsumerGroupHandler {
         logger.info("Deleting consumer group {} for queue {} in setup {}", groupName, queueName, setupId);
 
         String groupKey = createGroupKey(setupId, queueName, groupName);
-        ConsumerGroup<Object> realGroup = consumerGroups.remove(groupKey);
+        ConsumerGroup<Object> realGroup = consumerGroups.get(groupKey);
 
         if (realGroup == null) {
             sendError(ctx, 404, "Consumer group not found: " + groupName);
             return;
         }
 
-        // Close the real consumer group via ConsumerGroup.close()  async, response sent after close completes
-        final long ts = System.currentTimeMillis();
-        realGroup.close()
+        if (!closingGroups.add(groupKey)) {
+            sendError(ctx, 409, "Consumer group is already closing");
+            return;
+        }
+        Future.succeededFuture()
+            .compose(v -> Objects.requireNonNull(realGroup.close(), "Missing group close future"))
             .onSuccess(v -> {
+                consumerGroups.remove(groupKey, realGroup);
+                closingGroups.remove(groupKey);
                 logger.info("Consumer group {} closed successfully", groupName);
                 JsonObject response = new JsonObject()
                     .put("message", "Consumer group deleted successfully")
                     .put("groupName", groupName)
                     .put("setupId", setupId)
                     .put("queueName", queueName)
-                    .put("timestamp", ts);
+                    .put("timestamp", System.currentTimeMillis());
                 ctx.response()
                     .putHeader("content-type", "application/json")
-                    .end(response.encode());
+                    .end(response.encode()).onFailure(ConsumerGroupHandler::reportWriteFailure);
                 logger.info("Consumer group deleted: {}", groupName);
             })
             .onFailure(err -> {
-                logger.warn("Error closing consumer group {}: {}", groupName, err.getMessage());
-                JsonObject response = new JsonObject()
-                    .put("message", "Consumer group deleted successfully")
-                    .put("groupName", groupName)
-                    .put("setupId", setupId)
-                    .put("queueName", queueName)
-                    .put("timestamp", ts);
-                ctx.response()
-                    .putHeader("content-type", "application/json")
-                    .end(response.encode());
-                logger.info("Consumer group deleted (with close warning): {}", groupName);
+                closingGroups.remove(groupKey);
+                logger.warn("Failed to close consumer group {}", groupName, err);
+                sendError(ctx, 503, "Failed to close consumer group");
             });
     }
     
@@ -545,6 +545,10 @@ public class ConsumerGroupHandler {
         return setupId + ":" + queueName + ":" + groupName;
     }
     
+    private static void reportWriteFailure(Throwable failure) {
+        logger.warn("Failed to send consumer group response", failure);
+    }
+
     /**
      * Sends an error response.
      */
@@ -556,7 +560,7 @@ public class ConsumerGroupHandler {
         ctx.response()
                 .setStatusCode(statusCode)
                 .putHeader("content-type", "application/json")
-                .end(error.encode());
+                .end(error.encode()).onFailure(ConsumerGroupHandler::reportWriteFailure);
     }
     
     /**
@@ -675,7 +679,7 @@ public class ConsumerGroupHandler {
                 .onSuccess(response -> ctx.response()
                     .setStatusCode(200)
                     .putHeader("Content-Type", "application/json")
-                    .end(response.encode()))
+                    .end(response.encode()).onFailure(ConsumerGroupHandler::reportWriteFailure))
                 .onFailure(throwable -> {
                     if (throwable instanceof ResponseException re) {
                         sendError(ctx, re.statusCode, re.getMessage());
@@ -745,7 +749,7 @@ public class ConsumerGroupHandler {
             .onSuccess(response -> ctx.response()
                 .setStatusCode(200)
                 .putHeader("Content-Type", "application/json")
-                .end(response.encode()))
+                .end(response.encode()).onFailure(ConsumerGroupHandler::reportWriteFailure))
             .onFailure(throwable -> {
                 logger.error("Failed to get subscription options for group '{}' on topic '{}'", groupName, topic, throwable);
                 sendError(ctx, 503, "Failed to get subscription options: " + throwable.getMessage());
@@ -800,23 +804,21 @@ public class ConsumerGroupHandler {
         
         logger.info("Deleting subscription options for consumer group '{}' on queue '{}' in setup '{}'",
                    groupName, queueName, setupId);
-        
-        // The subscription has the topic of the consumer group: the queue name.
-        String topic = queueName;
 
-        // Get SubscriptionService for this setup
-        SubscriptionService subscriptionService = subscriptionManagerFactory.getManager(setupId);
-
-        // Cancel subscription via SubscriptionService (database-backed)
-        subscriptionService.cancel(topic, groupName)
-            .onSuccess(v -> {
-                logger.info("Successfully deleted subscription for group '{}' on topic '{}'", groupName, topic);
-                ctx.response().setStatusCode(204).end();
-            })
-            .onFailure(throwable -> {
-                logger.warn("Failed to delete subscription (may not exist): {}", throwable.getMessage());
-                // Still return 204 - idempotent delete
-                ctx.response().setStatusCode(204).end();
+        Future.succeededFuture()
+            .map(v -> subscriptionManagerFactory.getManager(setupId))
+            .compose(service -> Objects.requireNonNull(service.getSubscription(queueName, groupName),
+                    "Missing subscription lookup future")
+                .compose(info -> info == null ? Future.<Void>succeededFuture()
+                    : Objects.requireNonNull(service.cancel(queueName, groupName), "Missing cancellation future")))
+            .onSuccess(v -> ctx.response().setStatusCode(204).end().onFailure(ConsumerGroupHandler::reportWriteFailure))
+            .onFailure(failure -> {
+                if (failure instanceof HttpException http) {
+                    ctx.fail(http);
+                    return;
+                }
+                logger.warn("Failed to cancel subscription for group {} on queue {}", groupName, queueName, failure);
+                sendError(ctx, 503, "Failed to cancel subscription");
             });
     }
     

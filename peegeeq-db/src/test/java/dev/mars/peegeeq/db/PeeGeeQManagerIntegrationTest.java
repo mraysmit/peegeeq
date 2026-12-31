@@ -86,7 +86,6 @@ public class PeeGeeQManagerIntegrationTest {
 
         // Reduce timeouts for faster tests
         testProps.setProperty("peegeeq.health.check-interval", "PT5S");
-        testProps.setProperty("peegeeq.metrics.reporting-interval", "PT10S");
         testProps.setProperty("peegeeq.circuit-breaker.enabled", "true");
         // Disable auto-migration since schema is already initialized by SharedPostgresTestExtension
         testProps.setProperty("peegeeq.migration.enabled", "false");
@@ -302,7 +301,7 @@ public class PeeGeeQManagerIntegrationTest {
         var queueConfig = configuration.getQueueConfig();
         assertNotNull(queueConfig);
         assertTrue(queueConfig.getMaxRetries() > 0);
-        assertTrue(queueConfig.isDeadLetterEnabled());
+        assertTrue(queueConfig.getBatchSize() > 0);
         
         // Test metrics configuration
         var metricsConfig = configuration.getMetricsConfig();

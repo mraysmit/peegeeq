@@ -18,20 +18,18 @@ function registered(method: string, path: string): boolean {
     route.parts.every((part, i) => part.startsWith(':') ? Boolean(parts[i]) : part === parts[i]))
 }
 
-it('only advertises HTTP operations registered by the REST server', () => {
+it('publishes exactly the REST server methods and path templates', () => {
   const api = readFileSync('../peegeeq-openapi/src/main/resources/peegeeq-api.yaml', 'utf8')
-  const missing: string[] = []
+  const declared: string[] = []
   let path = ''
-  let count = 0
   for (const [, route, method] of api.matchAll(/^  (\/\S+):\s*$|^    (get|put|post|delete|patch):\s*$/gm)) {
     if (route) path = route
-    else {
-      count++
-      if (!registered(method.toUpperCase(), path)) missing.push(method + ' ' + path)
-    }
+    else declared.push(method.toUpperCase() + ' ' + path)
   }
-  expect(count).toBeGreaterThan(0)
-  expect(missing).toEqual([])
+  const registeredTemplates = routes.map(({ method, parts }) =>
+    method + ' ' + parts.map(part => part.startsWith(':') ? '{' + part.slice(1) + '}' : part).join('/'))
+  expect(registeredTemplates.length).toBeGreaterThan(0)
+  expect(declared.sort()).toEqual(registeredTemplates.sort())
 })
 
 const writeJson = (response: import('node:http').ServerResponse, value: unknown, status = 200): void => {
@@ -84,6 +82,37 @@ describe('PeeGeeQClient', () => {
       body: JSON.stringify(body),
     })
     expect(server.requests[0].headers['content-type']).toBe('application/json')
+  })
+
+  it('sends webhook headers and filters and reads delivery state over HTTP', async () => {
+    const request = {
+      webhookUrl: 'https://example.test/hook',
+      headers: { 'X-Source': 'orders' },
+      filters: { region: 'west' },
+    }
+    const created = {
+      subscriptionId: 'sub-1', setupId: 'alpha', queueName: 'orders', webhookUrl: request.webhookUrl,
+      status: 'ACTIVE', createdAt: '2026-12-30T12:00:00Z',
+    }
+    const detail = { ...created, consecutiveFailures: 1, lastDeliveryAttempt: '2026-12-30T12:00:05Z' }
+    server.setResponder((req, response) => {
+      if (req.method === 'POST') writeJson(response, created, 201)
+      else if (req.method === 'GET') writeJson(response, detail)
+      else {
+        response.statusCode = 204
+        response.end()
+      }
+    })
+    const subscription = await client.createWebhookSubscription('alpha', 'orders', request)
+    expect(subscription).toEqual(created)
+    expect(await client.getWebhookSubscription(subscription.subscriptionId)).toEqual(detail)
+    await client.deleteWebhookSubscription(subscription.subscriptionId)
+    expect(server.requests.map(r => [r.method, r.url])).toEqual([
+      ['POST', '/api/v1/setups/alpha/queues/orders/webhook-subscriptions'],
+      ['GET', '/api/v1/webhook-subscriptions/sub-1'],
+      ['DELETE', '/api/v1/webhook-subscriptions/sub-1'],
+    ])
+    expect(JSON.parse(server.requests[0].body)).toEqual(request)
   })
 
   it('uses the explicit HTTP backend even when another server is saved', async () => {
@@ -259,7 +288,7 @@ describe('PeeGeeQClient', () => {
       () => client.getQueueConsumers('alpha', 'orders'),
       () => client.getQueueBindings('alpha', 'orders'),
       () => client.purgeQueue('alpha', 'orders'),
-      () => client.createWebhookSubscription('alpha', 'orders', { url: 'https://example.test/hook' } as never),
+      () => client.createWebhookSubscription('alpha', 'orders', { webhookUrl: 'https://example.test/hook' }),
       () => client.getWebhookSubscription('subscription-1'),
       () => client.deleteWebhookSubscription('subscription-1'),
       () => client.getSubscriptionOptions('alpha', 'orders', 'workers'),

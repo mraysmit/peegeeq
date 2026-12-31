@@ -373,10 +373,10 @@ not be presented as live deployment controls.
 |---|---|
 | UNSUPPORTED pool/database aliases | `peegeeq.database.database`, `database.user`, `database.ssl-mode`, `database.batch.size`, `database.pool.name`, `pool.auto-commit`, `pool.min-idle`, `pool.max-lifetime` |
 | EXTERNAL/TEST metadata, not a core runtime control | `peegeeq.database.url` |
-| UNSUPPORTED queue parser-only values | `peegeeq.queue.dead-letter.enabled`, `queue.priority.default`, `queue.prefetch-count`, `queue.concurrent-consumers`, `queue.buffer-size`, `queue.retention-period` |
+| UNSUPPORTED queue settings | `peegeeq.queue.prefetch-count`, `queue.concurrent-consumers`, `queue.buffer-size`, `queue.retention-period` |
 | UNSUPPORTED stale spelling | `peegeeq.queue.consumer-threads` (use `peegeeq.consumer.threads`) |
 | UNSUPPORTED dead-letter family | `peegeeq.dead-letter.max-retries`, `dead-letter.retry-delay`, `dead-letter.retention-period` |
-| UNSUPPORTED metrics | `peegeeq.metrics.reporting-interval`, `metrics.jvm.enabled`, `metrics.database.enabled`, `metrics.collection.enabled`, `metrics.collection.async-save`, `metrics.collection.sampling-rate`, `metrics.collection-interval`, `metrics.retention-period`, `metrics.bitemporal.enabled`, `metrics.detailed.enabled` |
+| UNSUPPORTED metrics | `peegeeq.metrics.jvm.enabled`, `metrics.database.enabled`, `metrics.collection.enabled`, `metrics.collection.async-save`, `metrics.collection.sampling-rate`, `metrics.collection-interval`, `metrics.retention-period`, `metrics.bitemporal.enabled`, `metrics.detailed.enabled` |
 | UNSUPPORTED health | `peegeeq.health.failure-threshold`, `health.recovery-threshold` |
 | UNSUPPORTED circuit breaker | `peegeeq.circuit-breaker.timeout`, `circuit-breaker.reset-timeout` |
 | UNSUPPORTED backpressure | `peegeeq.backpressure.enabled`, `max-queue-size`, `high-watermark`, `low-watermark`, `check-interval`, `max-concurrent-operations`, `timeout` |
@@ -386,9 +386,11 @@ not be presented as live deployment controls.
 | UNSUPPORTED bitemporal feature toggles | `peegeeq.bitemporal.notification.enabled`, `correction.enabled`, `versioning.enabled`, `bulk.operations.enabled` |
 | UNSUPPORTED logging wrapper | `peegeeq.logging.level.root`, `logging.level.peegeeq`, `logging.pattern` |
 
-`peegeeq.metrics.reporting-interval` has no consumer, but construction still validates it when
-metrics are enabled: a value below one second, or a value that is not an ISO-8601 duration,
-fails construction. Do not set it.
+Remove `peegeeq.queue.dead-letter.enabled`, `peegeeq.queue.priority.default` and
+`peegeeq.metrics.reporting-interval` from profiles and overrides. Construction rejects these
+keys before resolving their values. The corresponding accessors on the nested queue and
+metrics configuration classes have been removed. The queue setup API still carries its own
+`deadLetterEnabled` field. The metrics depth cache uses `peegeeq.metrics.depth-cache-interval`.
 
 CLI-only test-runner selectors such as `peegeeq.performance.suite` and
 `peegeeq.performance.tests` are test metadata, not `PeeGeeQConfiguration` runtime
@@ -407,8 +409,7 @@ Two kinds of error stop construction earlier, without aggregation:
   naming the property. The seven-argument constructor throws `IllegalArgumentException` for a
   blank schema.
 
-A value that is parsed only by a getter, not during validation (for example the UNSUPPORTED
-`peegeeq.queue.priority.default`), fails when that getter is first called.
+A getter that parses a property for the first time rejects invalid values at that point.
 
 Range and presence rules:
 
@@ -423,8 +424,7 @@ Range and presence rules:
   interval must be greater than the processing timeout.
 - Enabled dead-consumer detection and consumer-group retry require intervals of at least ten
   seconds.
-- Enabled metrics require a depth-cache interval and a reporting interval of at least one
-  second.
+- Enabled metrics require a depth-cache interval of at least one second.
 - Enabled circuit breakers require positive/range-valid settings, and the sliding window must
   be at least the minimum number of calls.
 

@@ -97,7 +97,6 @@ public abstract class BaseIntegrationTest {
                 .property("peegeeq.database.pool.shared", "false")
                 .property("peegeeq.health.check-interval", "PT10S")
                 .property("peegeeq.health.timeout", "PT5S")
-                .property("peegeeq.metrics.reporting-interval", "PT30S")
                 .property("peegeeq.metrics.enabled", "true")
                 .property("peegeeq.circuit-breaker.enabled", "true")
                 .property("peegeeq.circuit-breaker.failure-rate-threshold", "50.0")

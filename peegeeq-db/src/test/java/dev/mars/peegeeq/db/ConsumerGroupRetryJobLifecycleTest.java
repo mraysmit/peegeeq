@@ -64,7 +64,6 @@ public class ConsumerGroupRetryJobLifecycleTest {
         testProps.setProperty("peegeeq.database.pool.idle-timeout-ms", "2000");
         testProps.setProperty("peegeeq.database.pool.connection-timeout-ms", "5000");
         testProps.setProperty("peegeeq.health.check-interval", "PT5S");
-        testProps.setProperty("peegeeq.metrics.reporting-interval", "PT10S");
         testProps.setProperty("peegeeq.migration.enabled", "false");
         testProps.setProperty("peegeeq.migration.auto-migrate", "false");
         // Dead consumer detection runs on the shared schema at manager start. This class does not

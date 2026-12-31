@@ -106,7 +106,6 @@ class PeeGeeQReactiveConnectionPoolPerformanceTest {
         testProps.setProperty("peegeeq.queue.batch-size", "100");
         testProps.setProperty("peegeeq.queue.polling-interval", "PT0.1S");
         testProps.setProperty("peegeeq.metrics.enabled", "true");
-        testProps.setProperty("peegeeq.metrics.reporting-interval", "PT5S");
         testProps.setProperty("peegeeq.queue.consumer-group-retry.enabled", "false");
         testProps.setProperty("peegeeq.queue.dead-consumer-detection.enabled", "false");
 

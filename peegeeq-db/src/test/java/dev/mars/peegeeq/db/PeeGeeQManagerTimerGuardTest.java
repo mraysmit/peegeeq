@@ -83,8 +83,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * </ol>
  *
  * <h2>Strategy</h2>
- * <p>All tests set {@code peegeeq.metrics.reporting-interval=PT1S} and
- * {@code peegeeq.metrics.depth-cache-interval=PT1S} (the minimum allowed by configuration
+ * <p>All tests set {@code peegeeq.metrics.depth-cache-interval=PT1S} (the minimum allowed by configuration
  * validation) so timer ticks fire fast enough to observe multiple successes or failures
  * within a few seconds. Other background jobs (recovery, dead-consumer detection,
  * consumer-group retry, migration) are disabled to keep the captured log scope narrow.
@@ -366,7 +365,6 @@ public class PeeGeeQManagerTimerGuardTest {
 
         // VERY fast timer intervals - PT1S is minimum, but we verify close happens quickly
         props.setProperty("peegeeq.metrics.enabled", "true");
-        props.setProperty("peegeeq.metrics.reporting-interval", "PT1S");
         props.setProperty("peegeeq.metrics.depth-cache-interval", "PT1S");
 
         // Disable other background tasks
@@ -468,7 +466,6 @@ public class PeeGeeQManagerTimerGuardTest {
 
         // Fast timer intervals minimum allowed by configuration validation
         props.setProperty("peegeeq.metrics.enabled", "true");
-        props.setProperty("peegeeq.metrics.reporting-interval", "PT1S");
         props.setProperty("peegeeq.metrics.depth-cache-interval", "PT1S");
 
         // Disable slow/complex background tasks focus the test on the 2 fast timers only

@@ -205,7 +205,6 @@ class PgBiTemporalEventStoreCloseLogLevelTest {
                 .property("peegeeq.database.ssl.enabled", "false")
                 .property("peegeeq.database.pool.max-size", "5")
                 .property("peegeeq.health.check-interval", "PT5S")
-                .property("peegeeq.metrics.reporting-interval", "PT10S")
                 .property("peegeeq.migration.enabled", "false")
                 .property("peegeeq.migration.auto-migrate", "false")
                 .build();
