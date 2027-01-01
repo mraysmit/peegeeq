@@ -265,17 +265,12 @@ public class PeeGeeQRestServer extends AbstractVerticle {
         // skipped the handlers after it.
         dev.mars.peegeeq.api.lifecycle.CloseSteps steps =
                 dev.mars.peegeeq.api.lifecycle.CloseSteps.after(Future.succeededFuture(), logger);
-        // Step 1: Close handlers that manage consumers BEFORE the setup pools close. The webhook
-        // handler is awaited: its consumers hold connections. The other handlers only send
-        // socket close frames, which the HTTP server close in step 3 supersedes.
+        // Drain webhook consumers and queue streams before closing the setup pools.
         if (webhookHandler != null) {
             steps.then("webhook subscription handler", webhookHandler::close);
         }
         if (sseHandler != null) {
-            steps.then("server-sent events handler", () -> {
-                sseHandler.close();
-                return Future.<Void>succeededFuture();
-            });
+            steps.then("server-sent events handler", sseHandler::close);
         }
         if (monitoringHandler != null) {
             steps.then("system monitoring handler", () -> {

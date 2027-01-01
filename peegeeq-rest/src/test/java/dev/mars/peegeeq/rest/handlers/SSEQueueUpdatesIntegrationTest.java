@@ -1,5 +1,6 @@
 package dev.mars.peegeeq.rest.handlers;
 
+import dev.mars.peegeeq.api.async.AsyncLoop;
 import dev.mars.peegeeq.api.setup.DatabaseSetupService;
 import dev.mars.peegeeq.rest.config.RestServerConfig;
 import dev.mars.peegeeq.rest.PeeGeeQRestServer;
@@ -10,12 +11,17 @@ import dev.mars.peegeeq.test.vertx.TestCleanup;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
+import io.vertx.core.eventbus.DeliveryOptions;
+import io.vertx.core.eventbus.ReplyException;
+import io.vertx.core.eventbus.ReplyFailure;
 import io.vertx.core.http.HttpClient;
 import io.vertx.core.http.HttpClientRequest;
 import io.vertx.core.http.HttpClientResponse;
 import io.vertx.core.http.HttpMethod;
+import io.vertx.core.http.HttpServer;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
+import io.vertx.ext.web.Router;
 import io.vertx.ext.web.client.WebClient;
 import io.vertx.junit5.VertxExtension;
 import io.vertx.junit5.VertxTestContext;
@@ -40,6 +46,7 @@ import static org.junit.jupiter.api.Assertions.*;
  * - "queue-changed" event emitted when a queue is deleted via management API
  * - Multiple simultaneous clients all receive the notification
  * - Connection cleanup on client disconnect
+ * - Listener removal on handler shutdown with a client still connected
  */
 @Tag(TestCategories.INTEGRATION)
 @Testcontainers
@@ -151,9 +158,13 @@ class SSEQueueUpdatesIntegrationTest {
     private record QueueUpdates(String connectionId, Future<String> changed) {}
 
     private Future<Void> withQueueUpdates(Vertx vertx, Function<QueueUpdates, Future<Void>> afterConnected) {
+        return withQueueUpdates(vertx, port, afterConnected);
+    }
+
+    private Future<Void> withQueueUpdates(Vertx vertx, int streamPort, Function<QueueUpdates, Future<Void>> afterConnected) {
         HttpClient client = vertx.createHttpClient();
         return Future.succeededFuture()
-            .compose(v -> client.request(HttpMethod.GET, port, "localhost", "/api/v1/sse/queues/" + testSetupId))
+            .compose(v -> client.request(HttpMethod.GET, streamPort, "localhost", "/api/v1/sse/queues/" + testSetupId))
             .compose(HttpClientRequest::send)
             .compose(this::readQueueUpdates)
             .compose(afterConnected)
@@ -266,8 +277,63 @@ class SSEQueueUpdatesIntegrationTest {
     void testConnectionCleanupOnDisconnect(Vertx vertx, VertxTestContext testContext) {
         String queue = "sse_cleanup_" + System.currentTimeMillis();
         withQueueUpdates(vertx, connected -> Future.succeededFuture())
-            .compose(closed -> createQueueViaManagementApi(queue))
+            .compose(closed -> awaitQueueListenerRemoval(vertx))
+            .compose(removed -> createQueueViaManagementApi(queue))
             .onSuccess(v -> testContext.completeNow())
             .onFailure(testContext::failNow);
+    }
+
+    @Test
+    @Timeout(value = 30, unit = TimeUnit.SECONDS)
+    void testHandlerCloseUnregistersQueueListener(Vertx vertx, VertxTestContext testContext) {
+        String queue = "sse_shutdown_" + System.currentTimeMillis();
+        ServerSentEventsHandler handler = new ServerSentEventsHandler(vertx, setupService);
+        Router router = Router.router(vertx);
+        router.get("/api/v1/sse/queues/:setupId").handler(handler::handleQueueUpdates);
+        HttpServer server = vertx.createHttpServer().requestHandler(router);
+
+        Future.succeededFuture()
+            .compose(v -> server.listen(0))
+            .compose(listening -> withQueueUpdates(vertx, listening.actualPort(), stream ->
+                createQueueViaManagementApi(queue)
+                    .compose(v -> verifyChange(stream, queue, "QUEUE_CREATED"))
+                    .compose(v -> {
+                        assertEquals(1, handler.getActiveConnectionCount(), "Connected queue listener");
+                        return handler.close();
+                    })
+                    .compose(closed -> {
+                        assertEquals(0, handler.getActiveConnectionCount(), "Closed queue listener");
+                        return probeQueueListener(vertx);
+                    })
+                    .map(failure -> {
+                        assertEquals(ReplyFailure.NO_HANDLERS, failure);
+                        return (Void) null;
+                    })))
+            .transform(TestCleanup.cleanup(handler::close, server::close))
+            .onSuccess(v -> testContext.completeNow())
+            .onFailure(testContext::failNow);
+    }
+
+    private Future<Void> awaitQueueListenerRemoval(Vertx vertx) {
+        // A client can close its socket before the peer observes the disconnect.
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        return AsyncLoop.repeatWhile(() -> probeQueueListener(vertx).map(failure -> {
+            if (failure == ReplyFailure.TIMEOUT && System.nanoTime() < deadline) {
+                return true;
+            }
+            assertEquals(ReplyFailure.NO_HANDLERS, failure);
+            return false;
+        }));
+    }
+
+    private Future<ReplyFailure> probeQueueListener(Vertx vertx) {
+        // A registered listener forwards an update to SSE without replying to the bus request.
+        String address = ManagementApiHandler.QUEUES_CHANGED_ADDRESS_PREFIX + testSetupId;
+        return vertx.eventBus().request(address, new JsonObject(), new DeliveryOptions().setSendTimeout(250))
+            .transform(result -> {
+                assertTrue(result.failed(), "Unexpected reply from queue listener");
+                ReplyException failure = assertInstanceOf(ReplyException.class, result.cause());
+                return Future.succeededFuture(failure.failureType());
+            });
     }
 }

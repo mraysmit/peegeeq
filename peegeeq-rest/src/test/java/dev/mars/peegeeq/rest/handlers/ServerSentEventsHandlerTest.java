@@ -22,6 +22,7 @@ import dev.mars.peegeeq.rest.PeeGeeQRestServer;
 import dev.mars.peegeeq.runtime.PeeGeeQRuntime;
 import dev.mars.peegeeq.test.PostgreSQLTestConstants;
 import dev.mars.peegeeq.test.categories.TestCategories;
+import dev.mars.peegeeq.test.logging.ExpectedErrorLog;
 import io.vertx.core.Vertx;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
@@ -108,7 +109,7 @@ class ServerSentEventsHandlerTest {
 
     @Test
     @Order(1)
-    void testCreateDatabaseSetupWithQueue(Vertx vertx, VertxTestContext testContext) {
+    void testCreateDatabaseSetupWithQueue(VertxTestContext testContext) {
         logger.info("=== Test 1: Create Database Setup with Queue ===");
 
         JsonObject setupRequest = new JsonObject()
@@ -145,39 +146,38 @@ class ServerSentEventsHandlerTest {
 
     @Test
     @Order(5)
-    void testSSEEventFormat(Vertx vertx, VertxTestContext testContext) {
-        logger.info("=== Test 5: SSE Event Format ===");
+    @ExpectedErrorLog(logger = "dev.mars.peegeeq.rest.handlers.ServerSentEventsHandler",
+        message = "SSE message stream ", messageMatch = ExpectedErrorLog.MessageMatch.PREFIX,
+        throwable = ExpectedErrorLog.ThrowablePolicy.NONE)
+    void testSSEEventFormat(VertxTestContext testContext) {
+        String missing = testQueueName + "_missing";
+        client.get(TEST_PORT, "localhost", "/api/v1/queues/" + testSetupId + "/" + missing + "/messages/stream")
+            .timeout(5000)
+            .send()
+            .onSuccess(response -> testContext.verify(() -> {
+                assertEquals(200, response.statusCode());
+                assertEquals("text/event-stream", response.getHeader("Content-Type"));
+                String[] frames = response.bodyAsString().split("\n\n", -1);
+                assertEquals(3, frames.length, response.bodyAsString());
+                assertEquals("", frames[2], "The final frame must end at a blank line");
+                JsonObject connected = event(frames[0], "connected");
+                assertEquals(testSetupId, connected.getString("setupId"));
+                assertEquals(missing, connected.getString("queueName"));
+                JsonObject error = event(frames[1], "error");
+                assertNotNull(connected.getString("connectionId"));
+                assertEquals(connected.getString("connectionId"), error.getString("connectionId"));
+                assertEquals("Queue '" + missing + "' not found in setup '" + testSetupId + "'", error.getString("error"));
+                testContext.completeNow();
+            }))
+            .onFailure(testContext::failNow);
+    }
 
-        // Test that SSE events follow the correct format
-        // event: <event-type>
-        // data: <json-data>
-        //
-        // (empty line)
-
-        JsonObject data = new JsonObject()
-            .put("type", "data")
-            .put("messageId", "msg-123")
-            .put("payload", "Test message");
-
-        String expectedSSEFormat = "event: message\n" +
-                                  "data: " + data.encode() + "\n" +
-                                  "\n";
-
-        // Verify the format structure
-        assertTrue(expectedSSEFormat.startsWith("event: message\n"));
-        assertTrue(expectedSSEFormat.contains("data: {"));
-        assertTrue(expectedSSEFormat.endsWith("\n\n"));
-
-        // Verify JSON data can be parsed
-        String dataLine = expectedSSEFormat.split("\n")[1];
-        String jsonData = dataLine.substring(6); // Remove "data: " prefix
-        JsonObject parsedData = new JsonObject(jsonData);
-
-        assertEquals("data", parsedData.getString("type"));
-        assertEquals("msg-123", parsedData.getString("messageId"));
-        assertEquals("Test message", parsedData.getString("payload"));
-
-        logger.info("SSE event format verified");
-        testContext.completeNow();
+    private static JsonObject event(String frame, String type) {
+        String prefix = "event: " + type + "\ndata: ";
+        assertTrue(frame.startsWith(prefix), frame);
+        JsonObject data = new JsonObject(frame.substring(prefix.length()));
+        assertEquals(type, data.getString("type"));
+        assertNotNull(data.getLong("timestamp"));
+        return data;
     }
 }
