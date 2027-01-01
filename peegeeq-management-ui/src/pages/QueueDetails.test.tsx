@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { Link, MemoryRouter, Route, Routes } from 'react-router-dom'
-import { message, Modal } from 'antd'
+import { Modal } from 'antd'
 import QueueDetails from './QueueDetails'
 import { getBackendConfig, resetBackendConfig, saveBackendConfig } from '../services/configService'
 import { HttpTestServer } from '../tests/fixtures/httpTestServer'
@@ -67,7 +67,6 @@ describe('Legacy queue actions', () => {
   afterEach(async () => {
     cleanup()
     Modal.destroyAll()
-    message.destroy()
     window.getComputedStyle = computedStyle
     resetBackendConfig()
     await server.stop()

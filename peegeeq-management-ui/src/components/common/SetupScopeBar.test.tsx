@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { render, screen, waitFor } from '@testing-library/react'
-import { message } from 'antd'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import SetupScopeBar from './SetupScopeBar'
 import { useManagementStore } from '../../stores/managementStore'
 import { resetBackendConfig, saveBackendConfig } from '../../services/configService'
@@ -24,7 +23,6 @@ describe('SetupScopeBar', () => {
   })
 
   afterEach(async () => {
-    message.destroy()
     resetBackendConfig()
     await server.stop()
   })
@@ -56,8 +54,10 @@ describe('SetupScopeBar', () => {
 
     await waitFor(() => {
       expect(useManagementStore.getState().selectedQueueName).toBe('orders')
+      expect(screen.getByTestId('setup-scope-selector').className).not.toContain('ant-select-loading')
+      expect(screen.getByTestId('queue-scope-selector').className).not.toContain('ant-select-loading')
     })
-    expect(screen.getByTestId('queue-scope-selector')).toBeTruthy()
+    expect(screen.getByTestId('queue-scope-selector').textContent).toContain('orders')
     expect(server.requests.map(request => request.url)).toContain('/api/v1/setups/alpha')
   })
 
@@ -75,7 +75,12 @@ describe('SetupScopeBar', () => {
 
     await waitFor(() => {
       expect(server.requests.map(request => request.url)).toContain('/api/v1/setups/alpha')
+      expect(screen.getByTestId('setup-scope-selector').className).not.toContain('ant-select-loading')
+      expect(screen.getByTestId('queue-scope-selector').className).not.toContain('ant-select-loading')
     })
+    fireEvent.mouseDown(within(screen.getByTestId('queue-scope-selector')).getByRole('combobox'))
+    expect(await screen.findByRole('option', { name: 'orders', selected: false })).toBeTruthy()
+    expect(screen.getByRole('option', { name: 'billing', selected: false })).toBeTruthy()
     expect(useManagementStore.getState().selectedQueueName).toBeNull()
   })
 

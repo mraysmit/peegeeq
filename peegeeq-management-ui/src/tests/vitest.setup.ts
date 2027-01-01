@@ -9,12 +9,18 @@
  * IMPORTANT: This project has a strict NO MOCKS policy. All tests must use real implementations.
  */
 
-import { afterEach } from 'vitest'
-import { cleanup } from '@testing-library/react'
+import { afterEach, expect } from 'vitest'
+import { act, cleanup, waitFor } from '@testing-library/react'
 
-// Cleanup after each test case (e.g. clearing jsdom)
-afterEach(() => {
+afterEach(async () => {
   cleanup()
+  // Ant Design renders static messages in a separate React root. Calling destroy
+  // when no message exists can create that root during teardown.
+  if (document.querySelector('.ant-message')) {
+    const { message } = await import('antd')
+    await act(async () => { message.destroy() })
+    await waitFor(() => expect(document.querySelector('.ant-message')).toBeNull())
+  }
 })
 
 // Mock window.matchMedia (browser API polyfill for jsdom)
@@ -38,12 +44,3 @@ global.ResizeObserver = class ResizeObserver {
   unobserve() {}
   disconnect() {}
 }
-
-// Mock IntersectionObserver (browser API polyfill for jsdom)
-global.IntersectionObserver = class IntersectionObserver {
-  constructor() {}
-  observe() {}
-  unobserve() {}
-  disconnect() {}
-}
-

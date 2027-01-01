@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { message } from 'antd'
 import EventsPage from './EventsPage'
 import { useManagementStore } from '../stores/managementStore'
 import { resetBackendConfig, saveBackendConfig } from '../services/configService'
@@ -69,7 +68,6 @@ describe('EventsPage', () => {
   })
 
   afterEach(async () => {
-    message.destroy()
     resetBackendConfig()
     await server.stop()
   })
@@ -93,16 +91,27 @@ describe('EventsPage', () => {
     expect(screen.getByText('Events (2)')).toBeTruthy()
     expect(screen.getByTestId('events-truncated-alert').textContent).toContain('Showing first 2 of 2,500 events')
 
-    await user.type(screen.getByPlaceholderText('Event Type'), 'order')
+    const eventType = screen.getByPlaceholderText('Event Type')
+    const correlation = screen.getByPlaceholderText('Correlation/Causation ID')
+    fireEvent.change(eventType, { target: { value: 'order' } })
     await waitFor(() => expect(screen.getByText('Events (1)')).toBeTruthy())
     expect(screen.queryByText('CustomerRegistered')).toBeNull()
 
-    await user.type(screen.getByPlaceholderText('Correlation/Causation ID'), 'workflow-42')
+    fireEvent.change(correlation, { target: { value: 'workflow-42' } })
     expect(screen.getByText('Events (1)')).toBeTruthy()
+    expect(screen.getByText('OrderCreated')).toBeTruthy()
 
-    await user.clear(screen.getByPlaceholderText('Event Type'))
-    await user.clear(screen.getByPlaceholderText('Correlation/Causation ID'))
-    await user.type(screen.getByPlaceholderText('Aggregate Type'), 'customer')
+    fireEvent.change(correlation, { target: { value: 'signup-7' } })
+    expect(screen.getByText('Events (0)')).toBeTruthy()
+    expect(screen.queryByText('OrderCreated')).toBeNull()
+    expect(screen.queryByText('CustomerRegistered')).toBeNull()
+
+    fireEvent.change(eventType, { target: { value: '' } })
+    expect(screen.getByText('Events (1)')).toBeTruthy()
+    expect(screen.getByText('CustomerRegistered')).toBeTruthy()
+    fireEvent.change(correlation, { target: { value: '' } })
+    expect(screen.getByText('Events (2)')).toBeTruthy()
+    fireEvent.change(screen.getByPlaceholderText('Aggregate Type'), { target: { value: 'customer' } })
 
     await waitFor(() => expect(screen.getByText('Events (1)')).toBeTruthy())
     expect(screen.getByText('CustomerRegistered')).toBeTruthy()
