@@ -7,6 +7,7 @@ import dev.mars.peegeeq.api.credentials.SuppliedCredentialProvider;
 import dev.mars.peegeeq.api.database.DatabaseConfig;
 import dev.mars.peegeeq.api.database.EventStoreConfig;
 import dev.mars.peegeeq.api.database.QueueConfig;
+import dev.mars.peegeeq.api.lifecycle.CloseSteps;
 import dev.mars.peegeeq.api.messaging.QueueFactory;
 import dev.mars.peegeeq.api.setup.*;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -1910,9 +1911,10 @@ public class PeeGeeQDatabaseSetupService implements DatabaseSetupService {
      * Closes this service and releases its owned resources.
      *
      * Teardown order:
-     * 1. Close each active setup's manager (cancels timers, releases pools; drops no database)
-     * 2. Close setup worker executor
-     * 3. Close Vertx only if this service created it
+     * 1. Stop accepting administrative work and wait for active operations to close their pools.
+     * 2. Close each active setup's manager (cancels timers, releases pools; drops no database).
+     * 3. Close the setup worker executor.
+     * 4. Close Vert.x only if this service created it.
      *
      * <p><b>Completion contract for a service-owned Vert.x.</b> When this service created its own
      * Vert.x, its close Future was created off-context with the service and is completed <i>before</i>
@@ -1931,34 +1933,19 @@ public class PeeGeeQDatabaseSetupService implements DatabaseSetupService {
             return closeFuture;
         }
 
-        // Close each active manager to cancel background timers and release pool connections.
-        // destroySetup() is intentionally NOT called here: it is non-destructive (it drops no database),
-        // but it also closes factories/event-stores and clears the in-memory maps — a fuller per-setup
-        // teardown than a service close needs. Closing the managers is enough to release resources.
-        // Capture the first manager-close failure while keeping each close's Future succeeded so the
-        // composite completes and every manager is attempted; re-raise it below instead of erasing it (a
-        // failed close usually means a leaked connection pool).
-        final AtomicReference<Throwable> firstError = new AtomicReference<>();
-        List<Future<Void>> closeFutures = new ArrayList<>(activeManagers.values()).stream()
-                .map(manager -> manager.closeReactive()
-                        .onFailure(error -> {
-                            logger.error("Failed to close manager during service close: {}", error.getMessage(), error);
-                            firstError.compareAndSet(null, error);
-                        }))
-                .toList();
-
-        Future.join(closeFutures)
-                .transform(ar -> Future.<Void>succeededFuture())
-                .compose(v -> setupWorkerExecutor.close())
-                .transform(executorAr -> {
-                    if (executorAr.failed()) {
-                        firstError.compareAndSet(null, executorAr.cause());
-                    }
-                    // Surface any captured failure BEFORE closing this service's own Vert.x — a continuation
-                    // chained AFTER vertx.close() would be dispatched to the closed event loop and dropped.
-                    Throwable err = firstError.get();
-                    return err != null ? Future.<Void>failedFuture(err) : Future.<Void>succeededFuture();
+        // Administrative work can still need a setup's manager while its connection is open.
+        CloseSteps.after(Future.succeededFuture(), logger)
+                .then("administrative pool", admin::close)
+                .then("setup managers", () -> {
+                    List<Future<Void>> closes = new ArrayList<>(activeManagers.values()).stream()
+                            .map(manager -> closeCapturingThrow(manager::closeReactive)
+                                    .onFailure(error -> logger.error("Failed to close manager during service close: {}",
+                                            error.getMessage(), error)))
+                            .toList();
+                    return Future.join(closes).mapEmpty();
                 })
+                .then("setup worker executor", setupWorkerExecutor::close)
+                .result()
                 .onSuccess(v -> finishClose(null))
                 .onFailure(this::finishClose);
 

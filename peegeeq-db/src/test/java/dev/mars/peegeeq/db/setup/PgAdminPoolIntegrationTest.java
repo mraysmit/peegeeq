@@ -4,9 +4,11 @@ import dev.mars.peegeeq.api.database.DatabaseConfig;
 import dev.mars.peegeeq.db.BaseIntegrationTest;
 import dev.mars.peegeeq.db.config.PeeGeeQConfiguration;
 import java.util.Properties;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeoutException;
 import dev.mars.peegeeq.test.categories.TestCategories;
 import io.vertx.core.Future;
+import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.junit5.VertxTestContext;
 import io.vertx.pgclient.PgException;
@@ -68,6 +70,41 @@ class PgAdminPoolIntegrationTest extends BaseIntegrationTest {
                 .compose(rows -> admin.withConnection(db, next -> next.query("SELECT 3").execute()))
                 .onComplete(context.succeeding(rows -> context.verify(() -> {
                     assertEquals(3, rows.iterator().next().getInteger(0));
+                    context.completeNow();
+                })));
+    }
+
+    @Test
+    void closeDrainsQueuedWorkAfterFailureAndRefusesNewRequests(Vertx vertx, VertxTestContext context) {
+        var settings = new Properties();
+        settings.setProperty("peegeeq.database.pool.admin-max-size", "1");
+        var admin = new PgAdminPool(vertx, new PeeGeeQConfiguration("default", settings));
+        var db = database(getPostgres().getDatabaseName());
+        Promise<Void> release = Promise.promise();
+        var expected = new IllegalStateException("transaction failed");
+        Future<Void> first = admin.withTransaction(db, connection -> release.future())
+                .transform(outcome -> {
+                    assertSame(expected, outcome.cause());
+                    return Future.succeededFuture();
+                });
+        Future<Integer> second = admin.withConnection(db, connection -> {
+            assertFalse(admin.close().isComplete(), "The queued session still owns a pool");
+            return connection.query("SELECT 2").execute().map(rows -> rows.iterator().next().getInteger(0));
+        });
+        Future<Void> closing = admin.close();
+        Future<Void> refused = admin.withConnection(db, connection ->
+                Future.failedFuture(new AssertionError("Late work reached PostgreSQL")))
+                .transform(outcome -> {
+                    assertInstanceOf(RejectedExecutionException.class, outcome.cause());
+                    return Future.succeededFuture();
+                });
+        boolean pending = !closing.isComplete();
+        release.fail(expected);
+        Future.join(first, second, closing, refused)
+                .onComplete(context.succeeding(done -> context.verify(() -> {
+                    assertTrue(pending, "Close completed before the transaction settled");
+                    assertEquals(2, second.result());
+                    assertSame(closing, admin.close());
                     context.completeNow();
                 })));
     }

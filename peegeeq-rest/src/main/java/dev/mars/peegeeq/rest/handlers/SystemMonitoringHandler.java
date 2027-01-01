@@ -21,6 +21,7 @@ import dev.mars.peegeeq.api.setup.DatabaseSetupService;
 import dev.mars.peegeeq.api.setup.DatabaseSetupStatus;
 import dev.mars.peegeeq.rest.config.RestServerConfig;
 import io.vertx.core.Future;
+import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.http.HttpClosedException;
 import io.vertx.core.json.DecodeException;
@@ -34,7 +35,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.lang.management.ManagementFactory;
+import java.util.ArrayList;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.Random;
 import java.util.concurrent.ConcurrentHashMap;
 import io.micrometer.core.instrument.Gauge;
@@ -85,6 +89,10 @@ public class SystemMonitoringHandler {
 
     /** Shared consumer that fans management events out to every monitoring WebSocket; unregistered in {@link #close()}. */
     private io.vertx.core.eventbus.MessageConsumer<JsonObject> managementEventConsumer;
+
+    // Collections can outlive their initiating sockets.
+    private final Set<Future<Void>> collections = ConcurrentHashMap.newKeySet();
+    private Future<Void> shutdown;
 
     // Metrics caching
     private final AtomicReference<CachedMetrics> cachedMetrics = new AtomicReference<>();
@@ -172,66 +180,44 @@ public class SystemMonitoringHandler {
                 new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
     }
 
-    /**
-     * Closes the handler and all active connections.
-     * Prevents resource leaks on server shutdown.
-     */
+    /** Start shutdown for callers that do not own the setup service. */
     public void close() {
+        closeAsync().onFailure(error -> log.error("Monitoring shutdown failed", error));
+    }
+
+    /** Stop new requests and wait for pending database reads before the setup service closes. */
+    public synchronized Future<Void> closeAsync() {
+        if (shutdown != null) return shutdown;
+        Promise<Void> finished = Promise.promise();
+        shutdown = finished.future();
         log.info("Closing SystemMonitoringHandler: {} WS, {} SSE connections",
                 wsConnections.size(), sseConnections.size());
 
+        var pending = new ArrayList<Future<?>>(collections);
         if (managementEventConsumer != null) {
-            managementEventConsumer.unregister()
-                    .onFailure(error -> log.warn("Failed to unregister monitoring consumer", error));
+            var consumer = managementEventConsumer;
+            pending.add(Future.succeededFuture().compose(v -> Objects.requireNonNull(
+                    consumer.unregister(), "Missing unregister future")));
             managementEventConsumer = null;
         }
-
-        // Close all WebSocket connections
-        wsConnections.values().forEach(conn -> {
-            if (conn.timerId > 0)
-                vertx.cancelTimer(conn.timerId);
-            if (conn.idleCheckerId > 0)
-                vertx.cancelTimer(conn.idleCheckerId);
-            // A socket the client already closed needs no close. Each close is observed, and a
-            // failure is reported without stopping the close of the other connections.
+        for (WebSocketConnection conn : new ArrayList<>(wsConnections.values())) {
+            cleanupWebSocketConnection(conn.connectionId, conn.clientIp);
             if (!conn.webSocket.isClosed()) {
-                try {
-                    conn.webSocket.close((short) 1001, "Server shutting down")
-                            .onFailure(error -> log.warn("Failed to close monitoring WebSocket {} during shutdown: {}",
-                                    conn.connectionId, error.getMessage(), error));
-                } catch (RuntimeException error) {
-                    log.warn("Failed to close monitoring WebSocket {} during shutdown: {}",
-                            conn.connectionId, error.getMessage(), error);
-                }
+                pending.add(Future.succeededFuture().compose(v -> Objects.requireNonNull(
+                        conn.webSocket.close((short) 1001, "Server shutting down"), "Missing WebSocket close future")));
             }
-        });
-        wsConnections.clear();
-
-        // Close all SSE connections
-        sseConnections.values().forEach(conn -> {
-            if (conn.metricsTimerId > 0)
-                vertx.cancelTimer(conn.metricsTimerId);
-            if (conn.heartbeatTimerId > 0)
-                vertx.cancelTimer(conn.heartbeatTimerId);
-            if (conn.idleCheckerId > 0)
-                vertx.cancelTimer(conn.idleCheckerId);
-            // A response the client already closed, or one already ended, needs no end.
+        }
+        for (SSEConnection conn : new ArrayList<>(sseConnections.values())) {
+            cleanupSSEConnection(conn.connectionId, conn.clientIp);
             if (!conn.response.ended() && !conn.response.closed()) {
-                try {
-                    conn.response.end()
-                            .onFailure(error -> log.warn("Failed to end monitoring SSE stream {} during shutdown: {}",
-                                    conn.connectionId, error.getMessage(), error));
-                } catch (RuntimeException error) {
-                    log.warn("Failed to end monitoring SSE stream {} during shutdown: {}",
-                            conn.connectionId, error.getMessage(), error);
-                }
+                pending.add(Future.succeededFuture().compose(v -> Objects.requireNonNull(
+                        conn.response.end(), "Missing monitoring response end future")));
             }
-        });
-        sseConnections.clear();
-
-        connectionsByIp.clear();
-        totalConnections.set(0);
-        log.info("SystemMonitoringHandler closed successfully");
+        }
+        Future.join(pending).<Void>mapEmpty()
+                .onSuccess(v -> log.info("SystemMonitoringHandler closed successfully"))
+                .onComplete(finished);
+        return shutdown;
     }
 
     /**
@@ -263,11 +249,15 @@ public class SystemMonitoringHandler {
     /**
      * Handle WebSocket monitoring connection at /ws/monitoring
      */
-    public void handleWebSocketMonitoring(ServerWebSocket ws) {
+    public synchronized void handleWebSocketMonitoring(ServerWebSocket ws) {
+        if (shutdown != null) {
+            ws.close((short) 1001, "Server shutting down").onFailure(SystemMonitoringHandler::reportStreamFailure);
+            return;
+        }
         String clientIp = getClientIp(ws.remoteAddress().toString());
 
         // Check global connection limit
-        if (totalConnections.get() >= config.maxConnections()) {
+        if (totalConnections.getAcquire() >= config.maxConnections()) {
             log.warn("Rejecting WebSocket connection from {}: max connections reached", clientIp);
             ws.close()
                     .onFailure(SystemMonitoringHandler::reportStreamFailure);
@@ -276,7 +266,7 @@ public class SystemMonitoringHandler {
 
         // Check per-IP connection limit
         AtomicInteger ipConnections = connectionsByIp.computeIfAbsent(clientIp, k -> new AtomicInteger(0));
-        if (ipConnections.get() >= config.maxConnectionsPerIp()) {
+        if (ipConnections.getAcquire() >= config.maxConnectionsPerIp()) {
             log.warn("Rejecting WebSocket connection from {}: per-IP limit reached", clientIp);
             ws.close()
                     .onFailure(SystemMonitoringHandler::reportStreamFailure);
@@ -384,13 +374,18 @@ public class SystemMonitoringHandler {
     /**
      * Handle SSE monitoring connection at /sse/metrics
      */
-    public void handleSSEMetrics(RoutingContext ctx) {
+    public synchronized void handleSSEMetrics(RoutingContext ctx) {
+        if (shutdown != null) {
+            ctx.response().setStatusCode(503).end("Server shutting down")
+                    .onFailure(SystemMonitoringHandler::reportStreamFailure);
+            return;
+        }
         HttpServerRequest request = ctx.request();
         HttpServerResponse response = ctx.response();
         String clientIp = getClientIp(request.remoteAddress().toString());
 
         // Check global connection limit
-        if (totalConnections.get() >= config.maxConnections()) {
+        if (totalConnections.getAcquire() >= config.maxConnections()) {
             log.warn("Rejecting SSE connection from {}: max connections reached", clientIp);
             ctx.response().setStatusCode(503).end("Max connections reached")
                     .onFailure(SystemMonitoringHandler::reportStreamFailure);
@@ -399,7 +394,7 @@ public class SystemMonitoringHandler {
 
         // Check per-IP connection limit
         AtomicInteger ipConnections = connectionsByIp.computeIfAbsent(clientIp, k -> new AtomicInteger(0));
-        if (ipConnections.get() >= config.maxConnectionsPerIp()) {
+        if (ipConnections.getAcquire() >= config.maxConnectionsPerIp()) {
             log.warn("Rejecting SSE connection from {}: per-IP limit reached", clientIp);
             ctx.response().setStatusCode(429).end("Per-IP connection limit reached")
                     .onFailure(SystemMonitoringHandler::reportStreamFailure);
@@ -509,7 +504,7 @@ public class SystemMonitoringHandler {
 
     private Future<JsonObject> getOrUpdateCachedMetrics() {
         long now = System.currentTimeMillis();
-        CachedMetrics current = cachedMetrics.get();
+        CachedMetrics current = cachedMetrics.getAcquire();
 
         if (current == null || current.isExpired(now, config.cacheTtlMs())) {
             // Start timer for metrics collection overhead
@@ -699,13 +694,14 @@ public class SystemMonitoringHandler {
                     java.util.List<Future<Long>> statFutures = new java.util.ArrayList<>();
                     for (Map.Entry<String, QueueFactory> entry : queueFactories.entrySet()) {
                         String topic = entry.getKey();
-                        statFutures.add(entry.getValue().getStats(topic)
+                        statFutures.add(Future.succeededFuture()
+                                .compose(v -> Objects.requireNonNull(entry.getValue().getStats(topic), "Missing stats future"))
                                 .map(s -> s.getPendingMessages()));
                     }
 
                     Future<Long> setupMessagesFut = statFutures.isEmpty()
                             ? Future.succeededFuture(0L)
-                            : Future.all(statFutures).map(cf -> {
+                            : Future.join(statFutures).map(cf -> {
                                 long sum = 0L;
                                 for (int i = 0; i < cf.size(); i++) {
                                     Long v = cf.resultAt(i);
@@ -929,7 +925,8 @@ public class SystemMonitoringHandler {
                 .onFailure(SystemMonitoringHandler::reportStreamFailure);
     }
 
-    private void handleConfigure(WebSocketConnection connection, JsonObject command) {
+    private synchronized void handleConfigure(WebSocketConnection connection, JsonObject command) {
+        if (!wsConnections.containsKey(connection.connectionId)) return;
         int interval = command.getInteger("interval", config.defaultIntervalSeconds());
 
         if (interval < config.minIntervalSeconds() || interval > config.maxIntervalSeconds()) {
@@ -943,7 +940,7 @@ public class SystemMonitoringHandler {
         }
 
         // Cancel old timer
-        if (connection.timerId > 0) {
+        if (connection.timerId >= 0) {
             vertx.cancelTimer(connection.timerId);
         }
 
@@ -967,12 +964,12 @@ public class SystemMonitoringHandler {
                 .onFailure(SystemMonitoringHandler::reportStreamFailure);
     }
 
-    private void cleanupWebSocketConnection(String connectionId, String clientIp) {
+    private synchronized void cleanupWebSocketConnection(String connectionId, String clientIp) {
         WebSocketConnection connection = wsConnections.remove(connectionId);
         if (connection != null) {
-            if (connection.timerId > 0)
+            if (connection.timerId >= 0)
                 vertx.cancelTimer(connection.timerId);
-            if (connection.idleCheckerId > 0)
+            if (connection.idleCheckerId >= 0)
                 vertx.cancelTimer(connection.idleCheckerId);
             // Decrement only when the connection was actually present — guards against
             // double-decrement when TCP RST fires both closeHandler and exceptionHandler.
@@ -980,21 +977,21 @@ public class SystemMonitoringHandler {
             AtomicInteger ipCount = connectionsByIp.get(clientIp);
             if (ipCount != null) {
                 ipCount.decrementAndGet();
-                if (ipCount.get() <= 0) {
+                if (ipCount.getAcquire() <= 0) {
                     connectionsByIp.remove(clientIp);
                 }
             }
         }
     }
 
-    private void cleanupSSEConnection(String connectionId, String clientIp) {
+    private synchronized void cleanupSSEConnection(String connectionId, String clientIp) {
         SSEConnection connection = sseConnections.remove(connectionId);
         if (connection != null) {
-            if (connection.metricsTimerId > 0)
+            if (connection.metricsTimerId >= 0)
                 vertx.cancelTimer(connection.metricsTimerId);
-            if (connection.heartbeatTimerId > 0)
+            if (connection.heartbeatTimerId >= 0)
                 vertx.cancelTimer(connection.heartbeatTimerId);
-            if (connection.idleCheckerId > 0)
+            if (connection.idleCheckerId >= 0)
                 vertx.cancelTimer(connection.idleCheckerId);
             // Decrement only when the connection was actually present — guards against
             // double-decrement when TCP RST fires both closeHandler and exceptionHandler.
@@ -1003,7 +1000,7 @@ public class SystemMonitoringHandler {
             AtomicInteger ipCount = connectionsByIp.get(clientIp);
             if (ipCount != null) {
                 ipCount.decrementAndGet();
-                if (ipCount.get() <= 0) {
+                if (ipCount.getAcquire() <= 0) {
                     connectionsByIp.remove(clientIp);
                 }
             }
@@ -1011,9 +1008,10 @@ public class SystemMonitoringHandler {
     }
 
     private void sendMetricsToWebSocket(WebSocketConnection connection) {
-        collectMetricsOnWorker(
+        collectMetrics(false,
                 metrics -> {
                     long now = System.currentTimeMillis();
+                    if (connection.webSocket.isClosed() || !wsConnections.containsKey(connection.connectionId)) return;
                     connection.sendMetrics(withPerConnectionRate(metrics, now,
                             connection.prevTotalMessages, connection.prevMessagesTimestampMs));
                     connection.lastActivity = now;
@@ -1046,7 +1044,7 @@ public class SystemMonitoringHandler {
 
     // Connection counts change independently of the database sample and its cache TTL.
     private JsonObject sessionMetrics(JsonObject metrics, double rate) {
-        return metrics.copy().put("messagesPerSecond", rate).put("monitoringSessions", totalConnections.get());
+        return metrics.copy().put("messagesPerSecond", rate).put("monitoringSessions", totalConnections.getAcquire());
     }
 
     /**
@@ -1062,25 +1060,26 @@ public class SystemMonitoringHandler {
         // that connects, reads the first frame, and disconnects before any periodic tick would
         // leave that timer at count 0.
         Timer.Sample sample = Timer.start(meterRegistry);
-        collectMetricsFromServices()
-                .onSuccess(metrics -> {
+        collectMetrics(true,
+                metrics -> {
                     sample.stop(Timer.builder("peegeeq.monitoring.collection.duration")
                             .description("Time taken to collect and aggregate system metrics")
                             .register(meterRegistry));
                     cachedMetrics.set(new CachedMetrics(metrics, now));
+                    if (!wsConnections.containsKey(connection.connectionId)) return;
                     connection.prevTotalMessages.set(metrics.getLong("totalPendingMessages", 0L));
                     connection.prevMessagesTimestampMs.set(now);
                     connection.sendMetrics(sessionMetrics(metrics, 0.0));
                     connection.lastActivity = now;
-                })
-                .onFailure(error ->
+                }, error ->
                         log.error("Error sending initial WebSocket metrics to {}", connection.connectionId, error));
     }
 
     private void sendMetricsToSse(SSEConnection connection, Runnable onError) {
-        collectMetricsOnWorker(
+        collectMetrics(false,
                 metrics -> {
                     long now = System.currentTimeMillis();
+                    if (!sseConnections.containsKey(connection.connectionId)) return;
                     connection.sendMetricsEvent(withPerConnectionRate(metrics, now,
                             connection.prevTotalMessages, connection.prevMessagesTimestampMs));
                     connection.lastActivity = now;
@@ -1097,11 +1096,17 @@ public class SystemMonitoringHandler {
                 });
     }
 
-    private void collectMetricsOnWorker(java.util.function.Consumer<JsonObject> onSuccess,
+    private synchronized void collectMetrics(boolean fresh, java.util.function.Consumer<JsonObject> onSuccess,
             java.util.function.Consumer<Throwable> onFailure) {
-        getOrUpdateCachedMetrics()
-            .onSuccess(result -> onSuccess.accept(result))
-            .onFailure(error -> onFailure.accept(error));
+        if (shutdown != null) return;
+        Future<Void> collection = Future.succeededFuture()
+                .compose(v -> fresh ? collectMetricsFromServices() : getOrUpdateCachedMetrics())
+                .map(metrics -> {
+                    onSuccess.accept(metrics);
+                    return (Void) null;
+                });
+        collections.add(collection);
+        collection.andThen(done -> collections.remove(collection)).onFailure(onFailure::accept);
     }
 
     /**

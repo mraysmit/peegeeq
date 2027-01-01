@@ -273,10 +273,7 @@ public class PeeGeeQRestServer extends AbstractVerticle {
             steps.then("server-sent events handler", sseHandler::close);
         }
         if (monitoringHandler != null) {
-            steps.then("system monitoring handler", () -> {
-                monitoringHandler.close();
-                return Future.<Void>succeededFuture();
-            });
+            steps.then("system monitoring handler", monitoringHandler::closeAsync);
         }
         if (webSocketHandler != null) {
             steps.then("WebSocket handler", () -> {

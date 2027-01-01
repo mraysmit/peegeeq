@@ -28,6 +28,7 @@ public final class PgAdminPool {
     private final PoolOptions limits;
     private final ArrayDeque<Promise<Void>> waiting = new ArrayDeque<>();
     private int active;
+    private Promise<Void> drained;
 
     public PgAdminPool(Vertx vertx, PeeGeeQConfiguration configuration) {
         this.vertx = Objects.requireNonNull(vertx, "vertx");
@@ -56,6 +57,9 @@ public final class PgAdminPool {
 
     // A private pool holds a single session. Bound their combined concurrency per setup service.
     private synchronized Future<Void> acquire() {
+        if (drained != null) {
+            return Future.failedFuture(new RejectedExecutionException("Administrative pool is closed"));
+        }
         if (active < limits.getMaxSize()) {
             active++;
             return Future.succeededFuture();
@@ -76,11 +80,23 @@ public final class PgAdminPool {
 
     private void release() {
         Promise<Void> next;
+        Promise<Void> finished;
         synchronized (this) {
             next = waiting.pollFirst();
             if (next == null) active--;
+            finished = active == 0 ? drained : null;
         }
         if (next != null) next.complete();
+        if (finished != null) finished.complete();
+    }
+
+    /** Refuse new work and wait for every admitted operation to close its private pool. */
+    synchronized Future<Void> close() {
+        if (drained == null) {
+            drained = Promise.promise();
+            if (active == 0) drained.complete();
+        }
+        return drained.future();
     }
 
     private <T> Future<T> execute(PgConnectOptions options, boolean transaction,
