@@ -11,7 +11,9 @@ import dev.mars.peegeeq.test.vertx.TestCleanup;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
+import io.vertx.core.http.ClientAuth;
 import io.vertx.core.http.HttpMethod;
+import io.vertx.core.http.HttpServerOptions;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import io.vertx.ext.web.client.HttpResponse;
@@ -816,20 +818,45 @@ class PgStatusServerIntegrationTest {
     @Test void failedEditBindClosesTheReadListener(VertxTestContext context) {
         var tls = new PgTlsFixture(stateDirectory);
         String host = "127.0.0.1";
-        tls.create(runner).compose(ignored -> vertx.createNetServer().connectHandler(socket -> socket.close().onFailure(context::failNow)).listen(0, host)).compose(occupied ->
-            vertx.createNetServer().connectHandler(socket -> socket.close().onFailure(context::failNow)).listen(0, host).compose(reserved -> {
-                int available = reserved.actualPort();
-                return reserved.close().compose(ignored -> PgOperatorServer.listen(vertx, host, available,
-                    occupied.actualPort(), tls.identity("server"), tls.trust("operator"), tls.token,
-                    defaultServer(), clusterConfiguration, (path, input) -> Future.failedFuture(new AssertionError()))
+        tls.create(runner).compose(ignored -> vertx.createNetServer()
+            .connectHandler(socket -> socket.close().onFailure(context::failNow)).listen(0, host))
+            .compose(occupied -> {
+                var options = new HttpServerOptions().setSsl(true).setKeyCertOptions(tls.identity("server"));
+                var reads = vertx.createHttpServer(options).requestHandler(request -> context.failNow("Unexpected read"));
+                var edits = vertx.createHttpServer(new HttpServerOptions(options)
+                        .setTrustOptions(tls.trust("operator")).setClientAuth(ClientAuth.REQUIRED))
+                    .requestHandler(request -> context.failNow("Unexpected edit"));
+                // Let the OS assign the read port. Only the edit port is occupied.
+                return PgOperatorServer.bind(reads, edits, host, 0, occupied.actualPort())
                     .transform(bound -> {
                         if (bound.succeeded()) remote = bound.result();
                         assertTrue(bound.failed());
                         assertInstanceOf(java.net.BindException.class, bound.cause());
-                        return vertx.createNetServer().connectHandler(socket -> socket.close().onFailure(context::failNow)).listen(available, host).compose(server -> server.close());
-                    }));
-            }).transform(TestCleanup.cleanup(occupied::close)))
+                        int readPort = reads.actualPort();
+                        assertTrue(readPort > 0, "The read listener must bind before the edit failure");
+                        assertNotEquals(occupied.actualPort(), readPort);
+                        return verifyReadPortReleased(host, readPort, context);
+                    }).transform(TestCleanup.cleanup(occupied::close));
+            })
             .onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    private Future<Void> verifyReadPortReleased(String host, int port, VertxTestContext context) {
+        // NIO can release the address after the channel close callback, during selector deregistration.
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        return AsyncLoop.repeatWhile(() -> {
+            var probe = vertx.createNetServer().connectHandler(socket -> socket.close().onFailure(context::failNow));
+            return probe.listen(port, host).transform(bound -> {
+                if (bound.succeeded()) {
+                    assertEquals(port, bound.result().actualPort());
+                    return Future.succeededFuture(false);
+                }
+                if (bound.cause() instanceof java.net.BindException && System.nanoTime() < deadline) {
+                    return vertx.timer(20).map(true);
+                }
+                return Future.<Boolean>failedFuture(bound.cause());
+            }).transform(TestCleanup.cleanup(probe::close));
+        });
     }
 
     private Future<HttpResponse<Buffer>> patch(JsonObject body) {

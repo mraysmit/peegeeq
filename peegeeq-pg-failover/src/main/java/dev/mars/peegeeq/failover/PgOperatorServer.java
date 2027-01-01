@@ -76,10 +76,15 @@ public final class PgOperatorServer {
             });
             HttpServer edits = vertx.createHttpServer(options(identity).setTrustOptions(operators)
                 .setClientAuth(ClientAuth.REQUIRED)).requestHandler(request -> edit(request, records, actions));
-            var server = new PgOperatorServer(reads, edits);
-            return reads.listen(readPort, host).compose(bound -> edits.listen(editPort, host)).map(server)
-                .compose(Future::succeededFuture, failure -> server.closeAfter(Future.failedFuture(failure)).mapEmpty());
+            return bind(reads, edits, host, readPort, editPort);
         });
+    }
+
+    /** Bind the two configured listeners in order and close both if either bind fails. */
+    static Future<PgOperatorServer> bind(HttpServer reads, HttpServer edits, String host, int readPort, int editPort) {
+        var server = new PgOperatorServer(reads, edits);
+        return reads.listen(readPort, host).compose(bound -> edits.listen(editPort, host)).map(server)
+            .compose(Future::succeededFuture, failure -> server.closeAfter(Future.failedFuture(failure)).mapEmpty());
     }
 
     private static HttpServerOptions options(KeyCertOptions identity) {
