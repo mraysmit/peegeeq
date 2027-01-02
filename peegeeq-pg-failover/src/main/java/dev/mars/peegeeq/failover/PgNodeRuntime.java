@@ -257,7 +257,7 @@ public final class PgNodeRuntime implements PgOperatorActions {
             boolean resumed = config.nodeId().equals(observed.intent().getString("writerNodeId"));
             return (resumed ? requireStopped() : Future.<Void>succeededFuture()).compose(ignored ->
                 PgSupervisorLoop.takeOver(vertx, config, records, leases, store, controls(), observed,
-                    PgFailoverMode.MANUAL)).map(this::watch);
+                    PgFailoverMode.MANUAL, mode)).map(this::watch);
         }
         JsonObject intent = observed.intent();
         String primary = intent.getString("writerNodeId");

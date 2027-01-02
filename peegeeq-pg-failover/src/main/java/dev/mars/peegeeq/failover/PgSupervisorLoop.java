@@ -39,13 +39,22 @@ public final class PgSupervisorLoop {
     public static Future<PgSupervisorLoop> takeOver(Vertx vertx, PgNodeConfig deployment,
             PgClusterConfiguration settings, Function<PgNodeConfig, PgLeaseCoordinator> leases,
             PgLocalStateStore store, PgFailoverMonitor.Builder controls, PgControlRecord observed, PgFailoverMode mode) {
+        return takeOver(vertx, deployment, settings, leases, store, controls, observed, mode, mode);
+    }
+
+    /** An operator can resume an interrupted takeover without changing the deployment's writer profile. */
+    static Future<PgSupervisorLoop> takeOver(Vertx vertx, PgNodeConfig deployment,
+            PgClusterConfiguration settings, Function<PgNodeConfig, PgLeaseCoordinator> leases,
+            PgLocalStateStore store, PgFailoverMonitor.Builder controls, PgControlRecord observed,
+            PgFailoverMode acquisitionMode, PgFailoverMode deploymentMode) {
         return effectiveConfig(deployment, settings).compose(config ->
             Future.succeededFuture().map(ignored -> new PgPrimaryElector(config,
                     Objects.requireNonNull(leases.apply(config), "lease coordinator")))
                 .compose(elector -> {
                     Future<PgSupervisorLoop> attempt = Future.succeededFuture()
                         .map(ignored -> controls.config(config).elector(elector).store(store).build())
-                        .compose(monitor -> start(vertx, config, elector, monitor, store, observed, mode),
+                        .compose(monitor -> start(vertx, config, elector, monitor, store, observed,
+                            acquisitionMode, deploymentMode),
                             PgSupervisorLoop::constructionFailed);
                     return attempt.compose(Future::succeededFuture, failure ->
                         closeAfter(Future.failedFuture(failure), elector));
@@ -94,14 +103,15 @@ public final class PgSupervisorLoop {
     }
 
     private static Future<PgSupervisorLoop> start(Vertx vertx, PgNodeConfig config, PgPrimaryElector elector,
-            PgFailoverMonitor monitor, PgLocalStateStore store, PgControlRecord observed, PgFailoverMode mode) {
+            PgFailoverMonitor monitor, PgLocalStateStore store, PgControlRecord observed,
+            PgFailoverMode acquisitionMode, PgFailoverMode deploymentMode) {
         var renewal = new PgRenewalLoop(vertx, config, elector, monitor);
         var takeover = new PgTakeover(config, elector, store, monitor);
-        return takeover.acquire(observed, mode).compose(held -> renewal.start().compose(started ->
+        return takeover.acquire(observed, acquisitionMode).compose(held -> renewal.start().compose(started ->
             (takeover.resumes(observed) ? monitor.startStandby() : Future.<Void>succeededFuture())
                 .compose(ignored -> monitor.promoteStandby(held))
-                .compose(ignored -> takeover.cutover(held, mode))
-                .map(record -> new PgSupervisorLoop(vertx, config, elector, monitor, renewal, record, mode))
+                .compose(ignored -> takeover.cutover(held, deploymentMode))
+                .map(record -> new PgSupervisorLoop(vertx, config, elector, monitor, renewal, record, deploymentMode))
                 .compose(Future::succeededFuture, failure -> stopRenewal(renewal).transform(ended -> {
                     // A failed renewal already demoted the node. Preserve the original stop receipt.
                     if (ended.failed()) {

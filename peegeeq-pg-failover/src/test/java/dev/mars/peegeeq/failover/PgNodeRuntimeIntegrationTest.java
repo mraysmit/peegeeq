@@ -1225,6 +1225,7 @@ class PgNodeRuntimeIntegrationTest {
         provision(vertx, MEMBERS).compose(ignored -> applyAndRestart(vertx))
             .compose(ignored -> move(vertx, WRITER, SECOND, THIRD, 2))
             .compose(ignored -> move(vertx, SECOND, THIRD, WRITER, 3))
+            .compose(ignored -> verifyWriter(THIRD, "B"))
             .compose(ignored -> current(THIRD)).onSuccess(record -> context.verify(() -> {
                 assertEquals(3L, record.getLong("generation"));
                 assertEquals(THIRD, record.getJsonObject("intent").getString("writerNodeId"));
@@ -1421,7 +1422,9 @@ class PgNodeRuntimeIntegrationTest {
         automatic = true;
         leaseTtl = Duration.ofSeconds(15);
         child = new PgSupervisorProcess(vertx, directory, SECOND, "after:pg_ctl promote");
-        provision(vertx, MEMBERS).compose(ignored -> awaitPositions(vertx)).compose(ignored -> current(WRITER))
+        provision(vertx, MEMBERS).compose(ignored -> awaitPositions(vertx))
+            .compose(ignored -> verifyWriter(WRITER, "A"))
+            .compose(ignored -> current(WRITER))
             .compose(record -> command(WRITER, "/switchover", record))
             .compose(ignored -> child.verifyInterruption()).compose(ignored -> current(THIRD)).compose(record -> {
                 assertEquals(2L, record.getLong("generation"));
@@ -1436,11 +1439,42 @@ class PgNodeRuntimeIntegrationTest {
                         .compose(ignored -> refused(SECOND, "/takeover", request(SECOND, "/takeover", lapsed), 409))
                         .compose(ignored -> NODES.control(runner, SECOND).stop(Duration.ofSeconds(8)))
                         .compose(ignored -> verifyUnchanged(vertx, lapsed, 0))
+                        .compose(ignored -> supervisorRead(SECOND, "/writer").timeout(5000).send())
+                        .map(reply -> {
+                            assertEquals(503, reply.statusCode());
+                            assertFalse(reply.bodyAsJsonObject().containsKey("nodeId"));
+                            return null;
+                        })
                         .compose(ignored -> command(SECOND, "/takeover", lapsed)))
                     .compose(ignored -> verifyResumed(intent, 2L));
             }).compose(ignored -> waitForRoute(vertx, SECOND)).compose(ignored -> write(2))
             .compose(ignored -> verifyStandby(THIRD))
+            .compose(ignored -> verifyWriter(SECOND, "A"))
+            .compose(ignored -> restoreCoverage(WRITER, SECOND))
+            .compose(ignored -> commitUnderPolicy(vertx, SECOND, 3, new PgDurabilityPolicy(3, List.of(WRITER, THIRD)), 3))
+            .compose(ignored -> verifyWriter(SECOND, "A"))
             .onSuccess(ignored -> context.completeNow()).onFailure(context::failNow);
+    }
+
+    private Future<Void> verifyWriter(String id, String profile) {
+        return current(id).compose(record -> {
+            assertTrue(record.getBoolean("owned"));
+            var intent = record.getJsonObject("intent");
+            assertEquals("SERVING", intent.getString("phase"));
+            assertEquals(id, intent.getString("writerNodeId"));
+            return supervisorRead(id, "/writer").timeout(5000).send().map(reply -> {
+                assertEquals(200, reply.statusCode(), id + " profile " + profile + " " + reply.bodyAsString());
+                var writer = reply.bodyAsJsonObject();
+                assertEquals(profile, writer.getString("profile"));
+                assertEquals("routed", writer.getString("clusterId"));
+                assertEquals(incarnation, writer.getString("incarnation"));
+                assertEquals(id, writer.getString("nodeId"));
+                assertEquals(record.getLong("generation"), writer.getJsonObject("generation").getLong("generation"));
+                assertEquals(intent.getString("operationId"), writer.getString("operationId"));
+                assertEquals(intent.getJsonObject("durabilityPolicy").getLong("revision"), writer.getLong("policyRevision"));
+                return null;
+            });
+        });
     }
 
     private Future<Void> verifyUnchanged(Vertx vertx, JsonObject record, int seconds) {
@@ -2010,12 +2044,16 @@ class PgNodeRuntimeIntegrationTest {
             .compose(ignored -> tls.writeSecrets(vertx)).compose(ignored -> {
                 client = tls.client(vertx, "operator");
                 return NODES.provision(runner);
-            }).compose(ignored -> NODES.node(WRITER).exec(runner, "sh", "-c",
-            "printf 'include_if_exists \\047peegeeq-cluster.conf\\047\\n' >> " + NODES.dataDirectory() + "/postgresql.conf"))
-            .compose(included -> {
-                assertEquals(0, included.exitCode(), included.output());
-                return start(vertx, SECOND, membership);
+            }).compose(ignored -> {
+                Future<Void> configured = Future.succeededFuture();
+                for (String id : membership) {
+                    String include = WRITER.equals(id) ? "include_if_exists \\047peegeeq-cluster.conf\\047\\n" : "";
+                    configured = configured.compose(v -> inNode(id, "printf '" + include + "peegeeq.node_id = \\047"
+                        + id + "\\047\\n' >> " + NODES.dataDirectory() + "/postgresql.conf"));
+                }
+                return configured;
             })
+            .compose(ignored -> start(vertx, SECOND, membership))
             .compose(ignored -> membership.contains(THIRD) ? start(vertx, THIRD, membership)
                 : Future.succeededFuture())
             .compose(ignored -> start(vertx, WRITER, membership))
